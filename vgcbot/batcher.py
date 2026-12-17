@@ -88,6 +88,25 @@ class InferenceBatcher:
             return torch.autocast("cuda", dtype=torch.bfloat16)
         return contextlib.nullcontext()
 
+    # Synchronous batches (the in-process pikapro driver calls these directly) -----
+    def act_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[tuple[int, int, float, float]]:
+        """(a1, a2, log-prob, win probability) for each observation, in one forward pass."""
+        with torch.inference_mode(), self._autocast():
+            obs = to_torch(collate(obs_list), self.device)
+            a1, a2, logp, v = act(self.model, obs, self.greedy, self.temperature)
+        self.stats.forward_passes += 1
+        self.stats.decisions += len(obs_list)
+        return list(zip(a1.tolist(), a2.tolist(), logp.float().tolist(), v.float().tolist()))
+
+    def preview_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[tuple[list[int], float, float]]:
+        """(picks, log-prob, win probability) for each team-preview observation."""
+        with torch.inference_mode(), self._autocast():
+            obs = to_torch(collate(obs_list), self.device)
+            picks, logp, v = preview_act(self.model, obs, self.greedy, self.temperature)
+        self.stats.forward_passes += 1
+        self.stats.decisions += len(obs_list)
+        return list(zip(picks.tolist(), logp.float().tolist(), v.float().tolist()))
+
     def _flush(self) -> None:
         if self._handle is not None:
             self._handle.cancel()
@@ -95,25 +114,11 @@ class InferenceBatcher:
         turns, self._turns.items = self._turns.items, []
         previews, self._previews.items = self._previews.items, []
         try:
-            with torch.inference_mode(), self._autocast():
-                if turns:
-                    obs = to_torch(collate(o for o, _ in turns), self.device)
-                    a1, a2, logp, v = act(self.model, obs, self.greedy, self.temperature)
-                    rows = zip(a1.tolist(), a2.tolist(), logp.float().tolist(), v.float().tolist())
-                    for (_, fut), r in zip(turns, rows):
+            for queue, run in ((turns, self.act_batch), (previews, self.preview_batch)):
+                if queue:
+                    for (_, fut), r in zip(queue, run([o for o, _ in queue])):
                         if not fut.done():
                             fut.set_result(r)
-                    self.stats.forward_passes += 1
-                    self.stats.decisions += len(turns)
-                if previews:
-                    obs = to_torch(collate(o for o, _ in previews), self.device)
-                    picks, logp, v = preview_act(self.model, obs, self.greedy, self.temperature)
-                    rows = zip(picks.tolist(), logp.float().tolist(), v.float().tolist())
-                    for (_, fut), r in zip(previews, rows):
-                        if not fut.done():
-                            fut.set_result(r)
-                    self.stats.forward_passes += 1
-                    self.stats.decisions += len(previews)
         except Exception as e:  # never leave a battle waiting forever
             for _, fut in turns + previews:
                 if not fut.done():

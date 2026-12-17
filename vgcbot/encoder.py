@@ -111,21 +111,37 @@ def _onehot(n: int, i: int | None) -> list[float]:
     return v
 
 
-def _effectiveness(move: Move, target: Pokemon | None) -> float:
-    if target is None or move.category == MoveCategory.STATUS:
+def _effectiveness(mtype, is_status: bool, target: Pokemon | None) -> float:
+    """log2 of the type effectiveness of a move of type `mtype` on `target`, in [-1, 1]; -1 also for immune."""
+    if target is None or is_status:
         return 0.0
     try:
-        mult = target.damage_multiplier(move)
+        types = tuple(target.types)
     except Exception:  # unknown types on an unrevealed form
         return 0.0
-    if mult <= 0:
-        return -2.0
-    return max(-2.0, min(2.0, math.log2(mult))) / 2.0
+    key = (mtype, types)
+    hit = _EFFECTIVENESS.get(key)
+    if hit is None:
+        try:
+            mult = target.damage_multiplier(mtype)
+        except Exception:
+            return 0.0
+        hit = -2.0 if mult <= 0 else max(-2.0, min(2.0, math.log2(mult))) / 2.0
+        _EFFECTIVENESS[key] = hit
+    return hit
 
 
-def _move_features(move: Move | None, user: Pokemon, foes_in_front: list[Pokemon | None]) -> list[float]:
-    if move is None:
-        return [0.0] * MOVE_F
+# Everything about a move that doesn't change during a battle, by move. Reading
+# poke-env's move data is most of the encoder's cost, so it is read once.
+_MOVE_STATIC: dict[tuple, tuple[list[float], list[float], object, bool]] = {}
+_EFFECTIVENESS: dict[tuple, float] = {}
+
+
+def _move_static(move: Move) -> tuple[list[float], list[float], object, bool]:
+    key = (type(move), move.id, move._base_power_override, getattr(move, "_request_target", None))
+    hit = _MOVE_STATIC.get(key)
+    if hit is not None:
+        return hit
     try:
         target = move.target
     except Exception:
@@ -134,21 +150,16 @@ def _move_features(move: Move | None, user: Pokemon, foes_in_front: list[Pokemon
     acc = 1.0 if acc is True else float(acc or 0.0)
     secondary = move.secondary or []
     sec_chance = max((s.get("chance", 0) or 0 for s in secondary if isinstance(s, dict)), default=0)
-    try:
-        pp_left = move.current_pp / move.max_pp if move.max_pp else 1.0
-    except Exception:
-        pp_left = 1.0
-    f = [
+    head = [
         1.0,
         min(move.base_power / 150.0, 2.0),
         acc,
         move.priority / 5.0,
     ]
-    f += _onehot(len(CATEGORIES), CATEGORIES.index(move.category) if move.category in CATEGORIES else None)
-    f += _onehot(len(TYPES), TYPES.index(move.type) if move.type in TYPES else None)
-    f.append(pp_left)
-    f += _onehot(len(SHOWDOWN_TARGETS), SHOWDOWN_TARGETS.index(target) if target in SHOWDOWN_TARGETS else None)
-    f += [
+    head += _onehot(len(CATEGORIES), CATEGORIES.index(move.category) if move.category in CATEGORIES else None)
+    head += _onehot(len(TYPES), TYPES.index(move.type) if move.type in TYPES else None)
+    tail = _onehot(len(SHOWDOWN_TARGETS), SHOWDOWN_TARGETS.index(target) if target in SHOWDOWN_TARGETS else None)
+    tail += [
         float(move.is_protect_move),
         float(move.is_side_protect_move),
         float((move.heal or 0) > 0),
@@ -169,9 +180,23 @@ def _move_features(move: Move | None, user: Pokemon, foes_in_front: list[Pokemon
         min(move.expected_hits, 5) / 5.0,
         sec_chance / 100.0,
     ]
-    f.append(float(move.type in user.types))
+    hit = (head, tail, move.type, move.category == MoveCategory.STATUS)
+    _MOVE_STATIC[key] = hit
+    return hit
+
+
+def _move_features(move: Move | None, user: Pokemon, foes_in_front: list[Pokemon | None]) -> list[float]:
+    if move is None:
+        return [0.0] * MOVE_F
+    head, tail, mtype, is_status = _move_static(move)
+    try:
+        pp_left = move.current_pp / move.max_pp if move.max_pp else 1.0
+    except Exception:
+        pp_left = 1.0
+    f = head + [pp_left] + tail
+    f.append(float(mtype in user.types))
     for foe in foes_in_front[:2]:
-        f.append(_effectiveness(move, foe))
+        f.append(_effectiveness(mtype, is_status, foe))
     for foe in foes_in_front[:2]:
         f.append(float(foe is not None and not foe.fainted))
     return f

@@ -1,0 +1,391 @@
+"""Battles in-process on pikapro, instead of a Showdown server.
+
+pikapro (https://github.com/spedr/pikapro-engine, MIT) is Pokémon Showdown's
+battle simulator ported to Rust and checked against Showdown down to every
+random number. Its `championsvgc` is the format we play,
+gen9championsvgc2026regmd (Champions VGC Reg M-D).
+
+Each side's client is a poke-env DoubleBattle that pikapro's Feeder keeps in
+sync from that side's protocol lines and requests, as a websocket client is,
+so the encoder, the opponent-action labels and the action layout are exactly
+the ones used on a Showdown server, and a model trained here plays there.
+What goes away: the Node server, the websockets and asyncio. Every network
+decision of every live battle goes through the model in one forward pass per
+round, which is the shape a GPU wants.
+
+    python -m vgcbot.sim --a heuristic --b random --n 200
+    python -m vgcbot.sim --a ckpt:runs/ppo/latest.pt --b heuristic --n 400
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+from collections import defaultdict
+from dataclasses import dataclass, field
+
+import pikapro
+from pikapro.compat.poke_env import Feeder, choice_text
+from pikapro.compat.poke_env.feeder import Decision
+from pikapro.compat.poke_env.driver import _locked_move_targets, _stale_move_targets, _switch_names
+from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
+
+from .batcher import InferenceBatcher
+from .encoder import encode_battle
+from .player import NeuralPlayer, RecordingHeuristicPlayer
+
+FORMAT = "championsvgc"  # pikapro's name for the current regulation's format
+SHOWDOWN_FORMAT = "gen9championsvgc2026regmd"
+ROLES = ("p1", "p2")
+MAX_RETRIES = 5
+
+
+@dataclass
+class Agent:
+    """Who plays a seat: a poke-env player, plus the batcher when it is the network
+    (whose decisions are batched across battles; other players decide themselves)."""
+
+    player: Player
+    batcher: InferenceBatcher | None = None
+    name: str = ""
+
+
+def make_agent(kind: str, batcher: InferenceBatcher | None = None, *, record: bool = False, name: str = "") -> Agent:
+    """kind: neural (needs batcher), teacher (the recording heuristic), heuristic or random."""
+    common = dict(
+        battle_format=SHOWDOWN_FORMAT,
+        start_listening=False,
+        accept_open_team_sheet=True,
+        max_concurrent_battles=0,
+        log_level=40,
+    )
+    if kind == "neural":
+        if batcher is None:
+            raise ValueError("a neural agent needs a batcher")
+        return Agent(NeuralPlayer(batcher, record=record, **common), batcher, name or "neural")
+    players = {"teacher": RecordingHeuristicPlayer, "heuristic": SimpleHeuristicsPlayer, "random": RandomPlayer}
+    if kind not in players:
+        raise ValueError(f"unknown agent kind {kind}")
+    extra = {"record": record} if kind == "teacher" else {}
+    return Agent(players[kind](**common, **extra), None, name or kind)
+
+
+def usable_teams(teams: list[str]) -> list[str]:
+    """The teams pikapro can load (it lacks Furfrou's cosmetic trims, e.g. FurfrouStar)."""
+    out = []
+    for t in teams:
+        try:
+            pikapro.Battle(FORMAT, [t, t], seed=0)
+        except ValueError:
+            continue
+        out.append(t)
+    return out
+
+
+@dataclass
+class Game:
+    """One battle to play: `a` against `b`. `label` groups results (e.g. the opponent kind)."""
+
+    a: Agent
+    b: Agent
+    label: str = ""
+
+
+@dataclass
+class GameResult:
+    label: str
+    a_side: int  # 0 if `a` played p1
+    winner: int | None  # 0 = a won, 1 = b won, None = tie or no result
+    turns: int
+    error: str | None = None
+
+    @property
+    def score(self) -> float:
+        """a's score: 1 win, 0 loss, 0.5 tie."""
+        return 0.5 if self.winner is None else float(self.winner == 0)
+
+
+@dataclass
+class SimStats:
+    seconds: float = 0.0
+    games: int = 0
+    turns: int = 0
+    rounds: int = 0
+    forward_passes: int = 0
+    neural_decisions: int = 0
+    rejected: int = 0
+    fallbacks: int = 0
+    stalls: int = 0
+    errors: int = 0
+    quirks: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def games_per_second(self) -> float:
+        return self.games / self.seconds if self.seconds > 0 else 0.0
+
+    def summary(self) -> dict:
+        d = {k: v for k, v in self.__dict__.items()}
+        d["seconds"] = round(self.seconds, 2)
+        d["games_per_second"] = round(self.games_per_second, 1)
+        d["mean_batch"] = round(self.neural_decisions / max(self.forward_passes, 1), 1)
+        return d
+
+
+class _Quirks:
+    """What pikapro's driver helpers count quirks on."""
+
+    def __init__(self, sink: dict[str, int]):
+        self.quirks = sink
+
+
+class _Match:
+    def __init__(self, game: Game, a_side: int, teams: list[str], seed: int, stats: SimStats):
+        self.game = game
+        self.a_side = a_side
+        self.agents = [game.a, game.b] if a_side == 0 else [game.b, game.a]
+        self.stats = stats
+        self.b = pikapro.Battle(FORMAT, teams, seed=seed, players=list(ROLES))
+        self.feeders = [Feeder(FORMAT, s, player=self.agents[s].player, username=ROLES[s]) for s in (0, 1)]
+        self.start = 0
+        self.retries = [0, 0]
+        self.resolved = False
+        self.error: str | None = None
+        self._update(first=True)
+        self._requests()
+        if self.feeders[0].battle.teampreview:  # both accept open team sheets, as in VGC
+            lines = self.b.open_team_sheets()
+            for f in self.feeders:
+                f.receive(lines)
+
+    @property
+    def over(self) -> bool:
+        return self.error is not None or self.b.over
+
+    def _update(self, first: bool = False) -> None:
+        n = self.b.event_count
+        for s in (0, 1):
+            lines = self.b.log(ROLES[s], self.start)
+            if first:
+                lines = self.b.header() + lines
+            self.feeders[s].receive(lines)
+        self.start = n
+
+    def _requests(self) -> None:
+        for s in (0, 1):
+            self.feeders[s].receive_request(self.b.request_json(s))
+
+    def advance(self) -> None:
+        """After a round: show both sides what happened and their new requests."""
+        if self.resolved and self.error is None:
+            self.resolved = False
+            self._update()
+            if not self.b.over:
+                self._requests()
+
+    def submit(self, s: int, message: str, neural: bool) -> None:
+        choice = choice_text(message)
+        if choice is None:  # /forfeit
+            self.b.forfeit(s)
+            self.resolved = True
+            return
+        if choice == "":
+            self.stats.fallbacks += 1
+            choice = "default"
+        else:
+            f = self.feeders[s]
+            q = _Quirks(self.stats.quirks)
+            choice = _locked_move_targets(choice, f.battle.last_request, q)
+            choice = _stale_move_targets(choice, f.battle.last_request, q)
+            choice = _switch_names(choice, f.battle.last_request, self.b, s, q)
+        try:
+            self.resolved |= bool(self.b.submit(s, choice))
+            self.retries[s] = 0
+        except ValueError as e:
+            message = str(e)
+            self.stats.rejected += 1
+            self.retries[s] += 1
+            if neural:
+                self.agents[s].player.drop_last_step(self.feeders[s].battle)
+            if self.retries[s] > MAX_RETRIES:
+                self.stats.fallbacks += 1
+                self.feeders[s].pending = None
+                self.resolved |= bool(self.b.submit(s, "default"))
+                return
+            self.feeders[s].receive_error(message)
+            if message.startswith("[Unavailable choice]"):
+                self.feeders[s].receive_request(self.b.request_json(s))
+            elif self.feeders[s].pending is None:
+                self.feeders[s].pending = Decision()  # ask again
+
+    def unstick(self) -> None:
+        """No one had a decision but the battle waits: answer with `default`, as pikapro's driver does."""
+        self.stats.stalls += 1
+        for s in (0, 1):
+            if self.b.request_kind(s) != "wait":
+                self.stats.fallbacks += 1
+                if self.b.submit(s, "default"):
+                    self.resolved = True
+                    break
+
+    def result(self) -> GameResult:
+        winner = None
+        if self.error is None and self.b.over and self.b.winner in (0, 1):
+            winner = 0 if self.b.winner == self.a_side else 1
+        return GameResult(self.game.label, self.a_side, winner, self.b.turn, self.error)
+
+
+def play(
+    games: list[Game],
+    teams: list[str],
+    *,
+    concurrency: int = 128,
+    seed: int = 0,
+    teams_b: list[str] | None = None,
+) -> tuple[list[GameResult], SimStats]:
+    """Plays every game, `concurrency` at a time, and returns their results in order.
+
+    Teams: `a` draws from `teams`, `b` from `teams_b` (default: the same pool).
+    Game i uses battle seed `seed + i`; `a` plays p1 in even games and p2 in odd ones.
+    """
+    rng = random.Random(seed)
+    stats = SimStats()
+    results: list[GameResult | None] = [None] * len(games)
+    queue = list(range(len(games)))[::-1]
+    live: dict[int, _Match] = {}
+    batchers: dict[int, InferenceBatcher] = {}
+    for g in games:
+        for ag in (g.a, g.b):
+            if ag.batcher is not None:
+                batchers[id(ag.batcher)] = ag.batcher
+    passes0 = {k: (b.stats.forward_passes, b.stats.decisions) for k, b in batchers.items()}
+    t0 = time.perf_counter()
+
+    def start(i: int) -> None:
+        a_side = i % 2
+        pair = [rng.choice(teams), rng.choice(teams_b or teams)]
+        if a_side == 1:
+            pair.reverse()
+        try:
+            live[i] = _Match(games[i], a_side, pair, seed + i, stats)
+        except Exception as e:  # an engine or poke-env failure ends only this game
+            stats.errors += 1
+            results[i] = GameResult(games[i].label, a_side, None, 0, f"{type(e).__name__}: {e}")
+
+    while queue or live:
+        while queue and len(live) < concurrency:
+            start(queue.pop())
+        stats.rounds += 1
+        # 1. every seat that must decide: built-in players now, the network batched
+        pending: dict[int, dict[str, list]] = defaultdict(lambda: {"turn": [], "preview": []})
+        acted: set[int] = set()
+        for i, m in live.items():
+            for s in (0, 1):
+                f = m.feeders[s]
+                if f.pending is None or m.over:
+                    continue
+                acted.add(i)
+                ag = m.agents[s]
+                try:
+                    if ag.batcher is None:
+                        m.submit(s, f.decide(), neural=False)
+                    else:
+                        f.pending = None
+                        kind = "preview" if f.battle.teampreview else "turn"
+                        pending[id(ag)][kind].append((m, s, ag, encode_battle(f.battle)))
+                except Exception as e:
+                    m.error = f"{type(e).__name__}: {e}"
+        for q in pending.values():
+            for kind, items in q.items():
+                if not items:
+                    continue
+                ag = items[0][2]
+                obs = [it[3] for it in items]
+                if kind == "turn":
+                    rows = ag.batcher.act_batch(obs)
+                    for (m, s, _, o), (a1, a2, logp, v) in zip(items, rows):
+                        if m.over:
+                            continue
+                        order = ag.player.order_for(m.feeders[s].battle, o, a1, a2, logp, v)
+                        m.submit(s, order.message, neural=True)
+                else:
+                    rows = ag.batcher.preview_batch(obs)
+                    for (m, s, _, o), (picks, logp, v) in zip(items, rows):
+                        if m.over:
+                            continue
+                        m.submit(s, ag.player.preview_message(m.feeders[s].battle, o, picks, logp, v), neural=True)
+        # 2. resolve, then retire finished battles
+        for i, m in list(live.items()):
+            try:
+                if not m.over and i not in acted and not m.resolved:
+                    m.unstick()
+                m.advance()
+            except Exception as e:
+                m.error = f"{type(e).__name__}: {e}"
+            if m.over:
+                if m.error is not None:
+                    stats.errors += 1
+                results[i] = m.result()
+                stats.games += 1
+                stats.turns += m.b.turn
+                for f in m.feeders:
+                    for k, v in f.quirks.items():
+                        stats.quirks[k] = stats.quirks.get(k, 0) + v
+                del live[i]
+    stats.seconds = time.perf_counter() - t0
+    for k, b in batchers.items():
+        stats.forward_passes += b.stats.forward_passes - passes0[k][0]
+        stats.neural_decisions += b.stats.decisions - passes0[k][1]
+    return [r for r in results if r is not None], stats
+
+
+def win_rate(results: list[GameResult]) -> dict[str, tuple[float, int]]:
+    """a's score rate and game count, per label."""
+    acc: dict[str, list[float]] = defaultdict(list)
+    for r in results:
+        if r.error is None:
+            acc[r.label].append(r.score)
+    return {k: (sum(v) / len(v), len(v)) for k, v in acc.items()}
+
+
+def _agent_from_spec(spec: str, device, greedy: bool) -> Agent:
+    if spec.startswith("ckpt:"):
+        from .model import load_checkpoint
+
+        model, _ = load_checkpoint(spec[5:], device)
+        return make_agent("neural", InferenceBatcher(model, greedy=greedy), name=spec)
+    return make_agent(spec)
+
+
+def main(argv=None):
+    from .arena import pick_device, wilson
+    from .teams import load_pool, split_pool
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--a", default="heuristic", help="ckpt:<path>, heuristic, random or teacher")
+    ap.add_argument("--b", default="random")
+    ap.add_argument("--n", type=int, default=200)
+    ap.add_argument("--concurrency", type=int, default=128)
+    ap.add_argument("--teams", default=None)
+    ap.add_argument("--teams-split", choices=["holdout", "train", "all"], default="holdout")
+    ap.add_argument("--holdout-teams", type=int, default=50)
+    ap.add_argument("--sample", action="store_true", help="sample the network's actions instead of taking the best")
+    ap.add_argument("--device", default="auto")
+    ap.add_argument("--seed", type=int, default=0)
+    args = ap.parse_args(argv)
+
+    device = pick_device(args.device)
+    train, held = split_pool(load_pool(args.teams), args.holdout_teams)
+    teams = usable_teams({"holdout": held, "train": train, "all": train + held}[args.teams_split])
+    a = _agent_from_spec(args.a, device, not args.sample)
+    b = a if args.b == args.a else _agent_from_spec(args.b, device, not args.sample)
+    results, stats = play([Game(a, b, args.b) for _ in range(args.n)], teams, concurrency=args.concurrency, seed=args.seed)
+    wins = sum(r.score for r in results if r.error is None)
+    n = sum(1 for r in results if r.error is None)
+    p, lo, hi = wilson(wins, n)
+    print(json.dumps({"a": args.a, "b": args.b, "games": n, "score_rate": round(p, 4), "ci95": [round(lo, 4), round(hi, 4)], **stats.summary()}, indent=1))
+
+
+if __name__ == "__main__":
+    main()

@@ -41,7 +41,7 @@ def label_opponent_actions(battle: AbstractBattle, steps: list[dict]) -> None:
 
 
 class NeuralPlayer(Player):
-    def __init__(self, batcher: InferenceBatcher, *, record: bool = False, **kwargs):
+    def __init__(self, batcher: InferenceBatcher | None, *, record: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.batcher = batcher
         self.record = record
@@ -56,6 +56,10 @@ class NeuralPlayer(Player):
     async def _teampreview(self, battle: AbstractBattle) -> str:
         obs = encode_battle(battle)
         picks, logp, value = await self.batcher.preview(obs)
+        return self.preview_message(battle, obs, picks, logp, value)
+
+    def preview_message(self, battle: AbstractBattle, obs: dict, picks: list[int], logp: float, value: float) -> str:
+        """The /team message for the network's picks (and the record of it)."""
         team = list(battle.team.values())
         for i in picks:
             team[i]._selected_in_teampreview = True
@@ -73,6 +77,10 @@ class NeuralPlayer(Player):
         assert isinstance(battle, DoubleBattle), "this bot plays doubles"
         obs = encode_battle(battle)
         a1, a2, logp, value = await self.batcher.act(obs)
+        return self.order_for(battle, obs, a1, a2, logp, value)
+
+    def order_for(self, battle: DoubleBattle, obs: dict, a1: int, a2: int, logp: float, value: float) -> BattleOrder:
+        """The order for the network's actions (and the record of it)."""
         try:
             order = DoublesEnv.action_to_order(np.array([a1, a2]), battle, strict=True)
             ok = True
@@ -88,6 +96,12 @@ class NeuralPlayer(Player):
                 }
             )
         return order
+
+    def drop_last_step(self, battle: AbstractBattle) -> None:
+        """Forget the last recorded decision (the simulator refused its choice)."""
+        steps = self._steps.get(battle.battle_tag)
+        if steps:
+            steps.pop()
 
     # End of battle ------------------------------------------------------------
     def _battle_finished_callback(self, battle: AbstractBattle) -> None:
