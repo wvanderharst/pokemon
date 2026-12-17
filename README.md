@@ -123,8 +123,8 @@ other; each query token reads the board.
   sheets about three quarters of the opponent's choices get a label.
 
 **Batched inference** (`vgcbot/batcher.py`). Every live battle sends its decision to one
-queue; the queue goes through the model in one forward pass (bf16 on CUDA). With
-hundreds of battles at once, the GPU sees large batches.
+queue; the queue goes through the model in one forward pass (bf16 on a GPU, see
+`vgcbot/amp.py`). With hundreds of battles at once, the GPU sees large batches.
 
 **Battles** (`vgcbot/sim.py`, `vgcbot/workers.py`). Training and evaluation play on
 pikapro 0.3.0 (`championsvgc` is Reg M-D), in the Python process, with no server. Each
@@ -196,6 +196,9 @@ local Showdown servers, "pikapro" columns 1,000 games on pikapro:
   improving to the end of the run (`--za-coef`, default now 0.0005).
 - No game in any of these evaluations, and none of the 76,800 training battles on pikapro,
   ended in an error, a rejected choice or an illegal-move fallback.
+- Since these were measured, pikapro evaluations also seed Python's `random`, which
+  poke-env's heuristic draws from, so the same `--seed` now gives the same games and the
+  same result. Re-measured that way, the 150-iteration bot scores 71.8% [68.9, 74.5].
 
 **Throughput** on 4 shared CPU cores, the 1.6M model, no GPU: PPO rollouts on pikapro with
 3 worker processes play about 105 battles a second (512 battles in 5 s; one process: 256
@@ -254,6 +257,45 @@ python -m vgcbot.train_ppo --init runs/bc/bc.pt --workers 8 --worker-device cuda
 
 Watch `rollout_s`, `update_s`, `battles_per_s` and `mean_batch` in `runs/ppo/log.jsonl`.
 Checkpoints are `runs/ppo/latest.pt` and `runs/ppo/iter_*.pt`.
+
+### Checked without a GPU
+
+This project has not run on a real GPU yet. These checks run on a CPU (`tests/test_gpu.py`):
+
+- **Fake CUDA.** The model, sampling, the joint-action mask and the losses run on
+  FakeTensorMode `cuda` tensors. A fake tensor has a device, shape and dtype but no
+  values, so any step that would make the GPU wait for the host (boolean indexing,
+  `.item()`, `Categorical`'s argument checks) fails. Three such steps were found and
+  replaced with elementwise code. Sampling now uses the Gumbel-max trick. PPO's logging
+  reads all its numbers in one transfer per minibatch.
+- **Training step on the meta device.** Backward, gradient clipping and an AdamW step.
+  Autograd needs a real CUDA device, so this part of the check runs on the meta device.
+- **bf16 for real, on the CPU.** `VGCBOT_AMP=bf16` turns on the GPU's mixed precision on
+  any device. Rollout workers inherit the setting. Its first run found a crash that the
+  first bf16 batch on a GPU would also have hit: the move logits came out of the heads in
+  bf16 while the logit table was fp32, and `scatter` needs one dtype. This is fixed.
+- **A real GPU**, when there is one: `pytest tests/test_gpu.py` runs a CPU-vs-GPU
+  comparison and a bf16 training step on it.
+
+The whole pipeline, run in bf16 on the CPU with the same data, seeds and battles as fp32:
+
+| Step | fp32 | bf16 |
+|---|---|---|
+| Greedy decisions of the 150-iteration bot (4,178 stored turns) | | same joint action 99.4%; p(win) differs by 0.001 on average |
+| Same bot vs heuristic, the same 1,000 battles | 71.8% [68.9, 74.5] | 74.4% [71.6, 77.0] |
+| BC: 1,000 teacher games, small model, 4 epochs | loss 1.767, joint accuracy 51.3% | loss 1.768, joint accuracy 51.2% |
+| PPO: 6 more iterations from that bot, learner and 3 rollout workers in bf16 | | 0 errors; entropy, KL and clip fraction in the fp32 run's range; 69.1% [66.2, 71.9] vs heuristic |
+
+On these CPUs bf16 is not faster: a PPO update took 7.3–8.3 s, against 6.6–7.4 s in
+fp32. Only a GPU makes bf16 pay.
+
+The default, `VGCBOT_AMP=auto`, uses bf16 only on GPUs with native bf16 (NVIDIA Ampere
+or newer: A100, H100, L4, RTX 30xx/40xx). Elsewhere it uses fp32: on the CPU, and on a
+T4, Colab's and Kaggle's free GPU, which only emulates bf16. `VGCBOT_AMP=off` forces fp32.
+
+None of this measures speed or memory on a GPU, or checks several CUDA processes
+sharing one GPU (`--worker-device cuda`). A free Colab or Kaggle T4 would answer that:
+`bash setup.sh`, `pytest tests/test_gpu.py`, then `scripts/train_small.sh`.
 
 **The next ceiling is Python per decision** (about 1 ms: encoding and poke-env), not the
 engine (pikapro plays about 20,000 Champions VGC battles a second per thread). Moving the
@@ -321,6 +363,7 @@ vgc_bot/
     actions.py   per-slot action space and joint rules
     model.py     the transformer and its heads
     policy.py    sampling and log-probs (play, PPO, BC)
+    amp.py       mixed precision: bf16 on GPUs that have it, VGCBOT_AMP to force or turn off
     batcher.py   one GPU forward pass for many live battles
     player.py    poke-env players (neural, recording teacher)
     sim.py       battles in-process on pikapro, every decision of a round in one batch
@@ -330,5 +373,6 @@ vgc_bot/
     teams.py, servers.py, vocab.py
   engine/        a Rust engine of our own, started then put on hold for pikapro (data layer only)
   scripts/gen_engine_data.js   exports Showdown's Champions data for engine/
-  tests/         action layout, model consistency, battle-log labels, pikapro battles, live Showdown battles
+  tests/         action layout, model consistency, battle-log labels, pikapro battles, live Showdown battles,
+                 GPU readiness (fake CUDA, bf16 on the CPU, a real GPU when there is one)
 ```

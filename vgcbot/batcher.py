@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import torch
 
+from . import amp as amp_lib
 from .encoder import collate
 from .model import VGCTransformer
 from .policy import act, preview_act, to_torch
@@ -58,7 +59,7 @@ class InferenceBatcher:
         self.max_wait = max_wait_ms / 1000.0
         self.greedy = greedy
         self.temperature = temperature
-        self.amp = amp and self.device.type == "cuda"
+        self.amp = amp
         self._turns = _Queue()
         self._previews = _Queue()
         self._handle: asyncio.TimerHandle | None = None
@@ -87,7 +88,7 @@ class InferenceBatcher:
 
     def _autocast(self):
         if self.amp:
-            return torch.autocast("cuda", dtype=torch.bfloat16)
+            return amp_lib.autocast(self.device)  # bf16 on a GPU (or anywhere with VGCBOT_AMP=bf16)
         return contextlib.nullcontext()
 
     # Synchronous batches (the in-process pikapro driver calls these directly) -----

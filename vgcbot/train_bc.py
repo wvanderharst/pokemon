@@ -25,6 +25,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .encoder import collate
 from .model import ModelConfig, build_model, save_checkpoint
@@ -105,7 +106,6 @@ def train(args, data: dict[str, np.ndarray]) -> Path:
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     steps_total = args.epochs * max(1, len(train_idx) // args.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=max(steps_total, 1), pct_start=0.1)
-    amp = device.type == "cuda"
     step = 0
     for epoch in range(args.epochs):
         model.train()
@@ -113,7 +113,7 @@ def train(args, data: dict[str, np.ndarray]) -> Path:
         t0, tot, cnt = time.time(), 0.0, 0
         for s in range(0, len(train_idx) - args.batch + 1, args.batch):
             obs, a1, a2, z, opp = batch(train_idx[s : s + args.batch])
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+            with amp.autocast(device):
                 out = evaluate(model, obs, a1, a2)
                 vloss = F.binary_cross_entropy_with_logits(out.value_logit.float(), z)
                 oloss, _, _ = opp_loss(out.opp_logits, opp)
@@ -158,7 +158,7 @@ def accuracy(model, batch, idx, bs) -> dict[str, float]:
         se += ((out.value - z) ** 2).sum().item()
         _, h, k = opp_loss(out.opp_logits, opp)
         opp_hits += int(h)
-        opp_n += k
+        opp_n += int(k)
     n = len(idx)
     return {
         "slot1": hits1 / n, "slot2": hits2 / n, "joint": joint / n,

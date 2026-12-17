@@ -259,7 +259,8 @@ class VGCTransformer(nn.Module):
         targets = _gather_tokens(mons, obs["target_idx"])  # [B, 5, D]
         tgt = torch.einsum("bmd,btd->bmt", self.target_q(x), self.target_k(targets)) / math.sqrt(d)
         move_logits = base + tgt.unsqueeze(2)
-        return logits.scatter(1, self.move_index.view(1, -1).expand(B, -1), move_logits.reshape(B, -1))
+        # .float(): under autocast the heads' Linear layers return bf16 (scatter needs one dtype)
+        return logits.scatter(1, self.move_index.view(1, -1).expand(B, -1), move_logits.reshape(B, -1).float())
 
     def opp_action_logits(
         self, h: torch.Tensor, move_vec: torch.Tensor, obs: dict[str, torch.Tensor]

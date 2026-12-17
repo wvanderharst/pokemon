@@ -41,6 +41,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
@@ -116,7 +117,6 @@ def build_batches(episodes: list[dict], gamma: float, lam: float, shaping: float
 # ------------------------------------------------------------------ update
 def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
     model.train()
-    amp = device.type == "cuda"
     stats = defaultdict(list)
     for kind, data in batches:
         if data is None:
@@ -134,7 +134,7 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                 old_logp = torch.as_tensor(data["logp"][idx], device=device)
                 ret = torch.as_tensor(data["ret"][idx], device=device)
                 a = torch.as_tensor(adv[idx], device=device)
-                with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp):
+                with amp.autocast(device):
                     if kind == "turn":
                         a1 = torch.as_tensor(data["a1"][idx], device=device)
                         a2 = torch.as_tensor(data["a2"][idx], device=device)
@@ -152,19 +152,24 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                     labels = torch.as_tensor(data["opp"][idx], device=device)
                     oloss, ohits, on = opp_loss(out.opp_logits, labels)
                     loss = loss + args.opp_coef * oloss
-                    if on:
-                        stats["turn/opp_acc"].append(ohits.item() / on)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
                 opt.step()
-                with torch.no_grad():
-                    stats[f"{kind}/pg"].append(pg.item())
-                    stats[f"{kind}/vloss"].append(vloss.item())
-                    stats[f"{kind}/entropy"].append(ent.mean().item())
-                    stats[f"{kind}/zero_avoid"].append(za.item())
-                    stats[f"{kind}/kl"].append((old_logp - logp).mean().item())
-                    stats[f"{kind}/clipfrac"].append(((ratio - 1).abs() > args.clip).float().mean().item())
+                with torch.no_grad():  # one host sync per minibatch for all the stats
+                    names = ["pg", "vloss", "entropy", "zero_avoid", "kl", "clipfrac"]
+                    vals = [pg, vloss, ent.mean(), za, (old_logp - logp).mean(),
+                            ((ratio - 1).abs() > args.clip).float().mean()]
+                    if kind == "turn":
+                        names += ["opp_hits", "opp_n"]
+                        vals += [ohits, on]
+                    got = dict(zip(names, torch.stack([v.detach().float() for v in vals]).tolist()))
+                    if kind == "turn":
+                        hits, n_known = got.pop("opp_hits"), got.pop("opp_n")
+                        if n_known:
+                            stats["turn/opp_acc"].append(hits / n_known)
+                    for name, v in got.items():
+                        stats[f"{kind}/{name}"].append(v)
     return {k: float(np.mean(v)) for k, v in stats.items()}
 
 

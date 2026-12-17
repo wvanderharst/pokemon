@@ -70,15 +70,16 @@ def joint_mask_np(mask2: np.ndarray, a1: int) -> np.ndarray:
 
 
 def joint_mask_torch(mask2: torch.Tensor, a1: torch.Tensor) -> torch.Tensor:
-    """Batched joint_mask_np: mask2 [B, 107] bool, a1 [B] long."""
-    m = mask2.clone()
-    b = torch.arange(m.shape[0], device=m.device)
+    """Batched joint_mask_np: mask2 [B, 107] bool, a1 [B] long.
+
+    Elementwise only (no boolean indexing), so on a GPU it never waits for the
+    host."""
+    cols = torch.arange(mask2.shape[1], device=mask2.device)[None, :]
+    a1 = a1[:, None]
     is_switch = (a1 >= SWITCH_START) & (a1 < SWITCH_END)
-    m[b[is_switch], a1[is_switch]] = False
-    used_gimmick = a1 >= GIMMICK_START
-    m[used_gimmick, GIMMICK_START:] = False
-    must_switch = (a1 == PASS) & m[:, SWITCH_START:SWITCH_END].any(dim=1)
-    m[must_switch, PASS] = False
-    empty = ~m.any(dim=1)
-    m[empty, PASS] = True
-    return m
+    m = mask2 & ~(is_switch & (cols == a1))  # not the same Pokémon as slot 1
+    m = m & ~((a1 >= GIMMICK_START) & (cols >= GIMMICK_START))  # one gimmick per turn
+    must_switch = (a1 == PASS) & m[:, SWITCH_START:SWITCH_END].any(dim=1, keepdim=True)
+    m = m & ~(must_switch & (cols == PASS))
+    empty = ~m.any(dim=1, keepdim=True)
+    return m | (empty & (cols == PASS))

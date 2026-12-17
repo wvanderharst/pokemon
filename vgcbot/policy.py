@@ -48,7 +48,11 @@ def _masked(logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
 def _sample(logits: torch.Tensor, greedy: bool, temperature: float) -> torch.Tensor:
     if greedy:
         return logits.argmax(-1)
-    return torch.distributions.Categorical(logits=logits / max(temperature, 1e-4)).sample()
+    # Gumbel-max: argmax(logits/T + Gumbel noise) is a sample of softmax(logits/T).
+    # Elementwise only, so a GPU never waits for the host (Categorical checks its
+    # arguments on the host). -log(Exp(1)) is Gumbel; q > 0 keeps masked actions out.
+    q = torch.empty_like(logits).exponential_().clamp_(min=1e-30)
+    return (logits / max(temperature, 1e-4) - q.log()).argmax(-1)
 
 
 def _entropy(logits: torch.Tensor) -> torch.Tensor:
@@ -68,19 +72,20 @@ def kl_from_uniform(masked_logits: torch.Tensor, mask: torch.Tensor) -> torch.Te
     return -torch.log(n) - mean_logp
 
 
-def opp_loss(opp_logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
+def opp_loss(opp_logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Cross-entropy of the opponent-action head over known labels (-1 = unknown).
 
-    Returns (loss, number right, number of known labels).
+    Returns (loss, number right, number of known labels), all tensors on the
+    logits' device: elementwise only, so a GPU never waits for the host here.
+    The loss is 0 when no label is known.
     """
     logits = opp_logits.reshape(-1, N_OPP_CLASSES).float()
     y = labels.reshape(-1)
     known = y >= 0
-    n = int(known.sum())
-    if n == 0:
-        return logits.sum() * 0.0, torch.zeros((), device=logits.device), 0
-    loss = F.cross_entropy(logits[known], y[known])
-    hits = (logits[known].argmax(-1) == y[known]).sum()
+    per = F.cross_entropy(logits, y.clamp(min=0), reduction="none") * known
+    n = known.sum()
+    loss = per.sum() / n.clamp(min=1)
+    hits = ((logits.argmax(-1) == y) & known).sum()
     return loss, hits, n
 
 

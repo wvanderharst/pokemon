@@ -16,6 +16,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import random
+
+import torch
 
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs, wilson
 from .batcher import InferenceBatcher
@@ -74,6 +77,8 @@ def run_eval_sim(ckpt: str, opponent: str, n: int, *, teams: list[str], concurre
     """run_eval on pikapro: every game in-process, `concurrency` at a time."""
     from . import sim
 
+    random.seed(seed)  # poke-env's heuristic and random players draw from `random`
+    torch.manual_seed(seed)  # sampled play (greedy=False)
     dev = pick_device(device)
     model, _ = load_checkpoint(ckpt, dev)
     me = sim.make_agent("neural", InferenceBatcher(model, greedy=greedy), name="me")
