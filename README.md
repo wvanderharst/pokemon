@@ -200,6 +200,28 @@ local Showdown servers, "pikapro" columns 1,000 games on pikapro:
   poke-env's heuristic draws from, so the same `--seed` now gives the same games and the
   same result. Re-measured that way, the 150-iteration bot scores 71.8% [68.9, 74.5].
 
+The **base model** (9.6M parameters, about Jaxcalibur's size) was trained by
+`scripts/train_base.sh` in 2 hours on the same 4 CPU cores. BC used 8,000 teacher games on
+pikapro (joint accuracy 79.5%). PPO used the same settings as the small model: 150
+iterations of 512 battles, about 37 s each (10 s of battles, 27 s of updates). All
+results below are 1,000 seeded games on pikapro:
+
+| Model | vs heuristic | head to head |
+|---|---|---|
+| Base, BC start | 44.8% [41.7, 47.9] | n/a |
+| + PPO, 50 iterations | 65.1% [62.1, 68.0] | n/a |
+| + PPO, 150 iterations | **72.3%** [69.4, 75.0] | 77.1% [74.4, 79.6] vs its BC start; **50.3%** [47.2, 53.4] vs the small bot after 150 iterations; 98.8% vs random |
+
+- **The bigger model is not stronger yet at this budget.** Both models reached the same
+  strength after the same 76,800 training battles (72.3% and 71.8% against the heuristic,
+  50.3% head to head). The base model started 10 points lower from BC and caught up.
+  Whether it pulls ahead with more training is untested. More training per hour is what a
+  GPU buys: on this CPU a base-model iteration took 3.1 times as long as a small-model one
+  (37 s against 12 s).
+- No battle ended in an error or a fallback. The engine rejected 26 choices, for example
+  a move that turned out to be unavailable, which Showdown also reports. Each time the bot
+  was asked again and chose again.
+
 **Throughput** on 4 shared CPU cores, the 1.6M model, no GPU: PPO rollouts on pikapro with
 3 worker processes play about 105 battles a second (512 battles in 5 s; one process: 256
 in 8.5 s; Showdown servers: 256 in 14–16 s); the PPO update on the CPU (6–7 s an
@@ -375,8 +397,14 @@ until you press Ctrl+C. Options:
 Running it on another computer, such as a GPU server, works the same way: open that
 computer's address instead of localhost.
 
-`checkpoints/small.pt` (6 MB) is the 1.6M-parameter bot from the results: 150 PPO
-iterations, 72% against the heuristic.
+Two trained bots ship in `checkpoints/`:
+
+- `small.pt` (6 MB), the default: the 1.6M-parameter bot from the results.
+- `base.pt` (19 MB): the 9.6M one, played with `--ckpt checkpoints/base.pt`.
+
+Both have had 150 PPO iterations, win about 72% against the heuristic and are even
+against each other. `base.pt` is stored in float16 (`python -m vgcbot.export`), which
+changed 2 of 4,178 decisions.
 
 ### On ladders
 
@@ -432,6 +460,7 @@ vgc_bot/
   scripts/train_small.sh    BC, PPO and evaluation on pikapro, as in the results
   scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
   checkpoints/small.pt      the trained 1.6M bot; python -m vgcbot.play plays it
+  checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py)
   vgcbot/
     encoder.py   battle -> tokens + legal-action masks
     actions.py   per-slot action space and joint rules
@@ -443,7 +472,7 @@ vgc_bot/
     sim.py       battles in-process on pikapro, every decision of a round in one batch
     workers.py   rollout processes for PPO on pikapro
     arena.py     running many matchups on local Showdown servers
-    train_bc.py, train_ppo.py, evaluate.py, play.py
+    train_bc.py, train_ppo.py, evaluate.py, play.py, export.py
     teams.py, servers.py, vocab.py
   engine/        a Rust engine of our own, started then put on hold for pikapro (data layer only)
   scripts/gen_engine_data.js   exports Showdown's Champions data for engine/

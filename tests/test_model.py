@@ -116,3 +116,18 @@ def test_old_checkpoints_are_refused(tmp_path):
     torch.save({"config": ModelConfig.small().to_dict(), "vocab_sizes": {}, "state_dict": {}}, path)
     with pytest.raises(ValueError, match="version 1"):
         load_checkpoint(path)
+
+
+def test_half_export_plays_like_the_original(tmp_path):
+    from vgcbot.export import export_half
+
+    model = small_model()
+    save_checkpoint(tmp_path / "full.pt", model, stage="test")
+    export_half(str(tmp_path / "full.pt"), str(tmp_path / "half.pt"))
+    small, _ = load_checkpoint(tmp_path / "half.pt")
+    assert all(p.dtype == torch.float32 for p in small.parameters())
+    assert (tmp_path / "half.pt").stat().st_size < 0.6 * (tmp_path / "full.pt").stat().st_size
+    obs = fake_batch()
+    with torch.no_grad():
+        a, b = act(model, obs, greedy=True), act(small.eval(), obs, greedy=True)
+    assert torch.equal(a[0], b[0]) and torch.allclose(a[3], b[3], atol=1e-3)
