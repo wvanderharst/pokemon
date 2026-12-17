@@ -53,7 +53,8 @@ def make_bot(args, batcher: InferenceBatcher) -> NeuralPlayer:
         log_level=args.log_level,
     )
     if args.server == "local":
-        return NeuralPlayer(batcher, server_configuration=local_server(args.port), **common)
+        account = AccountConfiguration(args.name, None)
+        return NeuralPlayer(batcher, account_configuration=account, server_configuration=local_server(args.port), **common)
     if args.server == "showdown":
         account = AccountConfiguration(os.environ["PS_USERNAME"], os.environ["PS_PASSWORD"])
         return NeuralPlayer(batcher, account_configuration=account, server_configuration=SHOWDOWN, **common)
@@ -96,6 +97,7 @@ def main(argv=None):
     ap.add_argument("--ckpt", required=True)
     ap.add_argument("--server", choices=["local", "showdown", "vgcbot"], default="local")
     ap.add_argument("--port", type=int, default=8000, help="local server port")
+    ap.add_argument("--name", default="vgcbot", help="the bot's username on a local server")
     ap.add_argument("--format", default=DEFAULT_FORMAT)
     ap.add_argument("--team", default=None, help="team file (Showdown export or packed)")
     ap.add_argument("--teams", default=None, help="team pool to draw from when --team is not given")

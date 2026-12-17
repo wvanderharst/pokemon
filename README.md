@@ -22,7 +22,7 @@ The bots this design draws on (studied 2026-12-17):
 
 | Bot | Format | Model and training | Reported strength |
 |---|---|---|---|
-| [Wisp Coach](https://wispcoach.com) | Champions VGC Reg M-D | An AI coach: play it from Easy to Hard, have your Bo3 replays analysed turn by turn, test teams against the meta. Its architecture is not published. | n/a |
+| [Wisp Coach](https://wispcoach.com) | Champions VGC Reg M-D | An AI coach built on a VGC-playing AI: play it from Easy to Hard (open sheets, hidden spreads); replay analysis with your win chance after every decision, your costliest mistakes and what it would have played; a Lab to replay any position; team tests and a meta ranking made by the AI playing the most used teams against each other. Its model is not published. | n/a |
 | [MewsTruck](https://github.com/pkmnbotguy/mewstruck-vgc) | Champions VGC Reg M-C / M-D | 17.4M entity-token transformer (16 layers, d=256); joint two-slot policy (38×38 with a low-rank interaction head), 90-option preview head, 128-bin HL-Gauss value; League PPO + expert iteration on a Rust simulator (180M+ games on one RTX 5090); light 1–2 ply search and a Bayesian belief over hidden sets at play time | #3 on the [vgc.bot](https://vgc.bot) Reg M-D ladder (1726) |
 | [mikumiku37](https://github.com/rickyegl/vgc-miku-l4) (a replication) | Champions VGC Reg M-C | ~10M entity transformer, autoregressive two-slot head, preview head; league self-play PPO on [pikapro](https://github.com/spedr/pikapro-engine); belief sampling and Nash search at play time | #1 on the Showdown Reg M-C ladder |
 | [openVGCengine](https://github.com/HibikiDev/openVGCengine) | Every VGC format | Rust port of Showdown, transformer trained by PPO against a league; slot 2 chooses knowing slot 1; one-turn search against a human-reply model trained on replays; a coach panel | n/a |
@@ -201,6 +201,10 @@ In order of expected gain:
    the two slots, an HL-Gauss distributional value head, history features per Pokémon
    (last move, target, result).
 6. **Real teams** from tournaments in the pool, with a held-out set for evaluation.
+7. **Coach tools like Wisp's**, which only need what this bot already has: the value head
+   gives a win chance after every decision of a replay, the policy gives "what the bot
+   would have played", and the gap between the two values marks the costliest mistakes.
+   Self-play between the most used teams gives a meta ranking and a team test.
 
 ## Layout
 
