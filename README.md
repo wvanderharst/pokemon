@@ -230,7 +230,7 @@ games a second in one process; the teacher about 50.
 
 ## Quick start
 
-Needs Linux, macOS or Windows (WSL), git, Python 3.10+; Node.js 18+ for Showdown.
+Needs Linux, macOS or Windows (WSL), git, Python 3.10+; Node.js 22.18+ for Showdown.
 
 ```bash
 git clone https://github.com/wvanderharst/pokemon.git
@@ -408,6 +408,28 @@ Both have had 150 PPO iterations, win about 72% against the heuristic and are ev
 against each other. `base.pt` is stored in float16 (`python -m vgcbot.export`), which
 changed 2 of 4,178 decisions.
 
+### Online, on a free Hugging Face Space
+
+To play from any browser, phone included, with nothing installed, run the bot on a free
+Hugging Face Space (2 CPUs). It sleeps after 2 days without visitors, and the next visit
+wakes it in a minute or two.
+
+1. Make a free account at https://huggingface.co/join.
+2. Create a Space at https://huggingface.co/new-space with these settings:
+   - SDK **Docker**, template **Blank**.
+   - Hardware **CPU basic** (free).
+   - Visibility **Public**: Showdown's client cannot get into a private Space.
+3. In the Space, use Files > Add file > Upload files to add `space/Dockerfile` and
+   `space/README.md` from this repository. The README replaces the one Hugging Face
+   made.
+4. The build takes about 5–10 minutes: it clones this repository and runs `setup.sh`.
+   Then open `https://USER-SPACENAME.hf.space`, the Space's own address, not the
+   huggingface.co page. Play as described above.
+
+The Space plays the newest commit of this repository from when it was built; "Factory
+rebuild" in its settings picks up new ones. Anyone with the link can play the bot.
+This setup has not been run on Hugging Face yet.
+
 ### On ladders
 
 ```bash
@@ -463,6 +485,7 @@ In order of expected gain:
   scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
   checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py); python -m vgcbot.play plays it
   checkpoints/small.pt      the trained 1.6M bot
+  space/                    Dockerfile and README for a free Hugging Face Space that runs the bot
   vgcbot/
     encoder.py   battle -> tokens + legal-action masks
     actions.py   per-slot action space and joint rules

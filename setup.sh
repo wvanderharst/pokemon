@@ -5,7 +5,7 @@
 #   - Pokémon Showdown at a pinned commit, built, in pokemon-showdown/ (in this folder):
 #     only needed to play on a server, to check results on Showdown itself and
 #     to regenerate the team pool (SKIP_SHOWDOWN=1 bash setup.sh leaves it out)
-# Needs: git, Python 3.10+, and for Showdown Node.js 18+ (with npm).
+# Needs: git, Python 3.10+, and for Showdown Node.js 22.18+ (with npm).
 #
 #   bash setup.sh
 #   source .venv/bin/activate
@@ -18,7 +18,9 @@ SHOWDOWN_COMMIT=71f3f3178ae50583272f9686a29c6c3a877f3e6f  # 2026-12-16, Champion
 command -v python3 >/dev/null || { echo "Python 3.10+ is needed"; exit 1; }
 
 if [ "${SKIP_SHOWDOWN:-0}" != "1" ]; then
-  command -v node >/dev/null || { echo "Node.js 18+ is needed for Showdown (https://nodejs.org), or run with SKIP_SHOWDOWN=1"; exit 1; }
+  command -v node >/dev/null || { echo "Node.js 22.18+ is needed for Showdown (https://nodejs.org), or run with SKIP_SHOWDOWN=1"; exit 1; }
+  node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 18) ? 0 : 1)' \
+    || { echo "Showdown needs Node.js 22.18+, this is $(node --version) (https://nodejs.org)"; exit 1; }
   if [ ! -d pokemon-showdown ]; then
     git clone https://github.com/smogon/pokemon-showdown.git pokemon-showdown
   fi
