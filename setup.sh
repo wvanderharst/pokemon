@@ -35,6 +35,12 @@ if [ ! -d .venv ]; then
   python3 -m venv .venv
 fi
 .venv/bin/pip install --upgrade pip
+# Older NVIDIA GPUs: current torch builds (CUDA 13) start at the RTX 20-series and T4.
+# For a GTX 10-series (Pascal) or older card, TORCH_CUDA=cu126 bash setup.sh installs
+# torch 2.14 from the CUDA 12.6 index, the last prebuilt torch with kernels for it.
+if [ -n "${TORCH_CUDA:-}" ]; then
+  .venv/bin/pip install "torch==${TORCH_VERSION:-2.14.*}" --index-url "https://download.pytorch.org/whl/${TORCH_CUDA}"
+fi
 .venv/bin/pip install -r requirements.txt
 
 # Team pool and vocabularies are committed; regenerate them for another format:
@@ -44,7 +50,12 @@ fi
 
 .venv/bin/python - <<'EOF'
 import pikapro, torch
+from vgcbot.amp import cuda_bf16
+from vgcbot.arena import cuda_unsupported
 print("pikapro", pikapro.__version__, "| torch", torch.__version__, "| CUDA available:", torch.cuda.is_available(),
       "|", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU only")
+if torch.cuda.is_available():
+    why = cuda_unsupported()
+    print("GPU: " + (why if why else "usable" + (", bf16" if cuda_bf16() else ", fp32 (no native bf16)")))
 EOF
 echo "Ready. Activate with: source .venv/bin/activate"

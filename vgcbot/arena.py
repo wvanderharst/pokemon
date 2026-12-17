@@ -75,11 +75,49 @@ def wilson(wins: float, n: int, z: float = 1.96) -> tuple[float, float, float]:
     return p, centre - half, centre + half
 
 
+OLD_GPU_HELP = (
+    "For a GTX 10-series (Pascal) or older card, install torch 2.14 from the CUDA 12.6 index "
+    "(the last prebuilt torch with kernels for it): "
+    "pip install 'torch==2.14.*' --index-url https://download.pytorch.org/whl/cu126 "
+    "(setup.sh does this with TORCH_CUDA=cu126)."
+)
+
+
+def cuda_unsupported(index: int = 0) -> str | None:
+    """Why this torch cannot run on the GPU, or None if it can.
+
+    A torch build only carries kernels for some GPU generations: current ones
+    (CUDA 13) start at sm_75 (RTX 20-series, T4), so a GTX 10-series card
+    (sm_61) is "available" but fails at the first kernel."""
+    major, minor = torch.cuda.get_device_capability(index)
+    for arch in torch.cuda.get_arch_list():
+        kind, _, num = arch.partition("_")
+        if not num.isdigit():
+            continue
+        a_major, a_minor = int(num[:-1]), int(num[-1])
+        if kind == "sm" and a_major == major and a_minor <= minor:  # same generation, binary compatible
+            return None
+        if kind == "compute" and (a_major, a_minor) <= (major, minor):  # PTX, compiled for newer GPUs on load
+            return None
+    return (
+        f"torch {torch.__version__} has no kernels for {torch.cuda.get_device_name(index)} "
+        f"(sm_{major}{minor}); this build covers {' '.join(torch.cuda.get_arch_list())}. " + OLD_GPU_HELP
+    )
+
+
 def pick_device(name: str = "auto") -> torch.device:
     if name == "auto":
         if torch.cuda.is_available():
-            return torch.device("cuda")
-        if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            why = cuda_unsupported()
+            if why is None:
+                return torch.device("cuda")
+            print(f"warning: {why} Using the CPU.", flush=True)
+        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
             return torch.device("mps")
         return torch.device("cpu")
-    return torch.device(name)
+    device = torch.device(name)
+    if device.type == "cuda" and torch.cuda.is_available():
+        why = cuda_unsupported(device.index or 0)
+        if why is not None:
+            raise RuntimeError(why)
+    return device

@@ -332,7 +332,7 @@ def main(argv=None):
             from .workers import RolloutWorkers
 
             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix), concurrency=args.concurrency,
-                                     device=args.worker_device, max_batch=args.max_batch)
+                                     device=str(pick_device(args.worker_device)), max_batch=args.max_batch)
         else:
             learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
     else:

@@ -258,6 +258,36 @@ python -m vgcbot.train_ppo --init runs/bc/bc.pt --workers 8 --worker-device cuda
 Watch `rollout_s`, `update_s`, `battles_per_s` and `mean_batch` in `runs/ppo/log.jsonl`.
 Checkpoints are `runs/ppo/latest.pt` and `runs/ppo/iter_*.pt`.
 
+### Older GPUs (GTX 10-series)
+
+Current torch builds (CUDA 13) only have kernels for the RTX 20-series and T4 onwards
+(sm_75+). A GTX 1050 Ti or 1080 Ti (Pascal, sm_61) shows up as a GPU but fails at the
+first kernel. `--device auto` now detects this, prints what to install and uses the CPU;
+`--device cuda` stops with the same message. torch 2.14 from the CUDA 12.6 index is the
+last prebuilt torch for these cards: `TORCH_CUDA=cu126 bash setup.sh` installs it. The
+code was not run on torch 2.14 here. Pascal has no bf16, so `auto` precision trains in fp32.
+
+What a training step needs, measured on the CPU (FLOPs and the activations autograd keeps), per PPO minibatch of 1,024 turns:
+
+| Model | Compute, forward + backward | Activations | Weights, gradients, AdamW |
+|---|---|---|---|
+| small (1.6M, the trained bot) | 83 GFLOP | 0.8 GiB | 0.02 GiB |
+| base (9.6M, Jaxcalibur's size) | 559 GFLOP | 2.6 GiB (1.3 at minibatch 512) | 0.14 GiB |
+
+A PPO iteration of 512 battles updates on about 12.5 such minibatches. The update times
+for the two cards are estimates, at half their peak fp32 speed (2.1 and 11.3 TFLOPS):
+
+| PPO update per iteration | 4 CPU cores (here) | GTX 1050 Ti | GTX 1080 Ti |
+|---|---|---|---|
+| small | 6.5–7 s (measured) | ~1 s | well under 1 s |
+| base | ~26 s | ~7 s | ~1.5 s |
+
+The battles themselves stay on the CPU cores: about 5 s per 512 battles with the small
+model and 3 workers on 4 cores. So on a 1050 Ti machine, the small model's 150
+iterations take about 15 minutes instead of 30, and the base model becomes practical.
+On its 4 GB, train the base model with `--minibatch 512` and keep the rollout workers
+on the CPU: each worker on the GPU needs its own CUDA context.
+
 ### Checked without a GPU
 
 This project has not run on a real GPU yet. These checks run on a CPU (`tests/test_gpu.py`):

@@ -175,3 +175,23 @@ def test_real_gpu_matches_cpu():
     loss.backward()
     opt.step()
     assert torch.isfinite(loss)
+
+
+@pytest.mark.parametrize("cap, archs, ok", [
+    ((6, 1), ["sm_75", "sm_80", "sm_86", "sm_90", "sm_100", "sm_120"], False),  # GTX 1050 Ti on a CUDA 13 build
+    ((6, 1), ["sm_50", "sm_60", "sm_61", "sm_70", "sm_75", "sm_80", "sm_86", "sm_90"], True),  # on cu126
+    ((8, 9), ["sm_80", "sm_86", "sm_90"], True),  # RTX 4090 runs sm_86 code
+    ((7, 5), ["sm_75", "sm_80"], True),  # T4
+    ((10, 3), ["sm_80", "sm_90", "compute_90"], True),  # newer than the build: PTX
+    ((5, 2), ["sm_60", "sm_61", "compute_61"], False),  # older than everything
+])
+def test_cuda_unsupported_matches_gpu_generations(monkeypatch, cap, archs, ok):
+    from vgcbot import arena
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda i=0: cap)
+    monkeypatch.setattr(torch.cuda, "get_arch_list", lambda: archs)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda i=0: "a GPU")
+    why = arena.cuda_unsupported()
+    assert (why is None) == ok
+    if not ok:
+        assert "cu126" in why
