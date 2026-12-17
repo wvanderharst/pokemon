@@ -1,0 +1,23 @@
+[package]
+name = "vgcsim"
+version = "0.1.0"
+edition = "2021"
+description = "A fast Pokemon Champions VGC (doubles) battle engine for self-play training"
+license = "MIT"
+
+[lib]
+name = "vgcsim"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"
+
+[profile.test]
+opt-level = 2

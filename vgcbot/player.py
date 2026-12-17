@@ -1,0 +1,158 @@
+"""poke-env players.
+
+NeuralPlayer plays with the transformer through an InferenceBatcher. With
+record=True it keeps every decision (observation, action, log-prob, value)
+and, when a battle ends, the result (1 win, 0 loss, 0.5 tie) and, for every
+turn, what the opponent actually did (read from the battle log), which is
+what PPO trains on.
+
+RecordingHeuristicPlayer is poke-env's SimpleHeuristicsPlayer that also
+writes down its decisions the same way: the teacher for behaviour cloning,
+the warm start that ps-ppo, pokemon-showdown-rl and mikumiku used before
+self-play.
+"""
+
+from __future__ import annotations
+
+import numpy as np
+from poke_env.battle import AbstractBattle, DoubleBattle
+from poke_env.environment.doubles_env import DoublesEnv
+from poke_env.player import Player, SimpleHeuristicsPlayer
+from poke_env.player.battle_order import BattleOrder
+
+from .batcher import InferenceBatcher
+from .encoder import encode_battle, opponent_action_labels, opponent_choices, potential
+
+
+def battle_result(battle: AbstractBattle) -> float:
+    return 1.0 if battle.won else (0.0 if battle.lost else 0.5)
+
+
+def label_opponent_actions(battle: AbstractBattle, steps: list[dict]) -> None:
+    """Give every recorded turn decision its opponent-action labels ("opp")."""
+    choices = opponent_choices(battle)
+    for s in steps:
+        if s.get("kind", "turn") != "turn":
+            continue
+        if s.get("force"):  # a mid-turn replacement: the opponent chose nothing new
+            s["opp"] = np.full(2, -1, np.int64)
+        else:
+            s["opp"] = opponent_action_labels(s["obs"], choices.get(s["turn"]))
+
+
+class NeuralPlayer(Player):
+    def __init__(self, batcher: InferenceBatcher | None, *, record: bool = False, **kwargs):
+        super().__init__(**kwargs)
+        self.batcher = batcher
+        self.record = record
+        self._steps: dict[str, list[dict]] = {}
+        self.episodes: list[dict] = []
+        self.fallback_orders = 0
+
+    # Team preview -----------------------------------------------------------
+    def teampreview(self, battle: AbstractBattle):
+        return self._teampreview(battle)
+
+    async def _teampreview(self, battle: AbstractBattle) -> str:
+        obs = encode_battle(battle)
+        picks, logp, value = await self.batcher.preview(obs)
+        return self.preview_message(battle, obs, picks, logp, value)
+
+    def preview_message(self, battle: AbstractBattle, obs: dict, picks: list[int], logp: float, value: float) -> str:
+        """The /team message for the network's picks (and the record of it)."""
+        team = list(battle.team.values())
+        for i in picks:
+            team[i]._selected_in_teampreview = True
+        if self.record:
+            self._steps.setdefault(battle.battle_tag, []).append(
+                {"kind": "preview", "obs": obs, "picks": picks, "logp": logp, "value": value, "phi": potential(battle)}
+            )
+        return "/team " + "".join(str(i + 1) for i in picks)
+
+    # Turns ------------------------------------------------------------------
+    def choose_move(self, battle: AbstractBattle):
+        return self._choose(battle)
+
+    async def _choose(self, battle: AbstractBattle) -> BattleOrder:
+        assert isinstance(battle, DoubleBattle), "this bot plays doubles"
+        obs = encode_battle(battle)
+        a1, a2, logp, value = await self.batcher.act(obs)
+        return self.order_for(battle, obs, a1, a2, logp, value)
+
+    def order_for(self, battle: DoubleBattle, obs: dict, a1: int, a2: int, logp: float, value: float) -> BattleOrder:
+        """The order for the network's actions (and the record of it)."""
+        try:
+            order = DoublesEnv.action_to_order(np.array([a1, a2]), battle, strict=True)
+            ok = True
+        except ValueError:
+            self.fallback_orders += 1
+            order = self.choose_random_doubles_move(battle)
+            ok = False
+        if self.record and ok:
+            self._steps.setdefault(battle.battle_tag, []).append(
+                {
+                    "kind": "turn", "obs": obs, "a1": a1, "a2": a2, "logp": logp, "value": value,
+                    "phi": potential(battle), "turn": battle.turn, "force": any(battle.force_switch),
+                }
+            )
+        return order
+
+    def drop_last_step(self, battle: AbstractBattle) -> None:
+        """Forget the last recorded decision (the simulator refused its choice)."""
+        steps = self._steps.get(battle.battle_tag)
+        if steps:
+            steps.pop()
+
+    # End of battle ------------------------------------------------------------
+    def _battle_finished_callback(self, battle: AbstractBattle) -> None:
+        steps = self._steps.pop(battle.battle_tag, [])
+        if self.record and steps:
+            reward = battle_result(battle)
+            label_opponent_actions(battle, steps)
+            self.episodes.append(
+                {"steps": steps, "reward": reward, "final_phi": potential(battle), "opponent": battle.opponent_username}
+            )
+
+    def take_episodes(self) -> list[dict]:
+        out, self.episodes = self.episodes, []
+        return out
+
+
+class RecordingHeuristicPlayer(SimpleHeuristicsPlayer):
+    """The heuristic teacher; keeps every decision of every finished battle.
+
+    samples: dicts with obs, a1, a2, z (the result for this side) and opp
+    (the opponent-action labels).
+    """
+
+    def __init__(self, *args, record: bool = True, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.record = record
+        self._pending: dict[str, list[dict]] = {}
+        self.samples: list[dict] = []
+
+    def choose_move(self, battle: AbstractBattle):
+        order = super().choose_move(battle)
+        if self.record and isinstance(battle, DoubleBattle):
+            try:
+                a = DoublesEnv.order_to_action(order, battle, strict=True)
+            except (ValueError, AssertionError):
+                return order
+            if a[0] >= 0 and a[1] >= 0:
+                self._pending.setdefault(battle.battle_tag, []).append(
+                    {
+                        "obs": encode_battle(battle), "a1": int(a[0]), "a2": int(a[1]),
+                        "turn": battle.turn, "force": any(battle.force_switch),
+                    }
+                )
+        return order
+
+    def _battle_finished_callback(self, battle: AbstractBattle) -> None:
+        steps = self._pending.pop(battle.battle_tag, [])
+        if not steps:
+            return
+        label_opponent_actions(battle, steps)
+        z = battle_result(battle)
+        for s in steps:
+            s["z"] = z
+        self.samples += steps

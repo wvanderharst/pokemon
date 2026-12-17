@@ -1,1 +1,482 @@
-# pokemon
+# vgc_bot: a transformer bot for Pokémon VGC
+
+A bot for VGC doubles in the current format, **Pokémon Champions VGC 2026 Reg M-D**
+(`gen9championsvgc2026regmd`, Mega Evolution), built the way the strongest transformer
+Pokémon bots of 2026 are built, Jaxcalibur above all: Pokémon and their moves as tokens in
+a transformer, a win-probability value and an opponent-action head, behaviour cloning as
+an optional warm start, then PPO self-play against a league. It trains on
+[pikapro](https://github.com/spedr/pikapro-engine), Showdown's simulator ported to Rust
+(MIT, no use restrictions), in-process and over as many cores as there are; it plays on
+Pokémon Showdown through [poke-env](https://github.com/hsahovic/poke-env); it runs on a
+GPU (or a CPU for small runs).
+
+- [What it is based on](#what-it-is-based-on)
+- [How the bot works](#how-the-bot-works)
+- [Results so far](#results-so-far)
+- [Quick start](#quick-start)
+- [Running on a GPU](#running-on-a-gpu)
+- [Playing against people and bots](#playing-against-people-and-bots)
+- [What to build next](#what-to-build-next)
+- [Layout](#layout)
+
+## What it is based on
+
+The bots this design draws on (studied 2026-12-17):
+
+| Bot | Format | Model and training | Reported strength |
+|---|---|---|---|
+| [Jaxcalibur](https://jaxcalibur.github.io/) | Gen 9 Random Battle (singles) | 8.5M non-causal transformer, pre-RMSNorm, separate MLP weights per token kind; tokens for the field, actives, each candidate move, both teams, the last 16 events and 24 damage-calc matchups; heads for the policy, p(win), the opponent's next action and the opponent's hidden set. Pure self-play PPO + GAE (reward 1/0, undiscounted), entropy + "zero-avoiding" KL-to-uniform; ~100M games in a week on one H100 using a battle engine rewritten in JAX that runs on the GPU. pUCT search at play time only (+100–150 Elo). Code and weights not released. | #1 on the Showdown ladder on and off in August 2026, peak 2557 Elo, GXE 95.3 |
+| [Wisp Coach](https://wispcoach.com) | Champions VGC Reg M-D | An AI coach built on a VGC-playing AI: play it from Easy to Hard (open sheets, hidden spreads); replay analysis with your win chance after every decision, your costliest mistakes and what it would have played; a Lab to replay any position; team tests and a meta ranking made by the AI playing the most used teams against each other. Its model is not published. | n/a |
+| [MewsTruck](https://github.com/pkmnbotguy/mewstruck-vgc) | Champions VGC Reg M-C / M-D | 17.4M entity-token transformer (16 layers, d=256); joint two-slot policy (38×38 with a low-rank interaction head), 90-option preview head, 128-bin HL-Gauss value; League PPO + expert iteration on a Rust simulator (180M+ games on one RTX 5090); light 1–2 ply search and a Bayesian belief over hidden sets at play time | #3 on the [vgc.bot](https://vgc.bot) Reg M-D ladder (1726) |
+| [mikumiku37](https://github.com/rickyegl/vgc-miku-l4) (a replication) | Champions VGC Reg M-C | ~10M entity transformer, autoregressive two-slot head, preview head; league self-play PPO on [pikapro](https://github.com/spedr/pikapro-engine); belief sampling and Nash search at play time | #1 on the Showdown Reg M-C ladder |
+| [openVGCengine](https://github.com/HibikiDev/openVGCengine) | Every VGC format | Rust port of Showdown, transformer trained by PPO against a league; slot 2 chooses knowing slot 1; one-turn search against a human-reply model trained on replays; a coach panel | n/a |
+| [ps-ppo](https://github.com/Nebraskinator/ps-ppo) | Gen 9 Random Battle | Transformer over 15 tokens (actor, critic, field, 12 Pokémon) with an attention mask that keeps the board tokens apart from the heads; BC on a heuristic, then PPO self-play, no search | 1900+ |
+| [pokemon-showdown-rl](https://github.com/GuraseesWasNotAvailable/pokemon-showdown-rl) | Gen 9 Random Battle | 14.5M transformer, 64 turns of history, imitation then PPO self-play with a league | peak 2466 |
+| [Metamon](https://github.com/UT-Austin-RPL/metamon) | Singles OU, Gens 1–4 and 9 | Transformers up to 200M parameters, offline RL on human replays and self-play | #1 on the Gen 1 OU ladder |
+| [VGC-Bench](https://github.com/cameronangliss/vgc-bench) | VGC Reg formats | Benchmark: BC on open-team-sheet replays, PSRO self-play, LLM and heuristic players; [battle logs](https://huggingface.co/datasets/cameronangliss/vgc-battle-logs) on Hugging Face | n/a |
+
+### Jaxcalibur in detail
+
+Jaxcalibur's [write-up](https://jaxcalibur.github.io/) is the clearest account of how a
+transformer Pokémon bot reaches the top of a ladder. The parts that matter here:
+
+- **Design like AlphaGo Zero.** A network predicts the best action and the win chance;
+  self-play makes it better; search at play time adds a little on top. The author's view:
+  most of the strength is the network (search adds 100–150 Elo), and smaller networks
+  trained longer beat larger ones trained less.
+- **Tokens.** 1 field, 2 active Pokémon, 5 candidate moves, 6 + 6 team tokens (unknown
+  opponents masked), 16 recent events, and 24 matchup tokens with damage calcs that join
+  half-way through the network. Each team token emits its "switch here" logit and each
+  move token its "use" and "Tera + use" logits. Token kinds have their own MLP weights.
+- **Training.** PPO + GAE, reward 1 for a win and 0 for a loss, no discount. Entropy bonus
+  plus a zero-avoiding term (KL from the uniform policy) so situational moves such as
+  Encore never fall to probability 0. Auxiliary losses: p(win) (the value), the
+  opponent's item/ability/moves/Tera, and the opponent's next action, which "made the bot
+  substantially stronger".
+- **Engine.** Battles reimplemented in pure JAX, vmapped and jitted on the GPU; every step
+  type is always computed and only the relevant result kept, so a whole batch has one
+  shape. About 100M self-play games in a week on one H100. No search during training.
+- **Search.** pUCT adapted to Pokémon: simultaneous moves (edges sampled from positive
+  regret plus the prior, which tends to regret matching, a mixed Nash strategy);
+  randomness re-rolled on every rollout with nodes stored by state hash (HP in 10
+  buckets); 32 sampled "worlds" for the opponent's hidden information; the simulated
+  opponent stops searching when we do something it could not foresee, so hidden
+  information does not leak. Depth 4 (two turns), 20,480 rollouts in a few seconds on a GPU.
+
+What this bot took from it: move tokens that emit their own logits, MLP weights per token
+kind with pre-RMSNorm, the value as a win probability trained on 1/0 results, the
+opponent-action head (labels read from the battle log), and the zero-avoiding term. Still
+to take: event-history and damage-calc matchup tokens, hidden-set prediction (for closed
+team sheets), a GPU or Rust simulator, and search.
+
+Wisp's YouTube videos ("We Trained an AI to Play Pokémon Doubles" and later ones) report
+11–170 million games per study, which also points to a fast custom engine.
+
+What they agree on, and this bot copies:
+
+1. **Pokémon as tokens.** A battle is a set of entities, and attention lets each Pokémon
+   look at the others (a switch-in at the threat, a move at its target). Flattened MLPs
+   plateau much lower (ps-ppo: about 1100 against 1900+).
+2. **Coordinated slots.** In doubles the two actions depend on each other (Fake Out +
+   Trick Room, Protect + Earthquake). MewsTruck measured 8.7 points lost when slots were
+   chosen independently.
+3. **Self-play against a league** (from a warm start, or from scratch as Jaxcalibur), so
+   the policy does not overfit to its latest self.
+4. **Auxiliary predictions** (win chance, the opponent's next action, hidden sets) shape
+   what the network learns.
+5. **A fast simulator** is what scales: the top bots play hundreds of millions of games on
+   Rust or JAX engines, not on Showdown itself.
+
+## How the bot works
+
+**Input** (`vgcbot/encoder.py`). Our six Pokémon (in `battle.team` order), their six
+(team preview order, merged with what is known), the four moves of each of our two
+active Pokémon and the field.
+Each Pokémon token has embeddings for species, item, ability and four moves, plus HP,
+status, boosts, types, base stats, our real stats, 61 volatile effects, Protect counter
+and Mega state. Each move adds power, accuracy, priority, type, category, target kind,
+effect flags, STAB and how well it hits each foe in front. The field token has weather,
+terrain, Trick Room, both sides' conditions (Tailwind with turns, screens, ...), turn and
+Mega use. Only what a player can see goes in: hidden moves, items and abilities stay
+"unknown" until revealed or shown on an open team sheet. Opponent Pokémon count as
+brought, and for the HP balance, only once they have come onto the field.
+
+**Model** (`vgcbot/model.py`, version 2). A pre-RMSNorm transformer (default 6 layers,
+d=256, 8 heads, 9.6M parameters; `--model small` is 1.6M for CPU tests, `--model large`
+is 8 layers and 12.2M) over 25 tokens: 4 query tokens (slot 1, slot 2, critic, preview),
+12 Pokémon, 8 moves and the field. Attention is shared; each kind of token (query,
+Pokémon, move, field) has its own feed-forward weights. Board tokens attend only to each
+other; each query token reads the board.
+
+- **Slot policy, 107 actions per slot** (poke-env's layout): pass, switch (a pointer over
+  our six), and each move token scores its move for every target and gimmick, plus a term
+  comparing it with the token of the Pokémon it would hit.
+- **Joint choice.** Slot 2 is sampled after slot 1 with slot 1's action added to its
+  query, and rules remove what Showdown refuses: both switching to the same Pokémon, both
+  Mega Evolving, both passing when a replacement must come in.
+- **Team preview.** A pointer network picks 4 of our 6 in order; the first two lead.
+- **Value.** The critic token predicts the win probability (sigmoid, trained with
+  cross-entropy), which is also what a coach would show after every decision.
+- **Opponent action** (auxiliary). For each opposing active Pokémon: which of its four
+  moves it uses, or whether it switches. Labels come from the battle log (each opposing
+  slot's first action of the turn), so they exist against any opponent; with open team
+  sheets about three quarters of the opponent's choices get a label.
+
+**Batched inference** (`vgcbot/batcher.py`). Every live battle sends its decision to one
+queue; the queue goes through the model in one forward pass (bf16 on a GPU, see
+`vgcbot/amp.py`). With hundreds of battles at once, the GPU sees large batches.
+
+**Battles** (`vgcbot/sim.py`, `vgcbot/workers.py`). Training and evaluation play on
+pikapro 0.3.0 (`championsvgc` is Reg M-D), in the Python process, with no server. Each
+side's client is a poke-env `DoubleBattle` that pikapro's `Feeder` keeps in sync from that
+side's protocol lines and requests, as a websocket client is. So the encoder, the
+opponent-action labels and the action layout are the ones used on Showdown, and a model
+trained on pikapro plays on Showdown unchanged (the same checkpoint scores the same
+against the heuristic on both; see the results). One round of every live battle goes
+through the model in one forward pass. Per decision, Python costs about 1 ms (encoding
+0.55 ms, poke-env reading the protocol, the order) and the engine a few percent of that,
+so `train_ppo --workers N` splits the battles over N processes, each with a copy of the
+learner and the league; the learner trains on all their episodes. `--engine showdown`
+still trains on local Showdown servers.
+
+**Training.**
+1. `train_bc`: the heuristic teacher (poke-env's `SimpleHeuristicsPlayer`) plays itself
+   on pikapro (about 50 games a second on one core); the policy learns its joint actions,
+   the value head the win probability and the opponent head what the other side did.
+2. `train_ppo`: PPO with the learner playing itself (both seats learn), frozen past
+   snapshots (the league) and the heuristic bot. Reward: 1 for a win, 0 for a loss, plus
+   potential-based shaping on the HP balance (`--shaping 0` for Jaxcalibur's pure
+   result). GAE with γ=1, λ=0.95. Loss: clipped PPO, value cross-entropy, entropy bonus,
+   zero-avoiding KL-from-uniform (`--za-coef`) and opponent-action cross-entropy
+   (`--opp-coef`). Updates run on the GPU.
+3. `evaluate`: win rate against a fixed opponent on 50 held-out teams, with a 95%
+   interval, on pikapro or (`--engine showdown`) on local Showdown servers.
+
+**Teams** (`data/teams_regmd.packed`). 300 Reg M-D teams, built from Showdown's own
+Champions random-doubles sets (Species Clause, Item Clause, at most two Mega Stones) and
+each checked with Showdown's validator for Reg M-D. They are plausible, not
+tournament-tuned; real teams (pokepast.es, tournament data) should be mixed in.
+
+## Results so far
+
+Measured in a cloud session **without a GPU** (4 CPU cores), with the small models, so
+these numbers show that the pipeline learns, not how strong it can get. Win rates are on
+the 50 held-out teams, with 95% Wilson intervals; no game needed an illegal-move fallback.
+
+Version 1 (17 tokens, tanh value, 1.0M parameters):
+
+| Model | vs random | vs heuristic teacher | vs its BC start |
+|---|---|---|---|
+| Untrained | ~50% | n/a | n/a |
+| BC on 600 teacher games, 3 epochs | 87.5% (200 games) | 27.5% (200 games) | n/a |
+| BC on 4,000 teacher games, 8 epochs (joint accuracy 82%) | | 51.5% [46.6, 56.4] (400) | n/a |
+| + PPO, 40 iterations of 256 battles | | **59.3%** [54.4, 64.0] (400) | **65.3%** [60.5, 69.8] (400) |
+
+Version 1's PPO run still had the open-team-sheet bug fixed in version 2 (the HP-balance
+shaping counted the wrong four opposing Pokémon).
+
+Version 2 (25 tokens, win probability, opponent-action head, 1.6M parameters), BC on
+4,000 teacher games (joint accuracy 83%), then PPO. "Showdown" columns are 400 games on
+local Showdown servers, "pikapro" columns 1,000 games on pikapro:
+
+| Model | vs heuristic, Showdown | vs heuristic, pikapro | head to head, pikapro |
+|---|---|---|---|
+| BC start | 54.0% [49.1, 58.8] | 54.2% [51.1, 57.3] | n/a |
+| + PPO on Showdown, 40 iterations of 256 battles, zero-avoid weight 0.005 | 55.5% [50.6, 60.3] | 58.8% [55.7, 61.8] | 52.0% [47.1, 56.9] vs BC start (Showdown) |
+| + PPO on pikapro, 50 iterations of 512 battles, zero-avoid 0.0005 | | 65.0% [62.0, 67.9] | |
+| + PPO on pikapro, 100 iterations | | 69.6% [66.7, 72.4] | |
+| + PPO on pikapro, **150 iterations** (30 minutes) | **67.5%** [62.8, 71.9] | **72.4%** [69.5, 75.1] | **65.6%** [62.6, 68.5] vs BC start, **68.3%** [65.4, 71.1] vs PPO on Showdown, 98.4% vs random |
+
+- **pikapro and Showdown agree.** The same checkpoints score the same against the
+  heuristic on both engines (54.0% and 54.2%, 55.5% and 58.8%, 67.5% and 72.4%: every
+  pair of intervals overlaps), so what is learned on pikapro holds on Showdown.
+- **The zero-avoiding term needs a small weight here.** At 0.005 (the first v2 run) it
+  pushed the policy toward uniform (turn entropy 0.5 → 1.0 in 40 iterations) and PPO
+  gained nothing over the BC start; at 0.0005 entropy stayed at 0.5–0.9 and PPO kept
+  improving to the end of the run (`--za-coef`, default now 0.0005).
+- No game in any of these evaluations, and none of the 76,800 training battles on pikapro,
+  ended in an error, a rejected choice or an illegal-move fallback.
+- Since these were measured, pikapro evaluations also seed Python's `random`, which
+  poke-env's heuristic draws from, so the same `--seed` now gives the same games and the
+  same result. Re-measured that way, the 150-iteration bot scores 71.8% [68.9, 74.5].
+
+The **base model** (9.6M parameters, about Jaxcalibur's size) was trained by
+`scripts/train_base.sh` in 2 hours on the same 4 CPU cores. BC used 8,000 teacher games on
+pikapro (joint accuracy 79.5%). PPO used the same settings as the small model: 150
+iterations of 512 battles, about 37 s each (10 s of battles, 27 s of updates). All
+results below are 1,000 seeded games on pikapro:
+
+| Model | vs heuristic | head to head |
+|---|---|---|
+| Base, BC start | 44.8% [41.7, 47.9] | n/a |
+| + PPO, 50 iterations | 65.1% [62.1, 68.0] | n/a |
+| + PPO, 150 iterations | **72.3%** [69.4, 75.0] | 77.1% [74.4, 79.6] vs its BC start; **50.3%** [47.2, 53.4] vs the small bot after 150 iterations; 98.8% vs random |
+
+- **The bigger model is not stronger yet at this budget.** Both models reached the same
+  strength after the same 76,800 training battles (72.3% and 71.8% against the heuristic,
+  50.3% head to head). The base model started 10 points lower from BC and caught up.
+  Whether it pulls ahead with more training is untested. More training per hour is what a
+  GPU buys: on this CPU a base-model iteration took 3.1 times as long as a small-model one
+  (37 s against 12 s).
+- No battle ended in an error or a fallback. The engine rejected 26 choices, for example
+  a move that turned out to be unavailable, which Showdown also reports. Each time the bot
+  was asked again and chose again.
+
+**Throughput** on 4 shared CPU cores, the 1.6M model, no GPU: PPO rollouts on pikapro with
+3 worker processes play about 105 battles a second (512 battles in 5 s; one process: 256
+in 8.5 s; Showdown servers: 256 in 14–16 s); the PPO update on the CPU (6–7 s an
+iteration) is now the larger part, which a GPU takes over. Evaluation plays about 60
+games a second in one process; the teacher about 50.
+
+## Quick start
+
+Needs Linux, macOS or Windows (WSL), git, Python 3.10+; Node.js 18+ for Showdown.
+
+```bash
+cd vgc_bot
+bash setup.sh                     # .venv with torch, poke-env, pikapro + Showdown at a pinned commit
+source .venv/bin/activate
+export SHOWDOWN_DIR=$PWD/pokemon-showdown
+python -m pytest                  # unit tests + pikapro battles (+ Showdown battles if a server runs on 8000)
+
+# 1. Behaviour cloning (the teacher plays itself on pikapro, then the model learns from it)
+python -m vgcbot.train_bc --games 4000 --model small --epochs 8 --out runs/bc
+
+# 2. PPO self-play from the BC model, with 3 rollout processes
+python -m vgcbot.train_ppo --init runs/bc/bc.pt --workers 3 --battles-per-iter 512 --iters 150 --out runs/ppo
+
+# 3. Evaluate on held-out teams: on pikapro, then on Showdown itself
+python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 1000
+python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent ckpt:runs/bc/bc.pt --n 1000
+python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 400 --engine showdown --ports 8000 8001
+```
+
+`bash scripts/train_small.sh` runs these three steps as in the results above (about 45
+minutes on 4 CPU cores); `bash scripts/train_base.sh` does the same for the 9.6M base model
+(about 2.5 hours on 4 CPU cores).
+
+**Interrupted runs continue where they stopped.** With `--resume`, `train_ppo` continues
+from the last finished iteration. It saves the model, the optimizer, the random states and
+the league to `resume.pt` every iteration, and the result has exactly the weights of an
+uninterrupted run. `train_bc --resume` reuses the games it collected and its finished
+epochs. Both scripts pass `--resume` and skip finished steps, so after a crash, a reboot or
+a closed terminal, run the same command again. Checkpoints are written to a temporary file
+and renamed, so a kill during a save leaves the previous file intact. To keep a long run
+alive when the terminal closes: `nohup bash scripts/train_base.sh > train.log 2>&1 &`.
+
+With `--engine showdown` the scripts start the Showdown servers they need on the given
+ports and stop them at the end (servers already running are left alone). `runs/` is
+git-ignored.
+
+## Running on a GPU
+
+Everything picks the device itself (`--device auto`: CUDA, then Apple MPS, then CPU).
+On a Linux machine with an NVIDIA GPU, `setup.sh` installs PyPI's torch, which is the CUDA
+build; it prints the GPU it found at the end.
+
+The learner's PPO updates run on the GPU. The battles run on the CPU, in pikapro, and
+the Python around each decision is what limits them, so use the cores: `--workers` rollout
+processes (about one per two cores), each playing `--concurrency` battles at once. The
+workers run their copy of the network on the CPU by default; `--worker-device cuda`
+puts it on the GPU too (each worker has its own CUDA context).
+
+```bash
+# e.g. a 16-core machine with one GPU
+python -m vgcbot.train_bc --model base --games 40000 --epochs 10 --batch 1024 --out runs/bc
+python -m vgcbot.train_ppo --init runs/bc/bc.pt --workers 8 --worker-device cuda \
+    --battles-per-iter 4096 --concurrency 512 --max-batch 2048 --minibatch 4096 --iters 2000 --out runs/ppo
+```
+
+Watch `rollout_s`, `update_s`, `battles_per_s` and `mean_batch` in `runs/ppo/log.jsonl`.
+Checkpoints are `runs/ppo/latest.pt` and `runs/ppo/iter_*.pt`.
+
+### Older GPUs (GTX 10-series)
+
+Current torch builds (CUDA 13) only have kernels for the RTX 20-series and T4 onwards
+(sm_75+). A GTX 1050 Ti or 1080 Ti (Pascal, sm_61) shows up as a GPU but fails at the
+first kernel. `--device auto` now detects this, prints what to install and uses the CPU;
+`--device cuda` stops with the same message. torch 2.14 from the CUDA 12.6 index is the
+last prebuilt torch for these cards: `TORCH_CUDA=cu126 bash setup.sh` installs it.
+(PyPI's torch 2.14 is a CUDA 13 build, so it needs that index.) On torch 2.14.1 the tests
+pass and the trained bot's seeded evaluation is identical (718 of 1,000), run on the CPU
+here; the cu126 build on a Pascal card is untested. Pascal has no bf16, so `auto`
+precision trains in fp32.
+
+What a training step needs, measured on the CPU (FLOPs and the activations autograd keeps), per PPO minibatch of 1,024 turns:
+
+| Model | Compute, forward + backward | Activations | Weights, gradients, AdamW |
+|---|---|---|---|
+| small (1.6M, the trained bot) | 83 GFLOP | 0.8 GiB | 0.02 GiB |
+| base (9.6M, Jaxcalibur's size) | 559 GFLOP | 2.6 GiB (1.3 at minibatch 512) | 0.14 GiB |
+
+A PPO iteration of 512 battles updates on about 12.5 such minibatches. The update times
+for the two cards are estimates, at half their peak fp32 speed (2.1 and 11.3 TFLOPS):
+
+| PPO update per iteration | 4 CPU cores (here) | GTX 1050 Ti | GTX 1080 Ti |
+|---|---|---|---|
+| small | 6.5–7 s (measured) | ~1 s | well under 1 s |
+| base | ~26 s | ~7 s | ~1.5 s |
+
+The battles themselves stay on the CPU cores: about 5 s per 512 battles with the small
+model and 3 workers on 4 cores. So on a 1050 Ti machine, the small model's 150
+iterations take about 15 minutes instead of 30, and the base model becomes practical.
+On its 4 GB, train the base model with `--minibatch 512` and keep the rollout workers
+on the CPU: each worker on the GPU needs its own CUDA context.
+
+### Checked without a GPU
+
+This project has not run on a real GPU yet. These checks run on a CPU (`tests/test_gpu.py`):
+
+- **Fake CUDA.** The model, sampling, the joint-action mask and the losses run on
+  FakeTensorMode `cuda` tensors. A fake tensor has a device, shape and dtype but no
+  values, so any step that would make the GPU wait for the host (boolean indexing,
+  `.item()`, `Categorical`'s argument checks) fails. Three such steps were found and
+  replaced with elementwise code. Sampling now uses the Gumbel-max trick. PPO's logging
+  reads all its numbers in one transfer per minibatch.
+- **Training step on the meta device.** Backward, gradient clipping and an AdamW step.
+  Autograd needs a real CUDA device, so this part of the check runs on the meta device.
+- **bf16 for real, on the CPU.** `VGCBOT_AMP=bf16` turns on the GPU's mixed precision on
+  any device. Rollout workers inherit the setting. Its first run found a crash that the
+  first bf16 batch on a GPU would also have hit: the move logits came out of the heads in
+  bf16 while the logit table was fp32, and `scatter` needs one dtype. This is fixed.
+- **A real GPU**, when there is one: `pytest tests/test_gpu.py` runs a CPU-vs-GPU
+  comparison and a bf16 training step on it.
+
+The whole pipeline, run in bf16 on the CPU with the same data, seeds and battles as fp32:
+
+| Step | fp32 | bf16 |
+|---|---|---|
+| Greedy decisions of the 150-iteration bot (4,178 stored turns) | | same joint action 99.4%; p(win) differs by 0.001 on average |
+| Same bot vs heuristic, the same 1,000 battles | 71.8% [68.9, 74.5] | 74.4% [71.6, 77.0] |
+| BC: 1,000 teacher games, small model, 4 epochs | loss 1.767, joint accuracy 51.3% | loss 1.768, joint accuracy 51.2% |
+| PPO: 6 more iterations from that bot, learner and 3 rollout workers in bf16 | | 0 errors; entropy, KL and clip fraction in the fp32 run's range; 69.1% [66.2, 71.9] vs heuristic |
+
+On these CPUs bf16 is not faster: a PPO update took 7.3–8.3 s, against 6.6–7.4 s in
+fp32. Only a GPU makes bf16 pay.
+
+The default, `VGCBOT_AMP=auto`, uses bf16 only on GPUs with native bf16 (NVIDIA Ampere
+or newer: A100, H100, L4, RTX 30xx/40xx). Elsewhere it uses fp32: on the CPU, and on a
+T4, Colab's and Kaggle's free GPU, which only emulates bf16. `VGCBOT_AMP=off` forces fp32.
+
+None of this measures speed or memory on a GPU, or checks several CUDA processes
+sharing one GPU (`--worker-device cuda`). A free Colab or Kaggle T4 would answer that:
+`bash setup.sh`, `pytest tests/test_gpu.py`, then `scripts/train_small.sh`.
+
+**The next ceiling is Python per decision** (about 1 ms: encoding and poke-env), not the
+engine (pikapro plays about 20,000 Champions VGC battles a second per thread). Moving the
+encoder into Rust (pikapro's `Encoder` trait, run on its worker threads by its `VecEnv`)
+removes it; beyond that is Jaxcalibur's end state, the engine itself on the GPU.
+
+## Playing against people and bots
+
+### Play against it in your browser
+
+```bash
+bash setup.sh                  # once: the Python packages and Showdown (needs Node.js)
+source .venv/bin/activate
+python -m vgcbot.play          # the newest trained bot, checkpoints/base.pt
+```
+
+This starts a Showdown server on your machine, logs the bot in as `vgcbot` and prints
+the steps:
+
+1. Open http://localhost:8000. It forwards to https://localhost.psim.us, which is
+   Showdown's own client connected to your server.
+2. Pick any name.
+3. In the Teambuilder, import a team for "[Gen 9 Champions] VGC 2026 Reg M-D".
+   `data/teams_regmd.txt` has 300 of them.
+4. Find the user `vgcbot` and challenge it.
+
+The bot brings a random team from its pool each battle. It accepts challenges from anyone
+until you press Ctrl+C. Options:
+
+- `--ckpt runs/ppo/latest.pt` plays a bot you trained.
+- `--sample` makes it less predictable.
+- `--port` uses another port.
+
+Running it on another computer, such as a GPU server, works the same way: open that
+computer's address instead of localhost.
+
+Two trained bots ship in `checkpoints/`:
+
+- `base.pt` (19 MB), the default and the newest: the 9.6M-parameter bot.
+- `small.pt` (6 MB): the 1.6M one, played with `--ckpt checkpoints/small.pt`.
+
+Both have had 150 PPO iterations, win about 72% against the heuristic and are even
+against each other. `base.pt` is stored in float16 (`python -m vgcbot.export`), which
+changed 2 of 4,178 decisions.
+
+### On ladders
+
+```bash
+# vgc.bot, a rated ladder for VGC bots (register at https://vgc.bot/account first)
+export ARENA_BOT_NAME="My Bot" ARENA_BOT_TOKEN=...   # never commit the token
+python -m vgcbot.play --ckpt runs/ppo/latest.pt --server vgcbot \
+    --format gen9championsvgc2026regmdots --team my_team.txt
+```
+
+On the public Showdown server, bots must use a registered bot account and are only
+matched against players who opted in with `/allowbots`; a bot playing rated games on a
+normal account breaks Showdown's rules. `--server showdown --accept-from NAME` only
+accepts challenges from that user.
+
+## What to build next
+
+In order of expected gain:
+
+1. **No Python per decision.** The encoder in Rust on pikapro's `VecEnv` worker threads
+   (its `Encoder` trait reads the same player view poke-env does), with the action masks
+   and orders from pikapro's factored action space; the model then sees batches of
+   thousands from one process. The end state for GPU scale is Jaxcalibur's: the battle
+   engine itself on the GPU, with self-play never leaving the device.
+2. **Human data.** Behaviour cloning on VGC-Bench's open-team-sheet replays (or freshly
+   scraped Reg M-D replays) instead of the heuristic teacher, weighted by rating.
+3. **Search at play time.** A one-turn simultaneous-move search over the policy's top
+   joint actions against the likely replies (the opponent-action head gives them), with
+   the value net at the leaves (what openVGCengine, mikumiku and MewsTruck do; MewsTruck
+   reports +2–5 points), then Jaxcalibur's regret-matching pUCT for deeper search.
+4. **Closed team sheets.** A belief over the opponent's hidden sets from usage stats or
+   tournament teams, fed into the encoder (CTS is half of the vgc.bot ladders).
+5. **Model upgrades that were measured elsewhere:** Jaxcalibur's event-history tokens
+   (last 16 moves and switches) and damage-calc matchup tokens joining half-way; hidden
+   set prediction (item, ability, moves) for closed team sheets; a low-rank joint-action
+   term between the two slots; an HL-Gauss distributional value head.
+6. **Real teams** from tournaments in the pool, with a held-out set for evaluation.
+7. **Coach tools like Wisp's**, which only need what this bot already has: the value head
+   gives a win chance after every decision of a replay, the policy gives "what the bot
+   would have played", and the gap between the two values marks the costliest mistakes.
+   Self-play between the most used teams gives a meta ranking and a team test.
+
+## Layout
+
+```
+vgc_bot/
+  setup.sh, requirements.txt
+  data/teams_regmd.packed   300 validated Reg M-D teams (one packed team per line)
+  data/teams_regmd.txt      the same, readable
+  data/vocab.json           species, moves, items, abilities (Showdown + Champions)
+  scripts/gen_teams.js      builds and validates a team pool for a format
+  scripts/gen_vocab.js      writes the vocabularies
+  scripts/train_small.sh    BC, PPO and evaluation on pikapro, as in the results
+  scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
+  checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py); python -m vgcbot.play plays it
+  checkpoints/small.pt      the trained 1.6M bot
+  vgcbot/
+    encoder.py   battle -> tokens + legal-action masks
+    actions.py   per-slot action space and joint rules
+    model.py     the transformer and its heads
+    policy.py    sampling and log-probs (play, PPO, BC)
+    amp.py       mixed precision: bf16 on GPUs that have it, VGCBOT_AMP to force or turn off
+    batcher.py   one GPU forward pass for many live battles
+    player.py    poke-env players (neural, recording teacher)
+    sim.py       battles in-process on pikapro, every decision of a round in one batch
+    workers.py   rollout processes for PPO on pikapro
+    arena.py     running many matchups on local Showdown servers
+    train_bc.py, train_ppo.py, evaluate.py, play.py, export.py
+    teams.py, servers.py, vocab.py
+  engine/        a Rust engine of our own, started then put on hold for pikapro (data layer only)
+  scripts/gen_engine_data.js   exports Showdown's Champions data for engine/
+  tests/         action layout, model consistency, battle-log labels, pikapro battles, live Showdown battles,
+                 resuming interrupted training, browser play (a scripted challenger),
+                 GPU readiness (fake CUDA, bf16 on the CPU, a real GPU when there is one)
+```
