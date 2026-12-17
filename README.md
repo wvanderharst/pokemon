@@ -230,7 +230,17 @@ python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 400
 ```
 
 `bash scripts/train_small.sh` runs these three steps as in the results above (about 45
-minutes on 4 CPU cores).
+minutes on 4 CPU cores); `bash scripts/train_base.sh` does the same for the 9.6M base model
+(about 2.5 hours on 4 CPU cores).
+
+**Interrupted runs continue where they stopped.** With `--resume`, `train_ppo` continues
+from the last finished iteration. It saves the model, the optimizer, the random states and
+the league to `resume.pt` every iteration, and the result has exactly the weights of an
+uninterrupted run. `train_bc --resume` reuses the games it collected and its finished
+epochs. Both scripts pass `--resume` and skip finished steps, so after a crash, a reboot or
+a closed terminal, run the same command again. Checkpoints are written to a temporary file
+and renamed, so a kill during a save leaves the previous file intact. To keep a long run
+alive when the terminal closes: `nohup bash scripts/train_base.sh > train.log 2>&1 &`.
 
 With `--engine showdown` the scripts start the Showdown servers they need on the given
 ports and stop them at the end (servers already running are left alone). `runs/` is
