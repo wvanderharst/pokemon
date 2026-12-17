@@ -45,7 +45,7 @@ from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
-from .model import ModelConfig, build_model, load_checkpoint, save_checkpoint
+from .model import ModelConfig, atomic_save, build_model, load_checkpoint, save_checkpoint
 from .policy import evaluate, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .teams import load_pool, split_pool
@@ -183,15 +183,22 @@ class League:
         self.max_batch = max_batch
         self.members: list[tuple[str, InferenceBatcher]] = []
         self.agents: dict[str, object] = {}
+        self.paths: dict[str, str] = {}  # where each member's weights are saved, for --resume
 
-    def add(self, name: str, model) -> None:
+    def add(self, name: str, model, path: str | None = None) -> None:
         frozen = copy.deepcopy(model).to(self.device).eval()
         for p in frozen.parameters():
             p.requires_grad_(False)
         self.members.append((name, InferenceBatcher(frozen, max_batch=self.max_batch)))
+        if path is not None:
+            self.paths[name] = str(path)
         if len(self.members) > self.size:
             old, _ = self.members.pop(0)
             self.agents.pop(old, None)
+            self.paths.pop(old, None)
+
+    def saved(self) -> list[tuple[str, str]]:
+        return [(name, self.paths[name]) for name, _ in self.members]
 
     def sample(self) -> tuple[str, InferenceBatcher] | None:
         return random.choice(self.members) if self.members else None
@@ -298,6 +305,8 @@ def main(argv=None):
     ap.add_argument("--lam", type=float, default=0.95)
     ap.add_argument("--shaping", type=float, default=0.1, help="weight of the HP-balance potential (0 = Jaxcalibur's pure win/loss)")
     ap.add_argument("--max-batch", type=int, default=1024, help="inference batch size")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue an interrupted run in --out from its last finished iteration")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default="runs/ppo")
@@ -317,10 +326,30 @@ def main(argv=None):
         model = build_model(cfg).to(device)
     print(f"model {model.n_params() / 1e6:.2f}M params on {device}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
-    learner = InferenceBatcher(model, max_batch=args.max_batch)
     league = League(args.league_size, device, max_batch=args.max_batch)
-    if args.init:
-        league.add("init", model)
+    state_path = out / "resume.pt"  # everything needed to continue after the last finished iteration
+    start = 1
+    if args.resume and state_path.exists():
+        st = torch.load(state_path, map_location=device, weights_only=False)
+        model.load_state_dict(st["model"])
+        opt.load_state_dict(st["opt"])
+        for name, path in st["league"]:
+            league.add(name, load_checkpoint(path, device)[0], path)
+        random.setstate(st["rng"]["python"])
+        np.random.set_state(st["rng"]["numpy"])
+        torch.set_rng_state(st["rng"]["torch"].cpu())
+        start = st["iter"] + 1
+        log_path = out / "log.jsonl"
+        if log_path.exists():  # drop rows of iterations after the saved state
+            rows = [r for r in log_path.read_text().splitlines() if r and json.loads(r)["iter"] < start]
+            log_path.write_text("".join(r + "\n" for r in rows))
+        print(f"resuming after iteration {st['iter']}/{args.iters}, league {[n for n, _ in st['league']]}", flush=True)
+        if start > args.iters:
+            print("nothing left to do", flush=True)
+            return
+    elif args.init:
+        league.add("init", model, args.init)
+    learner = InferenceBatcher(model, max_batch=args.max_batch)
 
     teams, _ = split_pool(load_pool(args.teams), args.holdout_teams)
     procs, learner_agent, builtin, workers = [], None, {}, None
@@ -339,7 +368,7 @@ def main(argv=None):
         procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
     log = open(out / "log.jsonl", "a")
     try:
-        for it in range(1, args.iters + 1):
+        for it in range(start, args.iters + 1):
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
             extra, mean_batch, n_games = {}, None, None
@@ -374,13 +403,17 @@ def main(argv=None):
                 **extra,
                 **{k: round(v, 4) for k, v in stats.items()},
             }
+            save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
+            if it % args.snapshot_every == 0:
+                snap = out / f"iter_{it:05d}.pt"
+                save_checkpoint(snap, model, stage="ppo", iter=it, format=args.format)
+                league.add(f"iter_{it}", model, snap)
+            atomic_save({"iter": it, "model": model.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
+                         "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
+                                 "torch": torch.get_rng_state()}}, state_path)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()
-            save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
-            if it % args.snapshot_every == 0:
-                save_checkpoint(out / f"iter_{it:05d}.pt", model, stage="ppo", iter=it, format=args.format)
-                league.add(f"iter_{it}", model)
             del t0
     finally:
         log.close()

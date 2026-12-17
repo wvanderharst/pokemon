@@ -109,3 +109,59 @@ def test_rollout_workers_match_the_in_process_format():
     finally:
         workers.close()
     assert not any(p.is_alive() for p in workers.procs)
+
+
+def _weights(path):
+    return torch.load(path, weights_only=False)["state_dict"]
+
+
+def test_ppo_resume_continues_exactly(tmp_path):
+    from vgcbot import train_ppo
+
+    torch.manual_seed(0)
+    ckpt = tmp_path / "init.pt"
+    save_checkpoint(ckpt, build_model(ModelConfig.small()), stage="test")
+    common = ["--init", str(ckpt), "--battles-per-iter", "8", "--concurrency", "8", "--minibatch", "64",
+              "--snapshot-every", "1", "--league-size", "2"]
+    train_ppo.main(common + ["--iters", "3", "--out", str(tmp_path / "a")])
+    b = tmp_path / "b"
+    train_ppo.main(common + ["--iters", "2", "--out", str(b)])  # "interrupted" after iteration 2
+    train_ppo.main(common + ["--iters", "3", "--out", str(b), "--resume"])
+    rows = [json.loads(r) for r in (b / "log.jsonl").read_text().splitlines()]
+    assert [r["iter"] for r in rows] == [1, 2, 3]
+    st = torch.load(b / "resume.pt", weights_only=False)
+    assert st["iter"] == 3 and [n for n, _ in st["league"]] == ["iter_2", "iter_3"]
+    wa, wb = _weights(tmp_path / "a" / "latest.pt"), _weights(b / "latest.pt")
+    assert all(torch.equal(wa[k], wb[k]) for k in wa)
+    train_ppo.main(common + ["--iters", "3", "--out", str(b), "--resume"])  # nothing left to do
+
+
+def test_bc_resume_reuses_games_and_epochs(tmp_path, monkeypatch, capsys):
+    from vgcbot import train_bc
+
+    common = ["--games", "12", "--concurrency", "12", "--model", "small", "--epochs", "2", "--batch", "32"]
+    a = tmp_path / "a"
+    train_bc.main(common + ["--out", str(a)])
+    calls = {"n": 0}
+    real = train_bc.accuracy
+
+    def stop_in_epoch_2(*args, **kw):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt  # killed during epoch 2's validation, after epoch 1 was saved
+        return real(*args, **kw)
+
+    b = tmp_path / "b"
+    monkeypatch.setattr(train_bc, "accuracy", stop_in_epoch_2)
+    with pytest.raises(KeyboardInterrupt):
+        train_bc.main(common + ["--out", str(b), "--data", str(a / "bc_data.npz")])
+    assert (b / "bc_resume.pt").exists() and not (b / "bc.pt").exists()
+    monkeypatch.setattr(train_bc, "accuracy", real)
+    (b / "bc_data.npz").write_bytes((a / "bc_data.npz").read_bytes())  # as if b had collected them
+    capsys.readouterr()
+    train_bc.main(common + ["--out", str(b), "--resume"])
+    log = capsys.readouterr().out
+    assert "reusing the games" in log and "resuming after epoch 1/2" in log
+    assert not (b / "bc_resume.pt").exists()
+    wa, wb = _weights(a / "bc.pt"), _weights(b / "bc.pt")
+    assert all(torch.equal(wa[k], wb[k]) for k in wa)

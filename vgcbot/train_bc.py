@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import time
 from pathlib import Path
 
@@ -28,7 +29,7 @@ import torch.nn.functional as F
 from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .encoder import collate
-from .model import ModelConfig, build_model, save_checkpoint
+from .model import ModelConfig, atomic_save, build_model, save_checkpoint
 from .policy import evaluate, opp_loss, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .teams import load_pool, split_pool
@@ -106,8 +107,23 @@ def train(args, data: dict[str, np.ndarray]) -> Path:
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     steps_total = args.epochs * max(1, len(train_idx) // args.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=max(steps_total, 1), pct_start=0.1)
-    step = 0
-    for epoch in range(args.epochs):
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    state_path = out_dir / "bc_resume.pt"  # everything needed to continue after the last finished epoch
+    start, acc = 0, None
+    if args.resume and state_path.exists():
+        st = torch.load(state_path, map_location=device, weights_only=False)
+        if (st["model_size"], st["n"], st["epochs"]) != (args.model, n, args.epochs):
+            raise SystemExit(f"{state_path} is from another run ({st['model_size']}, {st['n']} decisions, "
+                             f"{st['epochs']} epochs); delete it or use another --out")
+        model.load_state_dict(st["model"])
+        opt.load_state_dict(st["opt"])
+        sched.load_state_dict(st["sched"])
+        rng.bit_generator.state = st["rng"]
+        train_idx, val_idx, start, acc = st["train_idx"], st["val_idx"], st["epoch"], st["acc"]
+        torch.set_rng_state(st["torch_rng"].cpu())
+        print(f"resuming after epoch {start}/{args.epochs}", flush=True)
+    for epoch in range(start, args.epochs):
         model.train()
         rng.shuffle(train_idx)
         t0, tot, cnt = time.time(), 0.0, 0
@@ -123,7 +139,6 @@ def train(args, data: dict[str, np.ndarray]) -> Path:
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
             sched.step()
-            step += 1
             tot += loss.item()
             cnt += 1
         acc = accuracy(model, batch, val_idx, args.batch)
@@ -133,11 +148,14 @@ def train(args, data: dict[str, np.ndarray]) -> Path:
             f"value brier {acc['value_brier']:.3f}, opp-action {acc['opp_acc']:.3f} ({time.time() - t0:.0f}s)",
             flush=True,
         )
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / "bc.pt"
+        atomic_save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(),
+                     "rng": rng.bit_generator.state, "torch_rng": torch.get_rng_state(), "epoch": epoch + 1,
+                     "train_idx": train_idx, "val_idx": val_idx, "acc": acc,
+                     "model_size": args.model, "n": n, "epochs": args.epochs}, state_path)
+    path = out_dir / "bc.pt"
     save_checkpoint(path, model, stage="bc", val=acc, format=args.format)
-    (out / "bc_metrics.json").write_text(json.dumps(acc, indent=2))
+    (out_dir / "bc_metrics.json").write_text(json.dumps(acc, indent=2))
+    state_path.unlink(missing_ok=True)
     print(f"saved {path}", flush=True)
     return path
 
@@ -186,12 +204,18 @@ def main(argv=None):
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--value-coef", type=float, default=0.5)
     ap.add_argument("--opp-coef", type=float, default=0.25, help="weight of the opponent-action loss")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue an interrupted run in --out: reuse its collected games and finished epochs")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args(argv)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    saved = out / "bc_data.npz"
+    if args.resume and not args.data and saved.exists():
+        print(f"reusing the games collected before: {saved}", flush=True)
+        args.data = str(saved)
     if args.data:
         data = dict(np.load(args.data))
     else:
@@ -204,7 +228,9 @@ def main(argv=None):
             finally:
                 stop_servers(procs)
         data = to_arrays(samples)
-        np.savez(out / "bc_data.npz", **data)
+        tmp = out / "bc_data.tmp.npz"
+        np.savez(tmp, **data)
+        os.replace(tmp, saved)
     train(args, data)
 
 

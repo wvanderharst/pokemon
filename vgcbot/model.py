@@ -33,6 +33,7 @@ are computed in float32 so masking with large negatives stays safe.
 from __future__ import annotations
 
 import math
+import os
 from dataclasses import asdict, dataclass
 
 import torch
@@ -308,8 +309,15 @@ def build_model(cfg: ModelConfig | None = None, vocab_sizes: dict[str, int] | No
     return VGCTransformer(cfg or ModelConfig(), vocab_sizes or default_vocab().sizes())
 
 
+def atomic_save(obj, path) -> None:
+    """torch.save that never leaves a half-written file: a run killed mid-save keeps the old one."""
+    tmp = f"{path}.tmp"
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
 def save_checkpoint(path, model: VGCTransformer, **extra) -> None:
-    torch.save(
+    atomic_save(
         {
             "arch": ARCH,
             "config": model.cfg.to_dict(),
