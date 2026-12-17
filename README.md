@@ -408,27 +408,28 @@ Both have had 150 PPO iterations, win about 72% against the heuristic and are ev
 against each other. `base.pt` is stored in float16 (`python -m vgcbot.export`), which
 changed 2 of 4,178 decisions.
 
-### Online, on a free Hugging Face Space
+### On a phone, free: GitHub Codespaces
 
-To play from any browser, phone included, with nothing installed, run the bot on a free
-Hugging Face Space (2 CPUs). It sleeps after 2 days without visitors, and the next visit
-wakes it in a minute or two.
+A codespace is a computer at GitHub that you open in the browser, a phone's included.
+Free GitHub accounts get 120 core hours a month, 60 hours on the 2-core machine this
+uses; without a payment method on the account GitHub stops it at that limit instead of
+billing (check github.com/settings/billing).
 
-1. Make a free account at https://huggingface.co/join.
-2. Create a Space at https://huggingface.co/new-space with these settings:
-   - SDK **Docker**, template **Blank**.
-   - Hardware **CPU basic** (free).
-   - Visibility **Public**: Showdown's client cannot get into a private Space.
-3. In the Space, use Files > Add file > Upload files to add `space/Dockerfile` and
-   `space/README.md` from this repository. The README replaces the one Hugging Face
-   made.
-4. The build takes about 5–10 minutes: it clones this repository and runs `setup.sh`.
-   Then open `https://USER-SPACENAME.hf.space`, the Space's own address, not the
-   huggingface.co page. Play as described above.
+1. Open https://codespaces.new/wvanderharst/pokemon (on a phone, switch the browser to
+   "Desktop site" if GitHub says it is not supported) and create the codespace.
+2. The first start installs everything, about 5 minutes (`.devcontainer/`). Then the bot
+   starts and the terminal prints `Play at: https://NAME-8000.app.github.dev`.
+3. If it says so, make port 8000 public: Ports tab > right-click (long-press) port 8000 >
+   Port Visibility > Public. Showdown's client cannot reach a private port.
+4. Open that address and play as described above.
 
-The Space plays the newest commit of this repository from when it was built; "Factory
-rebuild" in its settings picks up new ones. Anyone with the link can play the bot.
-This setup has not been run on Hugging Face yet.
+GitHub stops an idle codespace after 30 minutes; opening it again starts the bot again.
+Delete it at https://github.com/codespaces when you are done. This setup has not been run
+on GitHub yet.
+
+The `space/` folder holds a Docker image of the same thing, for any Docker host. It was
+written for a free Hugging Face Space, but since December 2026 Hugging Face asks for a PRO
+subscription for Docker Spaces.
 
 ### On ladders
 
@@ -485,7 +486,8 @@ In order of expected gain:
   scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
   checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py); python -m vgcbot.play plays it
   checkpoints/small.pt      the trained 1.6M bot
-  space/                    Dockerfile and README for a free Hugging Face Space that runs the bot
+  .devcontainer/            GitHub Codespaces: installs everything, starts the bot, prints the address
+  space/                    Docker image that runs the bot (written for a Hugging Face Space)
   vgcbot/
     encoder.py   battle -> tokens + legal-action masks
     actions.py   per-slot action space and joint rules

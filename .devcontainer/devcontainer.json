@@ -1,0 +1,18 @@
+// GitHub Codespaces: play against the bot from any browser, a phone's included.
+// Creating the codespace installs everything (setup.sh, about 5 minutes); opening it
+// starts the bot and prints the address to play at (.devcontainer/start.sh).
+{
+  "name": "VGC bot",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12-bookworm",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "22" },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "hostRequirements": { "cpus": 2 },
+  "postCreateCommand": "TORCH_CUDA=cpu bash setup.sh",
+  "postAttachCommand": "bash .devcontainer/start.sh",
+  "forwardPorts": [8000],
+  "portsAttributes": {
+    "8000": { "label": "Play here", "onAutoForward": "silent" }
+  }
+}
