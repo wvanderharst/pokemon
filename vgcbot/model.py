@@ -1,20 +1,30 @@
-"""The entity-token transformer.
+"""The entity-token transformer (version 2, after Jaxcalibur's design).
 
-Tokens (17): four query tokens [actor slot 1, actor slot 2, critic, preview],
-twelve Pokémon tokens (ours, then theirs) and one field token. As in ps-ppo,
-the board tokens only attend to each other, so they build one shared picture
-of the position; the query tokens read from it and not from each other.
+Tokens (25):
+  * 4 query tokens: actor slot 1, actor slot 2, critic, team preview;
+  * 12 Pokémon tokens: our six, then the opponent's six;
+  * 8 move tokens: the four moves of each of our two active Pokémon, so
+    every candidate move is its own position, as in Jaxcalibur (5 move
+    tokens in singles) and Wisp (8 move tokens in doubles);
+  * 1 field token.
+
+The trunk is a pre-RMSNorm transformer in which each kind of token (query,
+Pokémon, move, field) has its own feed-forward weights, the position-based
+mixture of experts Jaxcalibur uses; attention is shared. Board tokens attend
+only to the board; query tokens read the board and themselves.
 
 Heads:
-  * slot policy (107 actions per slot, poke-env's layout): pass, a pointer
-    over our six Pokémon for switches, and for every move slot of the active
-    Pokémon a score per gimmick and target, plus a term that looks at the
-    token of the Pokémon being targeted.
-  * slot 2 is conditioned on slot 1's action (an embedding added to its
-    query), so the two slots coordinate, as openVGCengine and MewsTruck do.
+  * slot policy (107 actions per slot, poke-env's layout): pass from the
+    actor token; switches as a pointer over our six; each move token scores
+    its move for every gimmick (Mega or not) and target, with a term that
+    looks at the token of the Pokémon being targeted. Slot 2 sees slot 1's
+    action through an embedding on its actor token.
+  * value: the critic token's win probability (Jaxcalibur's p(win)).
+  * opponent action (auxiliary): for each opposing active Pokémon, which of
+    its four moves it uses, or whether it switches. Jaxcalibur found this
+    head made its bot much stronger.
   * team preview: a pointer network that picks 4 of our 6 in order; the
     first two lead.
-  * value: the critic token's estimate of the result in [-1, 1].
 
 Everything is batched and runs on any torch device; under autocast the heads
 are computed in float32 so masking with large negatives stays safe.
@@ -30,13 +40,19 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .actions import N_ACTIONS, N_GIMMICKS, N_MOVES, N_PICKS, N_TARGETS, move_logit_index
-from .encoder import FIELD_F, MON_F, MOVE_F, N_TOKENS_MON
+from .encoder import FIELD_F, MON_F, MOVE_F, N_OPP_CLASSES, N_TOKENS_MON
+
+ARCH = 2  # bump when checkpoints stop being compatible
 
 N_QUERY = 4  # actor0, actor1, critic, preview
 Q_ACTOR0, Q_ACTOR1, Q_CRITIC, Q_PREVIEW = range(N_QUERY)
 MON0 = N_QUERY
-FIELD = N_QUERY + N_TOKENS_MON
+MOVE0 = MON0 + N_TOKENS_MON
+N_MOVE_TOKENS = 2 * N_MOVES
+FIELD = MOVE0 + N_MOVE_TOKENS
 N_TOKENS = FIELD + 1
+# Contiguous token ranges that share feed-forward weights.
+TOKEN_GROUPS = ((0, MON0), (MON0, MOVE0), (MOVE0, FIELD), (FIELD, N_TOKENS))
 NEG = -1e9
 
 
@@ -45,7 +61,7 @@ class ModelConfig:
     d_model: int = 256
     n_layers: int = 6
     n_heads: int = 8
-    d_ff: int = 1024
+    d_ff: int = 512  # per token kind; four kinds
     d_species: int = 64
     d_item: int = 32
     d_ability: int = 32
@@ -56,7 +72,12 @@ class ModelConfig:
     @classmethod
     def small(cls) -> "ModelConfig":
         """For CPU smoke tests."""
-        return cls(d_model=128, n_layers=3, n_heads=4, d_ff=384, d_move_vec=64)
+        return cls(d_model=128, n_layers=3, n_heads=4, d_ff=256, d_move_vec=64)
+
+    @classmethod
+    def large(cls) -> "ModelConfig":
+        """For a GPU: about Wisp's reported size (width 256, 8 layers)."""
+        return cls(n_layers=8)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -71,6 +92,37 @@ def _gather_tokens(tokens: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     safe = idx.clamp(min=0)
     out = torch.gather(tokens, 1, safe.unsqueeze(-1).expand(-1, -1, tokens.shape[-1]))
     return out * (idx >= 0).unsqueeze(-1).to(out.dtype)
+
+
+def _gather_mons(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """x [B, 12, ...], idx [B, K] (-1 allowed) -> x at those Pokémon [B, K, ...]."""
+    rows = torch.arange(x.shape[0], device=x.device).unsqueeze(1)
+    return x[rows, idx.clamp(min=0)]
+
+
+class Block(nn.Module):
+    """Pre-RMSNorm block: shared attention, one feed-forward net per token kind."""
+
+    def __init__(self, d: int, n_heads: int, d_ff: int, dropout: float):
+        super().__init__()
+        self.n_heads = n_heads
+        self.dropout = dropout
+        self.norm1 = nn.RMSNorm(d)
+        self.qkv = nn.Linear(d, 3 * d)
+        self.proj = nn.Linear(d, d)
+        self.norm2 = nn.RMSNorm(d)
+        self.ffs = nn.ModuleList(mlp(d, d_ff, d) for _ in TOKEN_GROUPS)
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        B, N, D = x.shape
+        qkv = self.qkv(self.norm1(x)).view(B, N, 3, self.n_heads, D // self.n_heads)
+        q, k, v = qkv.permute(2, 0, 3, 1, 4)
+        a = F.scaled_dot_product_attention(
+            q, k, v, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0
+        )
+        x = x + self.proj(a.transpose(1, 2).reshape(B, N, D))
+        h = self.norm2(x)
+        return x + torch.cat([ff(h[:, a:b]) for ff, (a, b) in zip(self.ffs, TOKEN_GROUPS)], dim=1)
 
 
 class VGCTransformer(nn.Module):
@@ -88,36 +140,39 @@ class VGCTransformer(nn.Module):
         self.move_net = mlp(cfg.d_move + MOVE_F, cfg.d_move_vec, cfg.d_move_vec)
         mon_in = cfg.d_species + cfg.d_item + cfg.d_ability + MON_F + N_MOVES * cfg.d_move_vec
         self.mon_net = mlp(mon_in, d, d)
+        self.move_tok_net = mlp(cfg.d_move_vec, d, d)
+        self.move_pos = nn.Embedding(N_MOVE_TOKENS, d)  # which active slot, which move slot
         self.field_net = mlp(FIELD_F, d, d)
         self.side_emb = nn.Embedding(2, d)
         self.query = nn.Parameter(torch.randn(N_QUERY, d) * 0.02)
 
-        layer = nn.TransformerEncoderLayer(
-            d, cfg.n_heads, cfg.d_ff, cfg.dropout, activation="gelu",
-            batch_first=True, norm_first=True,
-        )
-        self.encoder = nn.TransformerEncoder(layer, cfg.n_layers, enable_nested_tensor=False)
-        self.out_norm = nn.LayerNorm(d)
+        self.blocks = nn.ModuleList(Block(d, cfg.n_heads, cfg.d_ff, cfg.dropout) for _ in range(cfg.n_layers))
+        self.out_norm = nn.RMSNorm(d)
 
         # Board tokens see only the board; each query token sees the board and itself.
         allowed = torch.zeros(N_TOKENS, N_TOKENS, dtype=torch.bool)
-        allowed[N_QUERY:, N_QUERY:] = True
-        allowed[:N_QUERY, N_QUERY:] = True
-        allowed[range(N_QUERY), range(N_QUERY)] = True
-        self.register_buffer("attn_mask", ~allowed, persistent=False)
+        allowed[MON0:, MON0:] = True
+        allowed[:MON0, MON0:] = True
+        allowed[range(MON0), range(MON0)] = True
+        self.register_buffer("allowed", allowed, persistent=False)
         self.register_buffer("move_index", move_logit_index(), persistent=False)
+        side = torch.cat([torch.zeros(6, dtype=torch.long), torch.ones(6, dtype=torch.long)])
+        self.register_buffer("side", side, persistent=False)
 
         # Slot policy heads.
-        self.prev_action_emb = nn.Embedding(N_ACTIONS + 1, d)  # index N_ACTIONS: "slot 1"
+        self.prev_action_emb = nn.Embedding(N_ACTIONS + 1, d)
         self.pass_head = mlp(d, d, 1)
         self.switch_q = nn.Linear(d, d)
         self.switch_k = nn.Linear(d, d)
-        self.move_head = mlp(2 * d + cfg.d_move_vec, d, N_GIMMICKS * N_TARGETS)
-        self.target_q = nn.Linear(2 * d + cfg.d_move_vec, d)
+        self.switch_bias = mlp(d, d, 1)
+        self.move_head = mlp(2 * d, d, N_GIMMICKS * N_TARGETS)
+        self.target_q = nn.Linear(2 * d, d)
         self.target_k = nn.Linear(d, d)
 
-        # Value head.
+        # Value (win probability) and opponent-action heads.
         self.value_head = mlp(d, d, 1)
+        self.opp_move_head = mlp(d + cfg.d_move_vec, d, 1)
+        self.opp_switch_head = mlp(d, d, 1)
 
         # Team preview pointer network.
         self.preview_q = nn.Linear(d, d)
@@ -128,7 +183,7 @@ class VGCTransformer(nn.Module):
 
     # ------------------------------------------------------------------ trunk
     def encode(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (hidden [B, 17, D], move vectors [B, 12, 4, Dm])."""
+        """Returns (hidden [B, 25, D], move vectors [B, 12, 4, Dm])."""
         B = obs["species"].shape[0]
         mv = torch.cat([self.move_emb(obs["moves"]), obs["move_x"]], dim=-1)
         move_vec = self.move_net(mv)  # [B, 12, 4, Dm]
@@ -142,23 +197,37 @@ class VGCTransformer(nn.Module):
             ],
             dim=-1,
         )
-        side = torch.cat(
-            [torch.zeros(6, dtype=torch.long), torch.ones(6, dtype=torch.long)]
-        ).to(mon.device)
-        mon_tok = self.mon_net(mon) + self.side_emb(side)
+        mon_tok = self.mon_net(mon) + self.side_emb(self.side)
         mon_tok = mon_tok * obs["present"].unsqueeze(-1).to(mon_tok.dtype)
+
+        # The moves of our two active Pokémon, one token each.
+        active = obs["own_active_idx"]  # [B, 2]
+        act_moves = _gather_mons(move_vec, active)  # [B, 2, 4, Dm]
+        move_present = (active >= 0).unsqueeze(-1) & (_gather_mons(obs["moves"], active) != 0)
+        move_present = move_present.flatten(1)  # [B, 8]
+        move_tok = self.move_tok_net(act_moves).flatten(1, 2) + self.move_pos.weight
+        move_tok = move_tok * move_present.unsqueeze(-1).to(move_tok.dtype)
+
         field_tok = self.field_net(obs["field_x"]).unsqueeze(1)
         query = self.query.unsqueeze(0).expand(B, -1, -1).to(mon_tok.dtype)
-        x = torch.cat([query, mon_tok, field_tok], dim=1)
+        x = torch.cat([query, mon_tok, move_tok.to(mon_tok.dtype), field_tok.to(mon_tok.dtype)], dim=1)
 
-        pad = torch.zeros(B, N_TOKENS, dtype=torch.bool, device=x.device)
-        pad[:, MON0:FIELD] = ~obs["present"]
-        h = self.encoder(x, mask=self.attn_mask, src_key_padding_mask=pad)
-        return self.out_norm(h), move_vec
+        key_ok = torch.ones(B, N_TOKENS, dtype=torch.bool, device=x.device)
+        key_ok[:, MON0:MOVE0] = obs["present"]
+        key_ok[:, MOVE0:FIELD] = move_present
+        mask = self.allowed.unsqueeze(0) & key_ok.unsqueeze(1)  # [B, N, N]
+        mask = mask.unsqueeze(1)  # broadcast over heads
+        for blk in self.blocks:
+            x = blk(x, mask)
+        return self.out_norm(x), move_vec
 
     # ----------------------------------------------------------------- heads
+    def value_logit(self, h: torch.Tensor) -> torch.Tensor:
+        return self.value_head(h[:, Q_CRITIC].float()).squeeze(-1)
+
     def value(self, h: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(self.value_head(h[:, Q_CRITIC].float()).squeeze(-1))
+        """Win probability in [0, 1]."""
+        return torch.sigmoid(self.value_logit(h))
 
     def slot_logits(
         self,
@@ -170,33 +239,44 @@ class VGCTransformer(nn.Module):
     ) -> torch.Tensor:
         """Unmasked logits [B, 107] for one active slot."""
         h = h.float()
-        move_vec = move_vec.float()
         B, d = h.shape[0], h.shape[-1]
         q = h[:, Q_ACTOR0 + slot]
         if prev_action is not None:
             q = q + self.prev_action_emb(prev_action)
-        mons = h[:, MON0:FIELD]  # [B, 12, D]
+        mons = h[:, MON0:MOVE0]  # [B, 12, D]
 
         logits = torch.full((B, N_ACTIONS), NEG, device=h.device, dtype=torch.float32)
         logits[:, 0] = self.pass_head(q).squeeze(-1)
         own = mons[:, :6]
-        logits[:, 1:7] = torch.einsum("bd,bkd->bk", self.switch_q(q), self.switch_k(own)) / math.sqrt(d)
+        logits[:, 1:7] = (
+            torch.einsum("bd,bkd->bk", self.switch_q(q), self.switch_k(own)) / math.sqrt(d)
+            + self.switch_bias(own).squeeze(-1)
+        )
 
-        active_idx = obs["own_active_idx"][:, slot : slot + 1]  # token index in 0..11, -1 none
-        active_tok = _gather_tokens(mons, active_idx)  # [B, 1, D]
-        safe = active_idx.clamp(min=0).squeeze(1)
-        mv = move_vec[torch.arange(B, device=h.device), safe]  # [B, 4, Dm]
-        x = torch.cat([q.unsqueeze(1).expand(-1, N_MOVES, -1), active_tok.expand(-1, N_MOVES, -1), mv], dim=-1)
+        moves = h[:, MOVE0 + N_MOVES * slot : MOVE0 + N_MOVES * (slot + 1)]  # [B, 4, D]
+        x = torch.cat([moves, q.unsqueeze(1).expand(-1, N_MOVES, -1)], dim=-1)
         base = self.move_head(x).view(B, N_MOVES, N_GIMMICKS, N_TARGETS)
         targets = _gather_tokens(mons, obs["target_idx"])  # [B, 5, D]
         tgt = torch.einsum("bmd,btd->bmt", self.target_q(x), self.target_k(targets)) / math.sqrt(d)
         move_logits = base + tgt.unsqueeze(2)
-        logits = logits.scatter(1, self.move_index.view(1, -1).expand(B, -1), move_logits.reshape(B, -1))
-        return logits
+        return logits.scatter(1, self.move_index.view(1, -1).expand(B, -1), move_logits.reshape(B, -1))
 
-    def preview_scores(
-        self, h: torch.Tensor, q: torch.Tensor
+    def opp_action_logits(
+        self, h: torch.Tensor, move_vec: torch.Tensor, obs: dict[str, torch.Tensor]
     ) -> torch.Tensor:
+        """[B, 2, 5]: per opposing active slot, its four moves then "switch"."""
+        h = h.float()
+        mons = h[:, MON0:MOVE0]
+        idx = obs["target_idx"][:, 3:5]  # opposing actives' tokens
+        tok = _gather_tokens(mons, idx)  # [B, 2, D]
+        their = _gather_mons(move_vec.float(), idx)  # [B, 2, 4, Dm]
+        x = torch.cat([tok.unsqueeze(2).expand(-1, -1, N_MOVES, -1), their], dim=-1)
+        move_logits = self.opp_move_head(x).squeeze(-1)  # [B, 2, 4]
+        has_move = _gather_mons(obs["moves"], idx) != 0
+        move_logits = move_logits.masked_fill(~has_move, NEG)
+        return torch.cat([move_logits, self.opp_switch_head(tok)], dim=-1)
+
+    def preview_scores(self, h: torch.Tensor, q: torch.Tensor) -> torch.Tensor:
         """Scores [B, 6] for picking each of our six, given the pointer state q."""
         own = h[:, MON0 : MON0 + 6].float()
         d = own.shape[-1]
@@ -218,6 +298,9 @@ class VGCTransformer(nn.Module):
         return sum(p.numel() for p in self.parameters())
 
 
+assert N_OPP_CLASSES == N_MOVES + 1
+
+
 def build_model(cfg: ModelConfig | None = None, vocab_sizes: dict[str, int] | None = None) -> VGCTransformer:
     from .vocab import default_vocab
 
@@ -226,13 +309,25 @@ def build_model(cfg: ModelConfig | None = None, vocab_sizes: dict[str, int] | No
 
 def save_checkpoint(path, model: VGCTransformer, **extra) -> None:
     torch.save(
-        {"config": model.cfg.to_dict(), "vocab_sizes": model.vocab_sizes, "state_dict": model.state_dict(), **extra},
+        {
+            "arch": ARCH,
+            "config": model.cfg.to_dict(),
+            "vocab_sizes": model.vocab_sizes,
+            "state_dict": model.state_dict(),
+            **extra,
+        },
         path,
     )
 
 
 def load_checkpoint(path, device: str | torch.device = "cpu") -> tuple[VGCTransformer, dict]:
     ck = torch.load(path, map_location=device, weights_only=False)
+    arch = ck.get("arch", 1)
+    if arch != ARCH:
+        raise ValueError(
+            f"{path} holds a version {arch} model; this code builds version {ARCH}. "
+            "Train a new one (train_bc / train_ppo)."
+        )
     model = VGCTransformer(ModelConfig(**ck["config"]), ck["vocab_sizes"])
     model.load_state_dict(ck["state_dict"])
     return model.to(device), ck

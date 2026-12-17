@@ -10,6 +10,10 @@ its power, type, target and how well it hits the Pokémon on the other side.
 Only what a player can see is used. Opponent moves, items and abilities are
 known from open team sheets or once revealed; otherwise they are "unknown".
 
+It also reads the battle log (poke-env keeps every protocol message) for the
+opponent's actual choice each turn: the label of the opponent-action head,
+an auxiliary task that Jaxcalibur found made its bot much stronger.
+
 encode_battle() returns a dict of numpy arrays with fixed shapes, so many
 battles can be stacked into one batch for the GPU.
 """
@@ -237,18 +241,28 @@ def own_team(battle: DoubleBattle) -> list[Pokemon]:
     return list(battle.team.values())[:6]
 
 
-def seen_opponents(battle: DoubleBattle) -> list[Pokemon]:
-    """Opponent Pokémon that have appeared in the battle.
+def known_opponents(battle: DoubleBattle) -> list[Pokemon]:
+    """Every opponent Pokémon poke-env holds full information on.
 
-    poke-env's opponent_team falls back to the team preview six before any
-    has appeared; this does not.
+    With open team sheets that is all six from the start (with their sets);
+    otherwise the ones that have appeared.
     """
     return list(getattr(battle, "_opponent_team", {}).values())
 
 
+def seen_opponents(battle: DoubleBattle) -> list[Pokemon]:
+    """Opponent Pokémon that have actually come onto the field.
+
+    Not opponent_team (it falls back to the team preview six) and not
+    known_opponents (with open team sheets it holds all six from turn 0):
+    only these were brought, so only these count for HP balance and KOs.
+    """
+    return [m for m in known_opponents(battle) if m.revealed]
+
+
 def opponent_team(battle: DoubleBattle) -> list[Pokemon]:
-    """The opponent's six: team preview order merged with what has been seen."""
-    seen = seen_opponents(battle)
+    """The opponent's six: team preview order merged with what is known."""
+    seen = known_opponents(battle)
     preview = sorted(battle.teampreview_opponent_team, key=lambda m: m.species)
     out: list[Pokemon] = []
     used: set[int] = set()
@@ -288,6 +302,88 @@ def potential(battle: DoubleBattle) -> float:
     opp_seen = seen_opponents(battle)
     opp_hp = sum(m.current_hp_fraction for m in opp_seen[:4]) + max(0, 4 - len(opp_seen))
     return (own_hp - opp_hp) / 4.0
+
+
+# ------------------------------------------------------- opponent actions
+OPP_SWITCH = N_MOVE_SLOTS  # classes: 0-3 the move in that slot, 4 switch
+N_OPP_CLASSES = N_MOVE_SLOTS + 1
+_NO_LABEL = (-1, -1)
+
+
+def turn_events(battle: DoubleBattle) -> dict[int, list[list[str]]]:
+    """The battle log split by turn: messages after |turn|t, up to the next."""
+    out: dict[int, list[list[str]]] = {}
+    turn = 0
+    for msg in getattr(battle, "_replay_data", []):
+        if len(msg) > 2 and msg[1] == "turn":
+            try:
+                turn = int(msg[2])
+            except ValueError:
+                continue
+            out[turn] = []
+        elif turn:
+            out[turn].append(msg)
+    return out
+
+
+def opponent_choices(battle: DoubleBattle) -> dict[int, list[tuple[str, str] | None]]:
+    """What each opponent slot chose at the start of each turn.
+
+    Per turn, [slot a, slot b], each ("move", move id), ("switch", "") or None
+    (unknown: it could not move, fainted first, or the log does not say). The
+    first action of the slot before |upkeep| is the choice; switch-ins after
+    |upkeep| replace fainted Pokémon and moves "[from]" an ability or another
+    move were not chosen.
+    """
+    role = battle.opponent_role
+    if role is None:
+        return {}
+    out = {}
+    for turn, events in turn_events(battle).items():
+        choice: list[tuple[str, str] | None] = [None, None]
+        done = [False, False]
+        for msg in events:
+            kind = msg[1] if len(msg) > 1 else ""
+            if kind == "upkeep":
+                break
+            if kind not in ("move", "switch", "cant", "drag") or len(msg) < 3:
+                continue
+            who = msg[2]
+            if not who.startswith(role) or len(who) < 3 or who[2] not in "ab":
+                continue
+            s = 0 if who[2] == "a" else 1
+            if done[s]:
+                continue
+            done[s] = True
+            if kind == "move" and len(msg) > 3 and not any(p.startswith("[from]") for p in msg[4:]):
+                choice[s] = ("move", to_id(msg[3]))
+            elif kind == "switch":
+                choice[s] = ("switch", "")
+        out[turn] = choice
+    return out
+
+
+def opponent_action_labels(
+    obs: dict[str, np.ndarray], choice: list[tuple[str, str] | None] | None, vocab: Vocab | None = None
+) -> np.ndarray:
+    """Labels [2] for the opponent-action head (-1 where unknown)."""
+    labels = np.full(2, -1, np.int64)
+    if not choice:
+        return labels
+    vocab = vocab or default_vocab()
+    for s in range(2):
+        tok = int(obs["target_idx"][3 + s])
+        c = choice[s]
+        if tok < 0 or c is None:
+            continue
+        if c[0] == "switch":
+            labels[s] = OPP_SWITCH
+            continue
+        mid = vocab.move_id(c[1])
+        hits = np.nonzero(obs["moves"][tok] == mid)[0]
+        if mid not in (PAD, UNK) and len(hits):
+            labels[s] = int(hits[0])
+    return labels
 
 
 def encode_battle(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.ndarray]:

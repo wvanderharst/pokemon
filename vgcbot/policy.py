@@ -5,17 +5,22 @@ given slot 1's (with the joint rules applied to slot 2's mask). Its log-prob
 is the sum of the two. A team preview is four picks from our six.
 
 act()/preview_act() are used when playing (no gradients); evaluate()/
-preview_evaluate() recompute log-probs, entropies and values of stored
-decisions for PPO and behaviour cloning.
+preview_evaluate() recompute what training needs for stored decisions:
+log-probs, entropies, the win-probability value, the opponent-action logits
+and the zero-avoiding term (KL from the uniform policy over legal actions,
+which Jaxcalibur uses so rarely-right moves never fall to probability 0).
 """
 
 from __future__ import annotations
+
+from dataclasses import dataclass
 
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 from .actions import N_PICKS, joint_mask_torch
+from .encoder import N_OPP_CLASSES
 from .model import NEG, VGCTransformer
 
 INT_KEYS = {"species", "items", "abilities", "moves", "own_active_idx", "target_idx"}
@@ -55,8 +60,54 @@ def _logp(logits: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
     return F.log_softmax(logits, -1).gather(1, a.unsqueeze(1)).squeeze(1)
 
 
+def kl_from_uniform(masked_logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """KL(uniform over legal actions || policy) per row; 0 when the policy is uniform."""
+    logp = F.log_softmax(masked_logits, -1)
+    n = mask.sum(-1).clamp(min=1).to(logp.dtype)
+    mean_logp = (logp * mask.to(logp.dtype)).sum(-1) / n
+    return -torch.log(n) - mean_logp
+
+
+def opp_loss(opp_logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Cross-entropy of the opponent-action head over known labels (-1 = unknown).
+
+    Returns (loss, number right, number of known labels).
+    """
+    logits = opp_logits.reshape(-1, N_OPP_CLASSES).float()
+    y = labels.reshape(-1)
+    known = y >= 0
+    n = int(known.sum())
+    if n == 0:
+        return logits.sum() * 0.0, torch.zeros((), device=logits.device), 0
+    loss = F.cross_entropy(logits[known], y[known])
+    hits = (logits[known].argmax(-1) == y[known]).sum()
+    return loss, hits, n
+
+
+@dataclass
+class TurnEval:
+    logp: torch.Tensor  # [B] joint log-prob of the stored actions
+    entropy: torch.Tensor  # [B] slot 1 + slot 2
+    value: torch.Tensor  # [B] win probability
+    value_logit: torch.Tensor  # [B]
+    zero_avoid: torch.Tensor  # [B] KL from uniform, slot 1 + slot 2
+    opp_logits: torch.Tensor  # [B, 2, 5]
+    l1: torch.Tensor  # [B, 107] masked logits of slot 1
+    l2: torch.Tensor  # [B, 107] masked logits of slot 2 given a1
+
+
+@dataclass
+class PreviewEval:
+    logp: torch.Tensor
+    entropy: torch.Tensor
+    value: torch.Tensor
+    value_logit: torch.Tensor
+    zero_avoid: torch.Tensor
+
+
 @torch.no_grad()
 def act(model: VGCTransformer, obs: dict[str, torch.Tensor], greedy: bool = False, temperature: float = 1.0):
+    """(a1, a2, joint log-prob, win probability) for a batch of turns."""
     h, mv = model.encode(obs)
     l1 = _masked(model.slot_logits(h, mv, obs, 0), obs["mask"][:, 0])
     a1 = _sample(l1, greedy, temperature)
@@ -67,15 +118,24 @@ def act(model: VGCTransformer, obs: dict[str, torch.Tensor], greedy: bool = Fals
     return a1, a2, logp, model.value(h)
 
 
-def evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], a1: torch.Tensor, a2: torch.Tensor):
-    """Log-prob, entropy and value of stored turn decisions (with gradients)."""
+def evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], a1: torch.Tensor, a2: torch.Tensor) -> TurnEval:
+    """Everything training needs about stored turn decisions (with gradients)."""
     h, mv = model.encode(obs)
-    l1 = _masked(model.slot_logits(h, mv, obs, 0), obs["mask"][:, 0])
+    m1 = obs["mask"][:, 0]
+    l1 = _masked(model.slot_logits(h, mv, obs, 0), m1)
     m2 = joint_mask_torch(obs["mask"][:, 1], a1)
     l2 = _masked(model.slot_logits(h, mv, obs, 1, prev_action=a1), m2)
-    logp = _logp(l1, a1) + _logp(l2, a2)
-    entropy = _entropy(l1) + _entropy(l2)
-    return logp, entropy, model.value(h), (l1, l2)
+    vl = model.value_logit(h)
+    return TurnEval(
+        logp=_logp(l1, a1) + _logp(l2, a2),
+        entropy=_entropy(l1) + _entropy(l2),
+        value=torch.sigmoid(vl),
+        value_logit=vl,
+        zero_avoid=kl_from_uniform(l1, m1) + kl_from_uniform(l2, m2),
+        opp_logits=model.opp_action_logits(h, mv, obs),
+        l1=l1,
+        l2=l2,
+    )
 
 
 @torch.no_grad()
@@ -98,21 +158,24 @@ def preview_act(model: VGCTransformer, obs: dict[str, torch.Tensor], greedy: boo
     return picks, logp, model.value(h)
 
 
-def preview_evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], picks: torch.Tensor):
+def preview_evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], picks: torch.Tensor) -> PreviewEval:
     h, _ = model.encode(obs)
     B = h.shape[0]
     q = model.preview_start(h)
     avail = obs["preview_mask"].clone()
     logp = torch.zeros(B, device=h.device)
     entropy = torch.zeros(B, device=h.device)
+    zero_avoid = torch.zeros(B, device=h.device)
     rows = torch.arange(B, device=h.device)
     for j in range(N_PICKS):
         s = _masked(model.preview_scores(h, q), avail)
         p = picks[:, j]
         logp = logp + _logp(s, p)
         entropy = entropy + _entropy(s)
+        zero_avoid = zero_avoid + kl_from_uniform(s, avail)
         avail = avail.clone()
         avail[rows, p] = False
         if j + 1 < N_PICKS:
             q = model.preview_next(h, q, p, j + 1)
-    return logp, entropy, model.value(h)
+    vl = model.value_logit(h)
+    return PreviewEval(logp, entropy, torch.sigmoid(vl), vl, zero_avoid)

@@ -4,7 +4,8 @@ Layout:
     vocab      ids for species, moves, items and abilities
     encoder    a poke-env DoubleBattle -> entity tokens + legal-action masks
     actions    the per-slot action space and the joint (two-slot) rules
-    model      the entity-token transformer: two slot heads, preview head, value
+    model      the entity-token transformer: Pokémon, move and field tokens; slot,
+               preview, win-probability and opponent-action heads
     policy     sampling and log-probs for a batch, used by play and by PPO
     batcher    one queue that batches every live battle's decision for the GPU
     player     poke-env players: the neural bot, and a recording teacher
@@ -12,4 +13,4 @@ Layout:
     servers    local Showdown servers and server configurations
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

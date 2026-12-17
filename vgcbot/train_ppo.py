@@ -9,14 +9,19 @@ Each iteration:
      snapshots of itself (the league, against strategy cycling), and the
      heuristic bot (an anchor). Every decision of every live battle goes
      through one InferenceBatcher, so the GPU sees large batches.
-  2. returns: win +1 / loss -1 at the end, plus potential-based shaping on the
-     HP balance (it does not change which policy is best), then GAE.
-  3. update: clipped PPO on turns and team previews, with an entropy bonus,
-     on the model's device (bf16 autocast on CUDA).
+  2. returns: 1 for a win and 0 for a loss at the end (undiscounted, as in
+     Jaxcalibur), plus potential-based shaping on the HP balance (it does not
+     change which policy is best), then GAE. The value is a win probability.
+  3. update: clipped PPO on turns and team previews, with an entropy bonus
+     and Jaxcalibur's zero-avoiding term (KL from the uniform policy), the
+     value as a win probability (cross-entropy), and the auxiliary loss of
+     predicting the opponent's action, on the model's device (bf16 autocast
+     on CUDA).
   4. every --snapshot-every iterations the learner joins the league.
 
-The design follows what worked for ps-ppo, pokemon-showdown-rl and the
-mikumiku/MewsTruck VGC bots: BC warm start, PPO self-play, league opponents.
+The design follows what worked for Jaxcalibur, ps-ppo, pokemon-showdown-rl
+and the mikumiku/MewsTruck VGC bots: PPO self-play with league opponents,
+optionally from a BC warm start.
 """
 
 from __future__ import annotations
@@ -32,12 +37,13 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
 from .model import ModelConfig, build_model, load_checkpoint, save_checkpoint
-from .policy import evaluate, preview_evaluate, to_torch
+from .policy import evaluate, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .teams import load_pool, split_pool
 
@@ -87,6 +93,7 @@ def build_batches(episodes: list[dict], gamma: float, lam: float, shaping: float
             if step["kind"] == "turn":
                 d["a1"].append(step["a1"])
                 d["a2"].append(step["a2"])
+                d["opp"].append(step.get("opp", np.full(2, -1, np.int64)))
             else:
                 d["picks"].append(step["picks"])
 
@@ -98,7 +105,7 @@ def build_batches(episodes: list[dict], gamma: float, lam: float, shaping: float
             obs[k] = obs[k].astype(np.float16)
         out = {"obs": obs}
         for k, v in d.items():
-            out[k] = np.asarray(v, np.int64 if k in ("a1", "a2", "picks") else np.float32)
+            out[k] = np.asarray(v, np.int64 if k in ("a1", "a2", "picks", "opp") else np.float32)
         return out
 
     return finish(turns), finish(previews)
@@ -129,14 +136,22 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                     if kind == "turn":
                         a1 = torch.as_tensor(data["a1"][idx], device=device)
                         a2 = torch.as_tensor(data["a2"][idx], device=device)
-                        logp, ent, value, _ = evaluate(model, obs, a1, a2)
+                        out = evaluate(model, obs, a1, a2)
                     else:
                         picks = torch.as_tensor(data["picks"][idx], device=device)
-                        logp, ent, value = preview_evaluate(model, obs, picks)
+                        out = preview_evaluate(model, obs, picks)
+                logp, ent = out.logp, out.entropy
                 ratio = torch.exp(logp - old_logp)
                 pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
-                vloss = ((value.float() - ret) ** 2).mean()
-                loss = pg + args.vf_coef * vloss - args.ent_coef * ent.mean()
+                vloss = F.binary_cross_entropy_with_logits(out.value_logit.float(), ret.clamp(0.0, 1.0))
+                za = out.zero_avoid.mean()
+                loss = pg + args.vf_coef * vloss - args.ent_coef * ent.mean() + args.za_coef * za
+                if kind == "turn":
+                    labels = torch.as_tensor(data["opp"][idx], device=device)
+                    oloss, ohits, on = opp_loss(out.opp_logits, labels)
+                    loss = loss + args.opp_coef * oloss
+                    if on:
+                        stats["turn/opp_acc"].append(ohits.item() / on)
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
@@ -145,6 +160,7 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                     stats[f"{kind}/pg"].append(pg.item())
                     stats[f"{kind}/vloss"].append(vloss.item())
                     stats[f"{kind}/entropy"].append(ent.mean().item())
+                    stats[f"{kind}/zero_avoid"].append(za.item())
                     stats[f"{kind}/kl"].append((old_logp - logp).mean().item())
                     stats[f"{kind}/clipfrac"].append(((ratio - 1).abs() > args.clip).float().mean().item())
     return {k: float(np.mean(v)) for k, v in stats.items()}
@@ -203,7 +219,7 @@ async def rollouts(args, learner: InferenceBatcher, league: League, teams: list[
     for p, label in zip(learners, labels):
         eps = p.take_episodes()
         episodes += eps
-        results[label][0] += sum(1 for e in eps if e["reward"] > 0)
+        results[label][0] += sum(e["reward"] for e in eps)  # ties count half
         results[label][1] += len(eps)
     for a, b, _ in plays:
         for pl in (a, b):
@@ -217,7 +233,7 @@ def main(argv=None):
     ap.add_argument("--teams", default=None)
     ap.add_argument("--holdout-teams", type=int, default=50)
     ap.add_argument("--init", default=None, help="checkpoint to start from (e.g. the BC model)")
-    ap.add_argument("--model", choices=["small", "base"], default="base", help="size when starting from scratch")
+    ap.add_argument("--model", choices=["small", "base", "large"], default="base", help="size when starting from scratch")
     ap.add_argument("--ports", type=int, nargs="+", default=[8000])
     ap.add_argument("--showdown-dir", default=default_showdown_dir())
     ap.add_argument("--pairs", type=int, default=16)
@@ -232,10 +248,12 @@ def main(argv=None):
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.01)
+    ap.add_argument("--za-coef", type=float, default=0.005, help="zero-avoiding KL-from-uniform weight")
+    ap.add_argument("--opp-coef", type=float, default=0.25, help="opponent-action prediction weight")
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--gamma", type=float, default=1.0)
     ap.add_argument("--lam", type=float, default=0.95)
-    ap.add_argument("--shaping", type=float, default=0.2, help="weight of the HP-balance potential")
+    ap.add_argument("--shaping", type=float, default=0.1, help="weight of the HP-balance potential (0 = Jaxcalibur's pure win/loss)")
     ap.add_argument("--max-batch", type=int, default=1024, help="inference batch size")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--seed", type=int, default=0)
@@ -252,7 +270,8 @@ def main(argv=None):
     if args.init:
         model, _ = load_checkpoint(args.init, device)
     else:
-        model = build_model(ModelConfig.small() if args.model == "small" else ModelConfig()).to(device)
+        cfg = {"small": ModelConfig.small, "base": ModelConfig, "large": ModelConfig.large}[args.model]()
+        model = build_model(cfg).to(device)
     print(f"model {model.n_params() / 1e6:.2f}M params on {device}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     learner = InferenceBatcher(model, max_batch=args.max_batch)

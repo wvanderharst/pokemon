@@ -2,8 +2,9 @@
 
 A bot for VGC doubles in the current format, **Pokémon Champions VGC 2026 Reg M-D**
 (`gen9championsvgc2026regmd`, Mega Evolution), built the way the strongest transformer
-Pokémon bots of 2026 are built: Pokémon as tokens in a transformer, behaviour cloning as a
-warm start, then PPO self-play against a league. It plays on Pokémon Showdown through
+Pokémon bots of 2026 are built, Jaxcalibur above all: Pokémon and their moves as tokens in
+a transformer, a win-probability value and an opponent-action head, behaviour cloning as
+an optional warm start, then PPO self-play against a league. It plays on Pokémon Showdown through
 [poke-env](https://github.com/hsahovic/poke-env), trains on local Showdown servers, and
 runs on a GPU (or a CPU for small runs).
 
@@ -22,6 +23,7 @@ The bots this design draws on (studied 2026-12-17):
 
 | Bot | Format | Model and training | Reported strength |
 |---|---|---|---|
+| [Jaxcalibur](https://jaxcalibur.github.io/) | Gen 9 Random Battle (singles) | 8.5M non-causal transformer, pre-RMSNorm, separate MLP weights per token kind; tokens for the field, actives, each candidate move, both teams, the last 16 events and 24 damage-calc matchups; heads for the policy, p(win), the opponent's next action and the opponent's hidden set. Pure self-play PPO + GAE (reward 1/0, undiscounted), entropy + "zero-avoiding" KL-to-uniform; ~100M games in a week on one H100 using a battle engine rewritten in JAX that runs on the GPU. pUCT search at play time only (+100–150 Elo). Code and weights not released. | #1 on the Showdown ladder on and off in August 2026, peak 2557 Elo, GXE 95.3 |
 | [Wisp Coach](https://wispcoach.com) | Champions VGC Reg M-D | An AI coach built on a VGC-playing AI: play it from Easy to Hard (open sheets, hidden spreads); replay analysis with your win chance after every decision, your costliest mistakes and what it would have played; a Lab to replay any position; team tests and a meta ranking made by the AI playing the most used teams against each other. Its model is not published. | n/a |
 | [MewsTruck](https://github.com/pkmnbotguy/mewstruck-vgc) | Champions VGC Reg M-C / M-D | 17.4M entity-token transformer (16 layers, d=256); joint two-slot policy (38×38 with a low-rank interaction head), 90-option preview head, 128-bin HL-Gauss value; League PPO + expert iteration on a Rust simulator (180M+ games on one RTX 5090); light 1–2 ply search and a Bayesian belief over hidden sets at play time | #3 on the [vgc.bot](https://vgc.bot) Reg M-D ladder (1726) |
 | [mikumiku37](https://github.com/rickyegl/vgc-miku-l4) (a replication) | Champions VGC Reg M-C | ~10M entity transformer, autoregressive two-slot head, preview head; league self-play PPO on [pikapro](https://github.com/spedr/pikapro-engine); belief sampling and Nash search at play time | #1 on the Showdown Reg M-C ladder |
@@ -31,8 +33,42 @@ The bots this design draws on (studied 2026-12-17):
 | [Metamon](https://github.com/UT-Austin-RPL/metamon) | Singles OU, Gens 1–4 and 9 | Transformers up to 200M parameters, offline RL on human replays and self-play | #1 on the Gen 1 OU ladder |
 | [VGC-Bench](https://github.com/cameronangliss/vgc-bench) | VGC Reg formats | Benchmark: BC on open-team-sheet replays, PSRO self-play, LLM and heuristic players; [battle logs](https://huggingface.co/datasets/cameronangliss/vgc-battle-logs) on Hugging Face | n/a |
 
-**Baxcalibur:** I found no Pokémon bot of that name: not on GitHub, the vgc.bot bot list,
-the PokéAgent paper or the search results. A link would settle it.
+### Jaxcalibur in detail
+
+Jaxcalibur's [write-up](https://jaxcalibur.github.io/) is the clearest account of how a
+transformer Pokémon bot reaches the top of a ladder. The parts that matter here:
+
+- **Design like AlphaGo Zero.** A network predicts the best action and the win chance;
+  self-play makes it better; search at play time adds a little on top. The author's view:
+  most of the strength is the network (search adds 100–150 Elo), and smaller networks
+  trained longer beat larger ones trained less.
+- **Tokens.** 1 field, 2 active Pokémon, 5 candidate moves, 6 + 6 team tokens (unknown
+  opponents masked), 16 recent events, and 24 matchup tokens with damage calcs that join
+  half-way through the network. Each team token emits its "switch here" logit and each
+  move token its "use" and "Tera + use" logits. Token kinds have their own MLP weights.
+- **Training.** PPO + GAE, reward 1 for a win and 0 for a loss, no discount. Entropy bonus
+  plus a zero-avoiding term (KL from the uniform policy) so situational moves such as
+  Encore never fall to probability 0. Auxiliary losses: p(win) (the value), the
+  opponent's item/ability/moves/Tera, and the opponent's next action, which "made the bot
+  substantially stronger".
+- **Engine.** Battles reimplemented in pure JAX, vmapped and jitted on the GPU; every step
+  type is always computed and only the relevant result kept, so a whole batch has one
+  shape. About 100M self-play games in a week on one H100. No search during training.
+- **Search.** pUCT adapted to Pokémon: simultaneous moves (edges sampled from positive
+  regret plus the prior, which tends to regret matching, a mixed Nash strategy);
+  randomness re-rolled on every rollout with nodes stored by state hash (HP in 10
+  buckets); 32 sampled "worlds" for the opponent's hidden information; the simulated
+  opponent stops searching when we do something it could not foresee, so hidden
+  information does not leak. Depth 4 (two turns), 20,480 rollouts in a few seconds on a GPU.
+
+What this bot took from it: move tokens that emit their own logits, MLP weights per token
+kind with pre-RMSNorm, the value as a win probability trained on 1/0 results, the
+opponent-action head (labels read from the battle log), and the zero-avoiding term. Still
+to take: event-history and damage-calc matchup tokens, hidden-set prediction (for closed
+team sheets), a GPU or Rust simulator, and search.
+
+Wisp's YouTube videos ("We Trained an AI to Play Pokémon Doubles" and later ones) report
+11–170 million games per study, which also points to a fast custom engine.
 
 What they agree on, and this bot copies:
 
@@ -42,36 +78,47 @@ What they agree on, and this bot copies:
 2. **Coordinated slots.** In doubles the two actions depend on each other (Fake Out +
    Trick Room, Protect + Earthquake). MewsTruck measured 8.7 points lost when slots were
    chosen independently.
-3. **Warm start, then self-play against a league,** so the policy neither starts from
-   nothing nor overfits to its latest self.
-4. **A fast simulator** is what scales: the top bots play hundreds of millions of games on
-   Rust engines, not on Showdown itself.
+3. **Self-play against a league** (from a warm start, or from scratch as Jaxcalibur), so
+   the policy does not overfit to its latest self.
+4. **Auxiliary predictions** (win chance, the opponent's next action, hidden sets) shape
+   what the network learns.
+5. **A fast simulator** is what scales: the top bots play hundreds of millions of games on
+   Rust or JAX engines, not on Showdown itself.
 
 ## How the bot works
 
-**Input** (`vgcbot/encoder.py`). Thirteen tokens: our six Pokémon (in `battle.team`
-order), their six (team preview order, merged with what has been seen) and the field.
+**Input** (`vgcbot/encoder.py`). Our six Pokémon (in `battle.team` order), their six
+(team preview order, merged with what is known), the four moves of each of our two
+active Pokémon and the field.
 Each Pokémon token has embeddings for species, item, ability and four moves, plus HP,
 status, boosts, types, base stats, our real stats, 61 volatile effects, Protect counter
 and Mega state. Each move adds power, accuracy, priority, type, category, target kind,
 effect flags, STAB and how well it hits each foe in front. The field token has weather,
 terrain, Trick Room, both sides' conditions (Tailwind with turns, screens, ...), turn and
 Mega use. Only what a player can see goes in: hidden moves, items and abilities stay
-"unknown" until revealed or shown on an open team sheet.
+"unknown" until revealed or shown on an open team sheet. Opponent Pokémon count as
+brought, and for the HP balance, only once they have come onto the field.
 
-**Model** (`vgcbot/model.py`). A pre-norm transformer encoder (default 6 layers,
-d=256, 8 heads, 6.2M parameters; `--model small` is 1.0M for CPU tests) over 17
-tokens: 4 query tokens (slot 1, slot 2, critic, preview) plus the 13 above. Board tokens
-attend only to each other; each query token reads the board.
+**Model** (`vgcbot/model.py`, version 2). A pre-RMSNorm transformer (default 6 layers,
+d=256, 8 heads, 9.6M parameters; `--model small` is 1.6M for CPU tests, `--model large`
+is 8 layers and 12.2M) over 25 tokens: 4 query tokens (slot 1, slot 2, critic, preview),
+12 Pokémon, 8 moves and the field. Attention is shared; each kind of token (query,
+Pokémon, move, field) has its own feed-forward weights. Board tokens attend only to each
+other; each query token reads the board.
 
 - **Slot policy, 107 actions per slot** (poke-env's layout): pass, switch (a pointer over
-  our six), and for each move of the active Pokémon a score per target and gimmick, plus a
-  term comparing the move with the token of the Pokémon it would hit.
+  our six), and each move token scores its move for every target and gimmick, plus a term
+  comparing it with the token of the Pokémon it would hit.
 - **Joint choice.** Slot 2 is sampled after slot 1 with slot 1's action added to its
   query, and rules remove what Showdown refuses: both switching to the same Pokémon, both
   Mega Evolving, both passing when a replacement must come in.
 - **Team preview.** A pointer network picks 4 of our 6 in order; the first two lead.
-- **Value.** The critic token predicts the result in [-1, 1].
+- **Value.** The critic token predicts the win probability (sigmoid, trained with
+  cross-entropy), which is also what a coach would show after every decision.
+- **Opponent action** (auxiliary). For each opposing active Pokémon: which of its four
+  moves it uses, or whether it switches. Labels come from the battle log (each opposing
+  slot's first action of the turn), so they exist against any opponent; with open team
+  sheets about three quarters of the opponent's choices get a label.
 
 **Batched inference** (`vgcbot/batcher.py`). Every live battle sends its decision to one
 queue; the queue goes through the model in one forward pass (bf16 on CUDA). With
@@ -79,12 +126,14 @@ hundreds of battles at once, the GPU sees large batches.
 
 **Training.**
 1. `train_bc`: the heuristic teacher (poke-env's `SimpleHeuristicsPlayer`) plays itself
-   on local Showdown servers; the policy learns its joint actions and the value head
-   learns the results.
+   on local Showdown servers; the policy learns its joint actions, the value head the win
+   probability and the opponent head what the other side did.
 2. `train_ppo`: PPO with the learner playing itself (both seats learn), frozen past
-   snapshots (the league) and the heuristic bot. Reward: +1/-1 at the end, plus
-   potential-based shaping on the HP balance (it does not change the best policy). GAE
-   with γ=1, λ=0.95. Updates run on the GPU.
+   snapshots (the league) and the heuristic bot. Reward: 1 for a win, 0 for a loss, plus
+   potential-based shaping on the HP balance (`--shaping 0` for Jaxcalibur's pure
+   result). GAE with γ=1, λ=0.95. Loss: clipped PPO, value cross-entropy, entropy bonus,
+   zero-avoiding KL-from-uniform (`--za-coef`) and opponent-action cross-entropy
+   (`--opp-coef`). Updates run on the GPU.
 3. `evaluate`: win rate against a fixed opponent on 50 held-out teams, with a 95%
    interval.
 
@@ -95,15 +144,23 @@ tournament-tuned; real teams (pokepast.es, tournament data) should be mixed in.
 
 ## Results so far
 
-Measured in a cloud session **without a GPU** (4 CPU cores), with the small 1M-parameter
-model, so these numbers show that the pipeline learns, not how strong it can get:
+Measured in a cloud session **without a GPU** (4 CPU cores), with the small models, so
+these numbers show that the pipeline learns, not how strong it can get. Win rates are on
+the 50 held-out teams, with 95% Wilson intervals; no game needed an illegal-move fallback.
 
-| Model | vs random | vs heuristic teacher |
-|---|---|---|
-| Untrained | ~50% | n/a |
-| BC on 600 teacher games, 3 epochs | 87.5% (200 games) | 27.5% (200 games) |
+Version 1 (17 tokens, tanh value, 1.0M parameters):
 
-(Longer runs are filled in below as they finish.)
+| Model | vs random | vs heuristic teacher | vs its BC start |
+|---|---|---|---|
+| Untrained | ~50% | n/a | n/a |
+| BC on 600 teacher games, 3 epochs | 87.5% (200 games) | 27.5% (200 games) | n/a |
+| BC on 4,000 teacher games, 8 epochs (joint accuracy 82%) | | 51.5% [46.6, 56.4] (400) | n/a |
+| + PPO, 40 iterations of 256 battles | | **59.3%** [54.4, 64.0] (400) | **65.3%** [60.5, 69.8] (400) |
+
+Version 1's PPO run still had the open-team-sheet bug fixed in version 2 (the HP-balance
+shaping counted the wrong four opposing Pokémon). Version 2 (25 tokens, win probability,
+opponent-action head, 1.6M parameters) is trained with the same settings; its numbers
+follow.
 
 Throughput on 4 CPU cores: about 20–40 battles a second with 2–3 local Showdown servers;
 the Python encoder and Showdown's simulator are the limits, not the model.
@@ -189,17 +246,20 @@ In order of expected gain:
 
 1. **A faster simulator.** Train on pikapro's vectorised environment instead of
    Showdown servers (10–100× more games for the same hardware), keeping Showdown for
-   evaluation and play.
+   evaluation and play. The end state for GPU scale is Jaxcalibur's: the battle engine
+   itself on the GPU (JAX or torch), with self-play never leaving the device.
 2. **Human data.** Behaviour cloning on VGC-Bench's open-team-sheet replays (or freshly
    scraped Reg M-D replays) instead of the heuristic teacher, weighted by rating.
 3. **Search at play time.** A one-turn simultaneous-move search over the policy's top
-   joint actions against the likely replies, with the value net at the leaves (what
-   openVGCengine, mikumiku and MewsTruck do; MewsTruck reports +2–5 points).
+   joint actions against the likely replies (the opponent-action head gives them), with
+   the value net at the leaves (what openVGCengine, mikumiku and MewsTruck do; MewsTruck
+   reports +2–5 points), then Jaxcalibur's regret-matching pUCT for deeper search.
 4. **Closed team sheets.** A belief over the opponent's hidden sets from usage stats or
    tournament teams, fed into the encoder (CTS is half of the vgc.bot ladders).
-5. **Model upgrades that were measured elsewhere:** a low-rank joint-action term between
-   the two slots, an HL-Gauss distributional value head, history features per Pokémon
-   (last move, target, result).
+5. **Model upgrades that were measured elsewhere:** Jaxcalibur's event-history tokens
+   (last 16 moves and switches) and damage-calc matchup tokens joining half-way; hidden
+   set prediction (item, ability, moves) for closed team sheets; a low-rank joint-action
+   term between the two slots; an HL-Gauss distributional value head.
 6. **Real teams** from tournaments in the pool, with a held-out set for evaluation.
 7. **Coach tools like Wisp's**, which only need what this bot already has: the value head
    gives a win chance after every decision of a replay, the policy gives "what the bot
@@ -226,5 +286,5 @@ vgc_bot/
     arena.py     running many matchups on local servers
     train_bc.py, train_ppo.py, evaluate.py, play.py
     teams.py, servers.py, vocab.py
-  tests/         action layout, model consistency, live battles
+  tests/         action layout, model consistency, battle-log labels, live battles
 ```
