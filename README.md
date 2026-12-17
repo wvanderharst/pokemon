@@ -4,9 +4,11 @@ A bot for VGC doubles in the current format, **Pokémon Champions VGC 2026 Reg M
 (`gen9championsvgc2026regmd`, Mega Evolution), built the way the strongest transformer
 Pokémon bots of 2026 are built, Jaxcalibur above all: Pokémon and their moves as tokens in
 a transformer, a win-probability value and an opponent-action head, behaviour cloning as
-an optional warm start, then PPO self-play against a league. It plays on Pokémon Showdown through
-[poke-env](https://github.com/hsahovic/poke-env), trains on local Showdown servers, and
-runs on a GPU (or a CPU for small runs).
+an optional warm start, then PPO self-play against a league. It trains on
+[pikapro](https://github.com/spedr/pikapro-engine), Showdown's simulator ported to Rust
+(MIT, no use restrictions), in-process and over as many cores as there are; it plays on
+Pokémon Showdown through [poke-env](https://github.com/hsahovic/poke-env); it runs on a
+GPU (or a CPU for small runs).
 
 - [What it is based on](#what-it-is-based-on)
 - [How the bot works](#how-the-bot-works)
@@ -124,10 +126,23 @@ other; each query token reads the board.
 queue; the queue goes through the model in one forward pass (bf16 on CUDA). With
 hundreds of battles at once, the GPU sees large batches.
 
+**Battles** (`vgcbot/sim.py`, `vgcbot/workers.py`). Training and evaluation play on
+pikapro 0.3.0 (`championsvgc` is Reg M-D), in the Python process, with no server. Each
+side's client is a poke-env `DoubleBattle` that pikapro's `Feeder` keeps in sync from that
+side's protocol lines and requests, as a websocket client is. So the encoder, the
+opponent-action labels and the action layout are the ones used on Showdown, and a model
+trained on pikapro plays on Showdown unchanged (the same checkpoint scores the same
+against the heuristic on both; see the results). One round of every live battle goes
+through the model in one forward pass. Per decision, Python costs about 1 ms (encoding
+0.55 ms, poke-env reading the protocol, the order) and the engine a few percent of that,
+so `train_ppo --workers N` splits the battles over N processes, each with a copy of the
+learner and the league; the learner trains on all their episodes. `--engine showdown`
+still trains on local Showdown servers.
+
 **Training.**
 1. `train_bc`: the heuristic teacher (poke-env's `SimpleHeuristicsPlayer`) plays itself
-   on local Showdown servers; the policy learns its joint actions, the value head the win
-   probability and the opponent head what the other side did.
+   on pikapro (about 50 games a second on one core); the policy learns its joint actions,
+   the value head the win probability and the opponent head what the other side did.
 2. `train_ppo`: PPO with the learner playing itself (both seats learn), frozen past
    snapshots (the league) and the heuristic bot. Reward: 1 for a win, 0 for a loss, plus
    potential-based shaping on the HP balance (`--shaping 0` for Jaxcalibur's pure
@@ -135,7 +150,7 @@ hundreds of battles at once, the GPU sees large batches.
    zero-avoiding KL-from-uniform (`--za-coef`) and opponent-action cross-entropy
    (`--opp-coef`). Updates run on the GPU.
 3. `evaluate`: win rate against a fixed opponent on 50 held-out teams, with a 95%
-   interval.
+   interval, on pikapro or (`--engine showdown`) on local Showdown servers.
 
 **Teams** (`data/teams_regmd.packed`). 300 Reg M-D teams, built from Showdown's own
 Champions random-doubles sets (Species Clause, Item Clause, at most two Mega Stones) and
@@ -167,30 +182,30 @@ the Python encoder and Showdown's simulator are the limits, not the model.
 
 ## Quick start
 
-Needs Linux or macOS, git, Node.js 18+, Python 3.10+.
+Needs Linux, macOS or Windows (WSL), git, Python 3.10+; Node.js 18+ for Showdown.
 
 ```bash
 cd vgc_bot
-bash setup.sh                     # Showdown at a pinned commit + .venv with torch, poke-env
+bash setup.sh                     # .venv with torch, poke-env, pikapro + Showdown at a pinned commit
 source .venv/bin/activate
 export SHOWDOWN_DIR=$PWD/pokemon-showdown
+python -m pytest                  # unit tests + pikapro battles (+ Showdown battles if a server runs on 8000)
 
-node pokemon-showdown/pokemon-showdown start 8000 --no-security &   # for the live test
-python -m pytest                  # unit tests + live battles
+# 1. Behaviour cloning (the teacher plays itself on pikapro, then the model learns from it)
+python -m vgcbot.train_bc --games 4000 --model small --epochs 8 --out runs/bc
 
-# 1. Behaviour cloning (collects teacher games, then trains)
-python -m vgcbot.train_bc --games 4000 --ports 8000 8001 --model small --epochs 8 --out runs/bc
+# 2. PPO self-play from the BC model, with 3 rollout processes
+python -m vgcbot.train_ppo --init runs/bc/bc.pt --workers 3 --battles-per-iter 512 --iters 150 --out runs/ppo
 
-# 2. PPO self-play from the BC model
-python -m vgcbot.train_ppo --init runs/bc/bc.pt --ports 8000 8001 --iters 50 --out runs/ppo
-
-# 3. Evaluate on held-out teams
-python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 400
-python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent ckpt:runs/bc/bc.pt --n 400
+# 3. Evaluate on held-out teams: on pikapro, then on Showdown itself
+python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 1000
+python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent ckpt:runs/bc/bc.pt --n 1000
+python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 400 --engine showdown --ports 8000 8001
 ```
 
-The training scripts start the Showdown servers they need on the given ports and stop
-them at the end (servers already running are left alone). `runs/` is git-ignored.
+With `--engine showdown` the scripts start the Showdown servers they need on the given
+ports and stop them at the end (servers already running are left alone). `runs/` is
+git-ignored.
 
 ## Running on a GPU
 
@@ -198,29 +213,26 @@ Everything picks the device itself (`--device auto`: CUDA, then Apple MPS, then 
 On a Linux machine with an NVIDIA GPU, `setup.sh` installs PyPI's torch, which is the CUDA
 build; it prints the GPU it found at the end.
 
-The GPU does inference for all live battles and the PPO updates; the battles themselves
-are simulated by Showdown on the CPU. So on a GPU machine, give it many cores' worth of
-servers and many battles at once:
+The learner's PPO updates run on the GPU. The battles run on the CPU, in pikapro, and
+the Python around each decision is what limits them, so use the cores: `--workers` rollout
+processes (about one per two cores), each playing `--concurrency` battles at once. The
+workers run their copy of the network on the CPU by default; `--worker-device cuda`
+puts it on the GPU too (each worker has its own CUDA context).
 
 ```bash
-# e.g. a 16-core machine with one GPU: 8 servers, 64 player pairs, 1024 battles an iteration
-PORTS="8000 8001 8002 8003 8004 8005 8006 8007"
-python -m vgcbot.train_bc --model base --games 40000 --ports $PORTS --pairs 32 --epochs 10 --batch 1024 --out runs/bc
-python -m vgcbot.train_ppo --init runs/bc/bc.pt --ports $PORTS --pairs 64 \
-    --battles-per-iter 1024 --max-batch 2048 --minibatch 4096 --iters 2000 --out runs/ppo
+# e.g. a 16-core machine with one GPU
+python -m vgcbot.train_bc --model base --games 40000 --epochs 10 --batch 1024 --out runs/bc
+python -m vgcbot.train_ppo --init runs/bc/bc.pt --workers 8 --worker-device cuda \
+    --battles-per-iter 4096 --concurrency 512 --max-batch 2048 --minibatch 4096 --iters 2000 --out runs/ppo
 ```
 
-Rules of thumb: one server per two cores; `battles-per-iter` = pairs × battles per pair;
-watch `battles_per_s` and `mean_batch` in `runs/ppo/log.jsonl` (a mean batch far below
-`max-batch` means the CPU side is the limit; add servers or pairs). Checkpoints are
-`runs/ppo/latest.pt` and `runs/ppo/iter_*.pt`.
+Watch `rollout_s`, `update_s`, `battles_per_s` and `mean_batch` in `runs/ppo/log.jsonl`.
+Checkpoints are `runs/ppo/latest.pt` and `runs/ppo/iter_*.pt`.
 
-**The ceiling of this setup is Showdown's speed.** A few hundred battles a second is
-enough for millions of games, not the hundreds of millions the top bots trained on. The
-step to that scale is a Rust simulator: [pikapro](https://github.com/spedr/pikapro-engine)
-(`pip install pikapro`, MIT) plays Champions VGC exactly as Showdown does at about 20,000
-battles a second per thread and has a vectorised RL environment. Porting `encoder.py` to
-read pikapro battles is the main piece of work to get there (see below).
+**The next ceiling is Python per decision** (about 1 ms: encoding and poke-env), not the
+engine (pikapro plays about 20,000 Champions VGC battles a second per thread). Moving the
+encoder into Rust (pikapro's `Encoder` trait, run on its worker threads by its `VecEnv`)
+removes it; beyond that is Jaxcalibur's end state, the engine itself on the GPU.
 
 ## Playing against people and bots
 
@@ -244,10 +256,11 @@ accepts challenges from that user.
 
 In order of expected gain:
 
-1. **A faster simulator.** Train on pikapro's vectorised environment instead of
-   Showdown servers (10–100× more games for the same hardware), keeping Showdown for
-   evaluation and play. The end state for GPU scale is Jaxcalibur's: the battle engine
-   itself on the GPU (JAX or torch), with self-play never leaving the device.
+1. **No Python per decision.** The encoder in Rust on pikapro's `VecEnv` worker threads
+   (its `Encoder` trait reads the same player view poke-env does), with the action masks
+   and orders from pikapro's factored action space; the model then sees batches of
+   thousands from one process. The end state for GPU scale is Jaxcalibur's: the battle
+   engine itself on the GPU, with self-play never leaving the device.
 2. **Human data.** Behaviour cloning on VGC-Bench's open-team-sheet replays (or freshly
    scraped Reg M-D replays) instead of the heuristic teacher, weighted by rating.
 3. **Search at play time.** A one-turn simultaneous-move search over the policy's top
@@ -283,8 +296,12 @@ vgc_bot/
     policy.py    sampling and log-probs (play, PPO, BC)
     batcher.py   one GPU forward pass for many live battles
     player.py    poke-env players (neural, recording teacher)
-    arena.py     running many matchups on local servers
+    sim.py       battles in-process on pikapro, every decision of a round in one batch
+    workers.py   rollout processes for PPO on pikapro
+    arena.py     running many matchups on local Showdown servers
     train_bc.py, train_ppo.py, evaluate.py, play.py
     teams.py, servers.py, vocab.py
-  tests/         action layout, model consistency, battle-log labels, live battles
+  engine/        a Rust engine of our own, started then put on hold for pikapro (data layer only)
+  scripts/gen_engine_data.js   exports Showdown's Champions data for engine/
+  tests/         action layout, model consistency, battle-log labels, pikapro battles, live Showdown battles
 ```

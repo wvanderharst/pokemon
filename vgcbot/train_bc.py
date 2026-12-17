@@ -1,8 +1,9 @@
 """Behaviour cloning: copy a teacher before self-play.
 
-    python -m vgcbot.train_bc --games 4000 --ports 8000 8001 --out runs/bc
+    python -m vgcbot.train_bc --games 4000 --out runs/bc
 
-1. collect: the heuristic teacher plays itself on local Showdown servers and
+1. collect: the heuristic teacher plays itself, in-process on pikapro (the
+   default) or on local Showdown servers (--engine showdown --ports ...), and
    every decision is stored with the game's result (from the side that made it).
 2. train: the policy learns the teacher's joint action (slot 2 given slot 1),
    the value head learns the win probability, and the opponent-action head
@@ -35,7 +36,24 @@ HALF_KEYS = {"mon_x", "move_x", "field_x"}
 LABEL_KEYS = ("a1", "a2", "z", "opp")
 
 
-async def collect(args) -> dict[str, np.ndarray]:
+def collect_sim(args) -> list[dict]:
+    """The teacher's games on pikapro, in-process."""
+    from . import sim
+
+    teams, _ = split_pool(load_pool(args.teams), args.holdout_teams)
+    teacher = sim.make_agent("teacher", record=True)
+    games = [sim.Game(teacher, teacher, "teacher") for _ in range(args.games)]
+    results, stats = sim.play(games, sim.usable_teams(teams), concurrency=args.concurrency, seed=args.seed)
+    print(
+        f"collected {len(teacher.player.samples)} decisions from {stats.games} games in {stats.seconds:.1f}s "
+        f"({stats.games_per_second:.1f} games/s, {stats.errors} errors)",
+        flush=True,
+    )
+    return teacher.player.samples
+
+
+async def collect_showdown(args) -> list[dict]:
+    """The teacher's games on local Showdown servers."""
     teams, _ = split_pool(load_pool(args.teams), args.holdout_teams)
     n_pairs = args.pairs
     per_pair = max(1, args.games // n_pairs)
@@ -50,6 +68,10 @@ async def collect(args) -> dict[str, np.ndarray]:
     samples = [s for t in teachers for s in t.samples]  # finished battles only
     games = sum(t.n_finished_battles for t in teachers) // 2
     print(f"collected {len(samples)} decisions from {games} games in {wall:.1f}s ({games / wall:.1f} games/s)", flush=True)
+    return samples
+
+
+def to_arrays(samples: list[dict]) -> dict[str, np.ndarray]:
     data = collate(s["obs"] for s in samples)
     for k in HALF_KEYS:
         data[k] = data[k].astype(np.float16)
@@ -150,9 +172,11 @@ def main(argv=None):
     ap.add_argument("--teams", default=None, help="packed team pool (default data/teams_regmd.packed)")
     ap.add_argument("--holdout-teams", type=int, default=50, help="teams kept out of training for evaluation")
     ap.add_argument("--games", type=int, default=2000)
-    ap.add_argument("--ports", type=int, nargs="+", default=[8000])
-    ap.add_argument("--pairs", type=int, default=8)
-    ap.add_argument("--concurrent", type=int, default=16, help="battles at once per pair")
+    ap.add_argument("--engine", choices=["pikapro", "showdown"], default="pikapro", help="where the teacher's games run")
+    ap.add_argument("--concurrency", type=int, default=256, help="pikapro: battles at once")
+    ap.add_argument("--ports", type=int, nargs="+", default=[8000], help="showdown: local server ports")
+    ap.add_argument("--pairs", type=int, default=8, help="showdown: player pairs")
+    ap.add_argument("--concurrent", type=int, default=16, help="showdown: battles at once per pair")
     ap.add_argument("--showdown-dir", default=default_showdown_dir())
     ap.add_argument("--data", default=None, help="reuse collected data (.npz) instead of collecting")
     ap.add_argument("--out", default="runs/bc")
@@ -171,11 +195,15 @@ def main(argv=None):
     if args.data:
         data = dict(np.load(args.data))
     else:
-        procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
-        try:
-            data = asyncio.run(collect(args))
-        finally:
-            stop_servers(procs)
+        if args.engine == "pikapro":
+            samples = collect_sim(args)
+        else:
+            procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
+            try:
+                samples = asyncio.run(collect_showdown(args))
+            finally:
+                stop_servers(procs)
+        data = to_arrays(samples)
         np.savez(out / "bc_data.npz", **data)
     train(args, data)
 

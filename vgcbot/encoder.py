@@ -77,6 +77,13 @@ EFFECTS = [
     if hasattr(Effect, n)
 ]
 
+# Positions in the lists above, so a feature vector is filled from what is
+# present (usually nothing) instead of testing every member (enum hashing is
+# slow and the encoder runs for every decision).
+TYPE_INDEX = {t: i for i, t in enumerate(TYPES)}
+STATUS_INDEX = {s: i for i, s in enumerate(STATUSES)}
+EFFECT_INDEX = {e: i for i, e in enumerate(EFFECTS)}
+
 MOVE_F = (
     1 + 1 + 1 + 1                 # present, power, accuracy, priority
     + len(CATEGORIES) + len(TYPES) + 1  # category, type, pp left
@@ -185,20 +192,43 @@ def _move_static(move: Move) -> tuple[list[float], list[float], object, bool]:
     return hit
 
 
-def _move_features(move: Move | None, user: Pokemon, foes_in_front: list[Pokemon | None]) -> list[float]:
+def _foes(foes_in_front: list[Pokemon | None]) -> tuple[list, list[float]]:
+    """The two foes in front, read once per battle: (their types or None, the Pokémon) and alive flags."""
+    info, alive = [], []
+    for foe in foes_in_front[:2]:
+        types = None
+        if foe is not None:
+            try:
+                types = tuple(foe.types)
+            except Exception:  # unknown types on an unrevealed form
+                types = None
+        info.append((types, foe))
+        alive.append(float(foe is not None and not foe.fainted))
+    return info, alive
+
+
+def _move_features(move: Move | None, user_types, foes: tuple[list, list[float]]) -> list[float]:
+    """`user_types`: the user's types; `foes`: what _foes() returns for the foes in front of it."""
     if move is None:
         return [0.0] * MOVE_F
     head, tail, mtype, is_status = _move_static(move)
-    try:
+    try:  # not static: a Transformed Pokémon's copied moves have 5 PP
         pp_left = move.current_pp / move.max_pp if move.max_pp else 1.0
     except Exception:
         pp_left = 1.0
     f = head + [pp_left] + tail
-    f.append(float(mtype in user.types))
-    for foe in foes_in_front[:2]:
-        f.append(_effectiveness(mtype, is_status, foe))
-    for foe in foes_in_front[:2]:
-        f.append(float(foe is not None and not foe.fainted))
+    f.append(float(mtype in user_types))
+    info, alive = foes
+    for types, foe in info:
+        if foe is None or is_status or types is None:
+            f.append(0.0)
+            continue
+        key = (mtype, types)
+        hit = _EFFECTIVENESS.get(key)
+        if hit is None:
+            hit = _effectiveness(mtype, is_status, foe)
+        f.append(hit)
+    f += alive
     return f
 
 
@@ -233,17 +263,26 @@ def _mon_features(
         float(brought),
         mon.level / 100.0,
     ]
-    status_index = STATUSES.index(mon.status) + 1 if mon.status in STATUSES else 0
-    f += _onehot(len(STATUSES) + 1, status_index)
-    f += [mon.boosts.get(k, 0) / 6.0 for k in BOOST_KEYS]
-    types = set(mon.types)
-    f += [float(t in types) for t in TYPES]
+    status = mon.status
+    f += _onehot(len(STATUSES) + 1, STATUS_INDEX[status] + 1 if status is not None and status in STATUS_INDEX else 0)
+    boosts = mon.boosts
+    f += [boosts.get(k, 0) / 6.0 for k in BOOST_KEYS]
+    tf = [0.0] * len(TYPES)
+    for t in mon.types:
+        i = TYPE_INDEX.get(t)
+        if i is not None:
+            tf[i] = 1.0
+    f += tf
     f += [mon.base_stats.get(k, 0) / 200.0 for k in STAT_KEYS]
     stats = mon.stats or {}
     known = is_own and all(stats.get(k) for k in STAT_KEYS[1:])
     f += [(stats.get(k) or 0) / 250.0 if known else 0.0 for k in STAT_KEYS] + [float(known)]
-    effects = mon.effects
-    f += [float(e in effects) for e in EFFECTS]
+    ef = [0.0] * len(EFFECTS)
+    for e in mon.effects:
+        i = EFFECT_INDEX.get(e)
+        if i is not None:
+            ef[i] = 1.0
+    f += ef
     f += [
         min(mon.protect_counter, 3) / 3.0,
         float(mon.first_turn),
@@ -438,6 +477,7 @@ def encode_battle(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str,
     ]
     seen = seen_opponents(battle)
     for team, actives, foes, is_own, offset in sides:
+        foe_info = _foes(foes)
         for i in range(6):
             mon = team[i] if i < len(team) else None
             k = offset + i
@@ -454,9 +494,10 @@ def encode_battle(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str,
                 f[6] = 1.0  # not yet seen: assume full HP
             mon_x[k] = f
             present[k] = True
+            user_types = mon.types
             for j, mv in enumerate(list(mon.moves.values())[:N_MOVE_SLOTS]):
                 moves[k, j] = vocab.move_id(mv.id)
-                move_x[k, j] = _move_features(mv, mon, foes)
+                move_x[k, j] = _move_features(mv, user_types, foe_info)
 
     def token_index(mon: Pokemon | None, team: list[Pokemon], offset: int) -> int:
         if mon is None:

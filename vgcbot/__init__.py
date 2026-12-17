@@ -9,8 +9,10 @@ Layout:
     policy     sampling and log-probs for a batch, used by play and by PPO
     batcher    one queue that batches every live battle's decision for the GPU
     player     poke-env players: the neural bot, and a recording teacher
+    sim        battles in-process on pikapro (Showdown's simulator in Rust)
+    workers    rollout processes that play pikapro battles for PPO
     teams      the team pool
     servers    local Showdown servers and server configurations
 """
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"

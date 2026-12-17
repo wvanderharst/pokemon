@@ -1,7 +1,6 @@
 """PPO self-play with a small league.
 
-    python -m vgcbot.train_ppo --init runs/bc/bc.pt --ports 8000 8001 8002 \\
-        --pairs 24 --battles-per-iter 384 --iters 1000 --out runs/ppo
+    python -m vgcbot.train_ppo --init runs/bc/bc.pt --battles-per-iter 512 --iters 1000 --out runs/ppo
 
 Each iteration:
   1. rollouts: the learner plays `battles-per-iter` battles at once, split
@@ -9,6 +8,9 @@ Each iteration:
      snapshots of itself (the league, against strategy cycling), and the
      heuristic bot (an anchor). Every decision of every live battle goes
      through one InferenceBatcher, so the GPU sees large batches.
+     The battles run in-process on pikapro (--engine pikapro, the default;
+     see sim.py), split over --workers processes (workers.py) to use more
+     cores, or on local Showdown servers (--engine showdown --ports ...).
   2. returns: 1 for a win and 0 for a loss at the end (undiscounted, as in
      Jaxcalibur), plus potential-based shaping on the HP balance (it does not
      change which policy is best), then GAE. The value is a win probability.
@@ -168,21 +170,51 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
 
 # ---------------------------------------------------------------- training
 class League:
-    def __init__(self, size: int, device):
+    """Frozen past snapshots of the learner, each with its batcher (and, for pikapro, its seat)."""
+
+    def __init__(self, size: int, device, max_batch: int = 512):
         self.size = size
         self.device = device
+        self.max_batch = max_batch
         self.members: list[tuple[str, InferenceBatcher]] = []
+        self.agents: dict[str, object] = {}
 
     def add(self, name: str, model) -> None:
         frozen = copy.deepcopy(model).to(self.device).eval()
         for p in frozen.parameters():
             p.requires_grad_(False)
-        self.members.append((name, InferenceBatcher(frozen)))
+        self.members.append((name, InferenceBatcher(frozen, max_batch=self.max_batch)))
         if len(self.members) > self.size:
-            self.members.pop(0)
+            old, _ = self.members.pop(0)
+            self.agents.pop(old, None)
 
     def sample(self) -> tuple[str, InferenceBatcher] | None:
         return random.choice(self.members) if self.members else None
+
+    def sample_agent(self):
+        """A random member as a sim.Agent (created once per member)."""
+        from .sim import make_agent
+
+        name, batcher = self.sample()
+        if name not in self.agents:
+            self.agents[name] = make_agent("neural", batcher, name=name)
+        return self.agents[name]
+
+
+def sim_rollouts(args, learner_agent, league: League, teams: list[str], it: int, builtin: dict):
+    """One iteration's battles on pikapro, in this process; returns what rollouts() does, plus the sim stats."""
+    from . import sim
+
+    games = sim.mixed_games(parse_mix(args.mix), args.battles_per_iter, learner_agent,
+                            lambda: league.sample_agent() if league.members else None, builtin)
+    results, stats = sim.play(games, teams, concurrency=args.concurrency, seed=iteration_seed(args.seed, it))
+    episodes = learner_agent.player.take_episodes()
+    rates = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(results).items()}
+    return episodes, rates, stats.seconds, stats
+
+
+def iteration_seed(seed: int, it: int, worker: int = 0) -> int:
+    return (seed * 1_000_003 + it * 100_003 + worker * 7_919) % (2**31)
 
 
 async def rollouts(args, learner: InferenceBatcher, league: League, teams: list[str], it: int):
@@ -234,9 +266,13 @@ def main(argv=None):
     ap.add_argument("--holdout-teams", type=int, default=50)
     ap.add_argument("--init", default=None, help="checkpoint to start from (e.g. the BC model)")
     ap.add_argument("--model", choices=["small", "base", "large"], default="base", help="size when starting from scratch")
-    ap.add_argument("--ports", type=int, nargs="+", default=[8000])
+    ap.add_argument("--engine", choices=["pikapro", "showdown"], default="pikapro", help="where the battles run")
+    ap.add_argument("--concurrency", type=int, default=512, help="pikapro: battles at once (per worker)")
+    ap.add_argument("--workers", type=int, default=0, help="pikapro: rollout processes (0: play in this process)")
+    ap.add_argument("--worker-device", default="cpu", help="where the workers run the network (cpu, or cuda to share the GPU)")
+    ap.add_argument("--ports", type=int, nargs="+", default=[8000], help="showdown: local server ports")
     ap.add_argument("--showdown-dir", default=default_showdown_dir())
-    ap.add_argument("--pairs", type=int, default=16)
+    ap.add_argument("--pairs", type=int, default=16, help="showdown: player pairs")
     ap.add_argument("--battles-per-iter", type=int, default=256)
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--mix", default="self:0.6,past:0.25,heuristic:0.15")
@@ -248,7 +284,9 @@ def main(argv=None):
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.01)
-    ap.add_argument("--za-coef", type=float, default=0.005, help="zero-avoiding KL-from-uniform weight")
+    # Jaxcalibur's zero-avoiding term. At 0.005 it flattened our policy (turn entropy
+    # 0.5 -> 1.0 in 40 iterations, and no gain over the BC start), so it is kept small.
+    ap.add_argument("--za-coef", type=float, default=0.0005, help="zero-avoiding KL-from-uniform weight")
     ap.add_argument("--opp-coef", type=float, default=0.25, help="opponent-action prediction weight")
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--gamma", type=float, default=1.0)
@@ -275,18 +313,45 @@ def main(argv=None):
     print(f"model {model.n_params() / 1e6:.2f}M params on {device}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     learner = InferenceBatcher(model, max_batch=args.max_batch)
-    league = League(args.league_size, device)
+    league = League(args.league_size, device, max_batch=args.max_batch)
     if args.init:
         league.add("init", model)
 
     teams, _ = split_pool(load_pool(args.teams), args.holdout_teams)
-    procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
+    procs, learner_agent, builtin, workers = [], None, {}, None
+    if args.engine == "pikapro":
+        from . import sim
+
+        teams = sim.usable_teams(teams)
+        if args.workers > 0:
+            from .workers import RolloutWorkers
+
+            workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix), concurrency=args.concurrency,
+                                     device=args.worker_device, max_batch=args.max_batch)
+        else:
+            learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
+    else:
+        procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
     log = open(out / "log.jsonl", "a")
     try:
         for it in range(1, args.iters + 1):
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
-            episodes, results, wall = asyncio.run(rollouts(args, learner, league, teams, it))
+            extra, mean_batch, n_games = {}, None, None
+            if workers is not None:
+                seeds = [iteration_seed(args.seed, it, w) for w in range(workers.n)]
+                episodes, res, wstats, wall = workers.run(model.state_dict(), league.members, args.battles_per_iter, seeds)
+                results = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(res).items()}
+                extra = {k: sum(getattr(st, a) for st in wstats) for k, a in
+                         (("sim_errors", "errors"), ("sim_fallbacks", "fallbacks"), ("sim_rejected", "rejected"))}
+                mean_batch = sum(st.neural_decisions for st in wstats) / max(sum(st.forward_passes for st in wstats), 1)
+                n_games = sum(st.games for st in wstats)
+            elif args.engine == "pikapro":
+                episodes, results, wall, sstats = sim_rollouts(args, learner_agent, league, teams, it, builtin)
+                extra = {"sim_errors": sstats.errors, "sim_fallbacks": sstats.fallbacks, "sim_rejected": sstats.rejected}
+                n_games = sstats.games
+            else:
+                episodes, results, wall = asyncio.run(rollouts(args, learner, league, teams, it))
             turns, previews = build_batches(episodes, args.gamma, args.lam, args.shaping)
             t1 = time.time()
             stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device)
@@ -297,15 +362,17 @@ def main(argv=None):
                 "decisions": n_dec,
                 "rollout_s": round(wall, 1),
                 "update_s": round(time.time() - t1, 1),
-                "battles_per_s": round(len(episodes) / max(wall, 1e-6), 1),
-                "mean_batch": round(learner.stats.mean_batch, 1),
+                # on Showdown, episodes (a self-play battle gives two)
+                "battles_per_s": round((len(episodes) if n_games is None else n_games) / max(wall, 1e-6), 1),
+                "mean_batch": round(learner.stats.mean_batch if mean_batch is None else mean_batch, 1),
                 "win_rate": {k: round(w / max(n, 1), 3) for k, (w, n) in results.items()},
+                **extra,
                 **{k: round(v, 4) for k, v in stats.items()},
             }
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()
-            save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format)
+            save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
             if it % args.snapshot_every == 0:
                 save_checkpoint(out / f"iter_{it:05d}.pt", model, stage="ppo", iter=it, format=args.format)
                 league.add(f"iter_{it}", model)
@@ -313,6 +380,8 @@ def main(argv=None):
     finally:
         log.close()
         stop_servers(procs)
+        if workers is not None:
+            workers.close()
 
 
 if __name__ == "__main__":

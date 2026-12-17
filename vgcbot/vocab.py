@@ -17,11 +17,22 @@ DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 PAD, UNK = 0, 1
 
 
+_NOT_ID = re.compile(r"[^a-z0-9]")
+
+
+@lru_cache(maxsize=1 << 16)
+def _to_id(name) -> str:
+    return _NOT_ID.sub("", str(name).lower())
+
+
 def to_id(name: str | None) -> str:
     """Showdown's toID: lowercase, letters and digits only."""
     if not name:
         return ""
-    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+    try:
+        return _to_id(name)
+    except TypeError:  # unhashable
+        return _NOT_ID.sub("", str(name).lower())
 
 
 @dataclass(frozen=True)

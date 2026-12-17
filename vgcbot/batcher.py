@@ -7,7 +7,9 @@ pass on the model's device. This is what keeps a GPU busy: hundreds of
 concurrent battles cost a handful of forward passes per round of turns.
 
 All players share poke-env's event loop, so one batcher can serve all of
-them; futures are resolved on that loop.
+them; futures are resolved on that loop. The in-process pikapro driver
+(sim.py) has no event loop: it collects a round's decisions itself and calls
+act_batch / preview_batch.
 """
 
 from __future__ import annotations
@@ -90,7 +92,10 @@ class InferenceBatcher:
 
     # Synchronous batches (the in-process pikapro driver calls these directly) -----
     def act_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[tuple[int, int, float, float]]:
-        """(a1, a2, log-prob, win probability) for each observation, in one forward pass."""
+        """(a1, a2, log-prob, win probability) for each observation, in one forward pass
+        per `max_batch` of them."""
+        if len(obs_list) > self.max_batch:
+            return [r for s in range(0, len(obs_list), self.max_batch) for r in self.act_batch(obs_list[s : s + self.max_batch])]
         with torch.inference_mode(), self._autocast():
             obs = to_torch(collate(obs_list), self.device)
             a1, a2, logp, v = act(self.model, obs, self.greedy, self.temperature)
@@ -100,6 +105,8 @@ class InferenceBatcher:
 
     def preview_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[tuple[list[int], float, float]]:
         """(picks, log-prob, win probability) for each team-preview observation."""
+        if len(obs_list) > self.max_batch:
+            return [r for s in range(0, len(obs_list), self.max_batch) for r in self.preview_batch(obs_list[s : s + self.max_batch])]
         with torch.inference_mode(), self._autocast():
             obs = to_torch(collate(obs_list), self.device)
             picks, logp, v = preview_act(self.model, obs, self.greedy, self.temperature)

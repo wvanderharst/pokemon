@@ -229,6 +229,13 @@ class _Match:
                     self.resolved = True
                     break
 
+    def forget(self) -> None:
+        """Drop what the players recorded of a battle that failed (no result to learn from)."""
+        for s in (0, 1):
+            tag = self.feeders[s].battle.battle_tag
+            for store in ("_steps", "_pending"):
+                getattr(self.agents[s].player, store, {}).pop(tag, None)
+
     def result(self) -> GameResult:
         winner = None
         if self.error is None and self.b.over and self.b.winner in (0, 1):
@@ -326,6 +333,7 @@ def play(
             if m.over:
                 if m.error is not None:
                     stats.errors += 1
+                    m.forget()
                 results[i] = m.result()
                 stats.games += 1
                 stats.turns += m.b.turn
@@ -338,6 +346,29 @@ def play(
         stats.forward_passes += b.stats.forward_passes - passes0[k][0]
         stats.neural_decisions += b.stats.decisions - passes0[k][1]
     return [r for r in results if r is not None], stats
+
+
+def mixed_games(mix: dict[str, float], n: int, learner: Agent, past, builtin: dict[str, Agent]) -> list[Game]:
+    """`n` games of `learner` against opponents drawn from `mix` ({kind: weight}):
+    "self" (itself, both seats), "past" (`past()`: a frozen snapshot, or None
+    while there is none, which plays itself instead) or a built-in kind
+    ("heuristic", "random"; created once in `builtin`). Labels are the kinds."""
+    kinds = list(mix)
+    weights = [mix[k] for k in kinds]
+    games = []
+    for _ in range(n):
+        kind = random.choices(kinds, weights=weights)[0]
+        opp = past() if kind == "past" else None
+        if kind == "past" and opp is None:
+            kind = "self"
+        if kind == "self":
+            opp = learner
+        elif kind != "past":
+            if kind not in builtin:
+                builtin[kind] = make_agent(kind)
+            opp = builtin[kind]
+        games.append(Game(learner, opp, kind))
+    return games
 
 
 def win_rate(results: list[GameResult]) -> dict[str, tuple[float, int]]:
