@@ -7,6 +7,8 @@ __pycache__/
 .env
 *.npz
 *.pt
+# ...except the trained bots that ship with the code (python -m vgcbot.play uses them)
+!checkpoints/*.pt
 
 # The team pool and vocabularies are part of the bot (the repo root ignores data/).
 !data/

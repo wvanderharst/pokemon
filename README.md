@@ -347,11 +347,40 @@ removes it; beyond that is Jaxcalibur's end state, the engine itself on the GPU.
 
 ## Playing against people and bots
 
-```bash
-# Practice on your own machine: start a local server, open the Showdown client against it,
-# and challenge the bot.
-python -m vgcbot.play --ckpt runs/ppo/latest.pt --server local --accept-from yourname
+### Play against it in your browser
 
+```bash
+bash setup.sh                  # once: the Python packages and Showdown (needs Node.js)
+source .venv/bin/activate
+python -m vgcbot.play          # the trained bot in checkpoints/small.pt
+```
+
+This starts a Showdown server on your machine, logs the bot in as `vgcbot` and prints
+the steps:
+
+1. Open http://localhost:8000. It forwards to https://localhost.psim.us, which is
+   Showdown's own client connected to your server.
+2. Pick any name.
+3. In the Teambuilder, import a team for "[Gen 9 Champions] VGC 2026 Reg M-D".
+   `data/teams_regmd.txt` has 300 of them.
+4. Find the user `vgcbot` and challenge it.
+
+The bot brings a random team from its pool each battle. It accepts challenges from anyone
+until you press Ctrl+C. Options:
+
+- `--ckpt runs/ppo/latest.pt` plays a bot you trained.
+- `--sample` makes it less predictable.
+- `--port` uses another port.
+
+Running it on another computer, such as a GPU server, works the same way: open that
+computer's address instead of localhost.
+
+`checkpoints/small.pt` (6 MB) is the 1.6M-parameter bot from the results: 150 PPO
+iterations, 72% against the heuristic.
+
+### On ladders
+
+```bash
 # vgc.bot, a rated ladder for VGC bots (register at https://vgc.bot/account first)
 export ARENA_BOT_NAME="My Bot" ARENA_BOT_TOKEN=...   # never commit the token
 python -m vgcbot.play --ckpt runs/ppo/latest.pt --server vgcbot \
@@ -401,6 +430,8 @@ vgc_bot/
   scripts/gen_teams.js      builds and validates a team pool for a format
   scripts/gen_vocab.js      writes the vocabularies
   scripts/train_small.sh    BC, PPO and evaluation on pikapro, as in the results
+  scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
+  checkpoints/small.pt      the trained 1.6M bot; python -m vgcbot.play plays it
   vgcbot/
     encoder.py   battle -> tokens + legal-action masks
     actions.py   per-slot action space and joint rules
@@ -417,5 +448,6 @@ vgc_bot/
   engine/        a Rust engine of our own, started then put on hold for pikapro (data layer only)
   scripts/gen_engine_data.js   exports Showdown's Champions data for engine/
   tests/         action layout, model consistency, battle-log labels, pikapro battles, live Showdown battles,
+                 resuming interrupted training, browser play (a scripted challenger),
                  GPU readiness (fake CUDA, bf16 on the CPU, a real GPU when there is one)
 ```
