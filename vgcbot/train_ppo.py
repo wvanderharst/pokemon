@@ -48,7 +48,9 @@ from .encoder import collate
 from .model import ModelConfig, atomic_save, build_model, load_checkpoint, save_checkpoint
 from .policy import evaluate, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
+from .support import ZeroAvoid, support_table, support_usage, usage_rate
 from .teams import load_pool, split_pool
+from .vocab import Vocab
 
 HALF_KEYS = {"mon_x", "move_x", "field_x"}
 
@@ -299,6 +301,9 @@ def main(argv=None):
     # Jaxcalibur's zero-avoiding term. At 0.005 it flattened our policy (turn entropy
     # 0.5 -> 1.0 in 40 iterations, and no gain over the BC start), so it is kept small.
     ap.add_argument("--za-coef", type=float, default=0.0005, help="zero-avoiding KL-from-uniform weight")
+    ap.add_argument("--za-adapt", action="store_true",
+                    help="adapt the zero-avoiding weight to support-move usage (vgcbot/support.py): up while "
+                         "usage is under 5%%, down over 15%% or when turn entropy passes 1.1, within [0.0005, 0.005]")
     ap.add_argument("--opp-coef", type=float, default=0.25, help="opponent-action prediction weight")
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--gamma", type=float, default=1.0)
@@ -328,6 +333,8 @@ def main(argv=None):
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     league = League(args.league_size, device, max_batch=args.max_batch)
     state_path = out / "resume.pt"  # everything needed to continue after the last finished iteration
+    za = ZeroAvoid(coef=args.za_coef)
+    table, watch = support_table(Vocab.load())
     start = 1
     if args.resume and state_path.exists():
         st = torch.load(state_path, map_location=device, weights_only=False)
@@ -339,6 +346,8 @@ def main(argv=None):
         np.random.set_state(st["rng"]["numpy"])
         torch.set_rng_state(st["rng"]["torch"].cpu())
         start = st["iter"] + 1
+        if "za" in st:
+            za = ZeroAvoid(**st["za"])
         log_path = out / "log.jsonl"
         if log_path.exists():  # drop rows of iterations after the saved state
             rows = [r for r in log_path.read_text().splitlines() if r and json.loads(r)["iter"] < start]
@@ -387,8 +396,19 @@ def main(argv=None):
             else:
                 episodes, results, wall = asyncio.run(rollouts(args, learner, league, teams, it))
             turns, previews = build_batches(episodes, args.gamma, args.lam, args.shaping)
+            support = {}
+            if turns is not None:
+                chances, uses = support_usage(turns, table)
+                rate = usage_rate(chances, uses)
+                support = {"rate": None if rate is None else round(rate, 4),
+                           **{name: [int(uses[i]), int(chances[i])] for i, name in watch.items() if chances[i]}}
+            if args.za_adapt:
+                args.za_coef = za.coef
             t1 = time.time()
             stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device)
+            za_used = args.za_coef
+            if args.za_adapt:
+                za.update(support.get("rate"), stats.get("turn/entropy"))
             n_dec = 0 if turns is None else len(turns["logp"])
             row = {
                 "iter": it,
@@ -402,6 +422,8 @@ def main(argv=None):
                 "win_rate": {k: round(w / max(n, 1), 3) for k, (w, n) in results.items()},
                 **extra,
                 **{k: round(v, 4) for k, v in stats.items()},
+                "za_coef": round(za_used, 6),
+                "support": support,
             }
             save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
             if it % args.snapshot_every == 0:
@@ -409,6 +431,7 @@ def main(argv=None):
                 save_checkpoint(snap, model, stage="ppo", iter=it, format=args.format)
                 league.add(f"iter_{it}", model, snap)
             atomic_save({"iter": it, "model": model.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
+                         "za": za.state(),
                          "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
                                  "torch": torch.get_rng_state()}}, state_path)
             print(json.dumps(row), flush=True)

@@ -122,7 +122,7 @@ def test_ppo_resume_continues_exactly(tmp_path):
     ckpt = tmp_path / "init.pt"
     save_checkpoint(ckpt, build_model(ModelConfig.small()), stage="test")
     common = ["--init", str(ckpt), "--battles-per-iter", "8", "--concurrency", "8", "--minibatch", "64",
-              "--snapshot-every", "1", "--league-size", "2"]
+              "--snapshot-every", "1", "--league-size", "2", "--za-adapt"]
     train_ppo.main(common + ["--iters", "3", "--out", str(tmp_path / "a")])
     b = tmp_path / "b"
     train_ppo.main(common + ["--iters", "2", "--out", str(b)])  # "interrupted" after iteration 2
@@ -133,6 +133,9 @@ def test_ppo_resume_continues_exactly(tmp_path):
     assert st["iter"] == 3 and [n for n, _ in st["league"]] == ["iter_2", "iter_3"]
     wa, wb = _weights(tmp_path / "a" / "latest.pt"), _weights(b / "latest.pt")
     assert all(torch.equal(wa[k], wb[k]) for k in wa)
+    rows_a = [json.loads(r) for r in (tmp_path / "a" / "log.jsonl").read_text().splitlines()]
+    assert [r["za_coef"] for r in rows_a] == [r["za_coef"] for r in rows]  # the adaptive weight resumes too
+    assert st["za"] == torch.load(tmp_path / "a" / "resume.pt", weights_only=False)["za"]
     train_ppo.main(common + ["--iters", "3", "--out", str(b), "--resume"])  # nothing left to do
 
 
