@@ -264,8 +264,11 @@ Current torch builds (CUDA 13) only have kernels for the RTX 20-series and T4 on
 (sm_75+). A GTX 1050 Ti or 1080 Ti (Pascal, sm_61) shows up as a GPU but fails at the
 first kernel. `--device auto` now detects this, prints what to install and uses the CPU;
 `--device cuda` stops with the same message. torch 2.14 from the CUDA 12.6 index is the
-last prebuilt torch for these cards: `TORCH_CUDA=cu126 bash setup.sh` installs it. The
-code was not run on torch 2.14 here. Pascal has no bf16, so `auto` precision trains in fp32.
+last prebuilt torch for these cards: `TORCH_CUDA=cu126 bash setup.sh` installs it.
+(PyPI's torch 2.14 is a CUDA 13 build, so it needs that index.) On torch 2.14.1 the tests
+pass and the trained bot's seeded evaluation is identical (718 of 1,000), run on the CPU
+here; the cu126 build on a Pascal card is untested. Pascal has no bf16, so `auto`
+precision trains in fp32.
 
 What a training step needs, measured on the CPU (FLOPs and the activations autograd keeps), per PPO minibatch of 1,024 turns:
 
