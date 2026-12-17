@@ -233,7 +233,8 @@ games a second in one process; the teacher about 50.
 Needs Linux, macOS or Windows (WSL), git, Python 3.10+; Node.js 18+ for Showdown.
 
 ```bash
-cd vgc_bot
+git clone https://github.com/wvanderharst/pokemon.git
+cd pokemon
 bash setup.sh                     # .venv with torch, poke-env, pikapro + Showdown at a pinned commit
 source .venv/bin/activate
 export SHOWDOWN_DIR=$PWD/pokemon-showdown
@@ -372,7 +373,8 @@ removes it; beyond that is Jaxcalibur's end state, the engine itself on the GPU.
 ### Play against it in your browser
 
 ```bash
-bash setup.sh                  # once: the Python packages and Showdown (needs Node.js)
+git clone https://github.com/wvanderharst/pokemon.git && cd pokemon
+TORCH_CUDA=cpu bash setup.sh   # once: the Python packages and Showdown (needs Node.js); drop TORCH_CUDA=cpu on an NVIDIA GPU
 source .venv/bin/activate
 python -m vgcbot.play          # the newest trained bot, checkpoints/base.pt
 ```
@@ -450,7 +452,7 @@ In order of expected gain:
 ## Layout
 
 ```
-vgc_bot/
+(repository root)
   setup.sh, requirements.txt
   data/teams_regmd.packed   300 validated Reg M-D teams (one packed team per line)
   data/teams_regmd.txt      the same, readable

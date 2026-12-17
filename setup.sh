@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Sets up the VGC bot on a fresh Linux machine (a GPU box or a laptop):
-#   - a Python virtual environment in vgc_bot/.venv with torch, poke-env and
+#   - a Python virtual environment in .venv (in this folder) with torch, poke-env and
 #     pikapro (the Rust battle engine training runs on)
-#   - Pokémon Showdown at a pinned commit, built, in vgc_bot/pokemon-showdown:
+#   - Pokémon Showdown at a pinned commit, built, in pokemon-showdown/ (in this folder):
 #     only needed to play on a server, to check results on Showdown itself and
 #     to regenerate the team pool (SKIP_SHOWDOWN=1 bash setup.sh leaves it out)
 # Needs: git, Python 3.10+, and for Showdown Node.js 18+ (with npm).
