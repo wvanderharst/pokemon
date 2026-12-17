@@ -2,7 +2,7 @@
 
 Play against it in your browser: this starts a Showdown server on this
 machine, puts the bot on it and prints what to open (http://localhost:8000).
-With no --ckpt it plays the trained bot that ships in checkpoints/:
+With no --ckpt it plays the newest trained bot, checkpoints/base.pt:
     python -m vgcbot.play
 
 Accept challenges on the public Showdown server, from one user, with a
@@ -36,7 +36,7 @@ from .servers import SHOWDOWN, VGCBOT, default_showdown_dir, local_server, start
 from .teams import PoolTeambuilder, load_pool
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CKPT = ROOT / "checkpoints" / "small.pt"  # the trained bot from the README's results
+DEFAULT_CKPT = ROOT / "checkpoints" / "base.pt"  # the newest trained bot (README, results)
 FOREVER = 10**9
 
 
@@ -115,7 +115,7 @@ async def arena_loop(args, batcher: InferenceBatcher) -> None:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--ckpt", default=str(DEFAULT_CKPT), help="the bot to play (default: the one in checkpoints/)")
+    ap.add_argument("--ckpt", default=str(DEFAULT_CKPT), help="the bot to play (default: checkpoints/base.pt, the newest)")
     ap.add_argument("--server", choices=["local", "showdown", "vgcbot"], default="local",
                     help="local: a Showdown server on this machine, started if needed, to play in your browser")
     ap.add_argument("--port", type=int, default=8000, help="local server port")

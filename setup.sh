@@ -38,7 +38,11 @@ fi
 # Older NVIDIA GPUs: current torch builds (CUDA 13) start at the RTX 20-series and T4.
 # For a GTX 10-series (Pascal) or older card, TORCH_CUDA=cu126 bash setup.sh installs
 # torch 2.14 from the CUDA 12.6 index, the last prebuilt torch with kernels for it.
-if [ -n "${TORCH_CUDA:-}" ]; then
+# Only playing, no NVIDIA GPU: TORCH_CUDA=cpu bash setup.sh gets the CPU-only torch
+# (a few hundred MB instead of about 3 GB of CUDA libraries).
+if [ "${TORCH_CUDA:-}" = "cpu" ]; then
+  .venv/bin/pip install torch --index-url https://download.pytorch.org/whl/cpu
+elif [ -n "${TORCH_CUDA:-}" ]; then
   .venv/bin/pip install "torch==${TORCH_VERSION:-2.14.*}" --index-url "https://download.pytorch.org/whl/${TORCH_CUDA}"
 fi
 .venv/bin/pip install -r requirements.txt

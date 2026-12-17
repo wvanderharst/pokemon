@@ -30,11 +30,18 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def test_play_in_browser_accepts_a_challenge_from_anyone():
-    assert DEFAULT_CKPT.exists(), "the trained bot ships in checkpoints/"
+SHIPPED = sorted((ROOT / "checkpoints").glob("*.pt"))
+
+
+def test_the_default_bot_ships():
+    assert DEFAULT_CKPT.exists() and DEFAULT_CKPT in SHIPPED
+
+
+@pytest.mark.parametrize("ckpt", SHIPPED, ids=[c.stem for c in SHIPPED])
+def test_play_in_browser_accepts_a_challenge_from_anyone(ckpt):
     port = free_port()
     bot = subprocess.Popen(
-        [sys.executable, "-m", "vgcbot.play", "--port", str(port), "--n", "1", "--name", "testbot"],
+        [sys.executable, "-m", "vgcbot.play", "--ckpt", str(ckpt), "--port", str(port), "--n", "1", "--name", "testbot"],
         cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**os.environ, "PYTHONUNBUFFERED": "1"},
     )
     try:

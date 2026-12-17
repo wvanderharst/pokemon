@@ -374,7 +374,7 @@ removes it; beyond that is Jaxcalibur's end state, the engine itself on the GPU.
 ```bash
 bash setup.sh                  # once: the Python packages and Showdown (needs Node.js)
 source .venv/bin/activate
-python -m vgcbot.play          # the trained bot in checkpoints/small.pt
+python -m vgcbot.play          # the newest trained bot, checkpoints/base.pt
 ```
 
 This starts a Showdown server on your machine, logs the bot in as `vgcbot` and prints
@@ -399,8 +399,8 @@ computer's address instead of localhost.
 
 Two trained bots ship in `checkpoints/`:
 
-- `small.pt` (6 MB), the default: the 1.6M-parameter bot from the results.
-- `base.pt` (19 MB): the 9.6M one, played with `--ckpt checkpoints/base.pt`.
+- `base.pt` (19 MB), the default and the newest: the 9.6M-parameter bot.
+- `small.pt` (6 MB): the 1.6M one, played with `--ckpt checkpoints/small.pt`.
 
 Both have had 150 PPO iterations, win about 72% against the heuristic and are even
 against each other. `base.pt` is stored in float16 (`python -m vgcbot.export`), which
@@ -459,8 +459,8 @@ vgc_bot/
   scripts/gen_vocab.js      writes the vocabularies
   scripts/train_small.sh    BC, PPO and evaluation on pikapro, as in the results
   scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
-  checkpoints/small.pt      the trained 1.6M bot; python -m vgcbot.play plays it
-  checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py)
+  checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py); python -m vgcbot.play plays it
+  checkpoints/small.pt      the trained 1.6M bot
   vgcbot/
     encoder.py   battle -> tokens + legal-action masks
     actions.py   per-slot action space and joint rules
