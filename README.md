@@ -173,12 +173,35 @@ Version 1 (17 tokens, tanh value, 1.0M parameters):
 | + PPO, 40 iterations of 256 battles | | **59.3%** [54.4, 64.0] (400) | **65.3%** [60.5, 69.8] (400) |
 
 Version 1's PPO run still had the open-team-sheet bug fixed in version 2 (the HP-balance
-shaping counted the wrong four opposing Pokémon). Version 2 (25 tokens, win probability,
-opponent-action head, 1.6M parameters) is trained with the same settings; its numbers
-follow.
+shaping counted the wrong four opposing Pokémon).
 
-Throughput on 4 CPU cores: about 20–40 battles a second with 2–3 local Showdown servers;
-the Python encoder and Showdown's simulator are the limits, not the model.
+Version 2 (25 tokens, win probability, opponent-action head, 1.6M parameters), BC on
+4,000 teacher games (joint accuracy 83%), then PPO. "Showdown" columns are 400 games on
+local Showdown servers, "pikapro" columns 1,000 games on pikapro:
+
+| Model | vs heuristic, Showdown | vs heuristic, pikapro | head to head, pikapro |
+|---|---|---|---|
+| BC start | 54.0% [49.1, 58.8] | 54.2% [51.1, 57.3] | n/a |
+| + PPO on Showdown, 40 iterations of 256 battles, zero-avoid weight 0.005 | 55.5% [50.6, 60.3] | 58.8% [55.7, 61.8] | 52.0% [47.1, 56.9] vs BC start (Showdown) |
+| + PPO on pikapro, 50 iterations of 512 battles, zero-avoid 0.0005 | | 65.0% [62.0, 67.9] | |
+| + PPO on pikapro, 100 iterations | | 69.6% [66.7, 72.4] | |
+| + PPO on pikapro, **150 iterations** (30 minutes) | **67.5%** [62.8, 71.9] | **72.4%** [69.5, 75.1] | **65.6%** [62.6, 68.5] vs BC start, **68.3%** [65.4, 71.1] vs PPO on Showdown, 98.4% vs random |
+
+- **pikapro and Showdown agree.** The same checkpoints score the same against the
+  heuristic on both engines (54.0% and 54.2%, 55.5% and 58.8%, 67.5% and 72.4%: every
+  pair of intervals overlaps), so what is learned on pikapro holds on Showdown.
+- **The zero-avoiding term needs a small weight here.** At 0.005 (the first v2 run) it
+  pushed the policy toward uniform (turn entropy 0.5 → 1.0 in 40 iterations) and PPO
+  gained nothing over the BC start; at 0.0005 entropy stayed at 0.5–0.9 and PPO kept
+  improving to the end of the run (`--za-coef`, default now 0.0005).
+- No game in any of these evaluations, and none of the 76,800 training battles on pikapro,
+  ended in an error, a rejected choice or an illegal-move fallback.
+
+**Throughput** on 4 shared CPU cores, the 1.6M model, no GPU: PPO rollouts on pikapro with
+3 worker processes play about 105 battles a second (512 battles in 5 s; one process: 256
+in 8.5 s; Showdown servers: 256 in 14–16 s); the PPO update on the CPU (6–7 s an
+iteration) is now the larger part, which a GPU takes over. Evaluation plays about 60
+games a second in one process; the teacher about 50.
 
 ## Quick start
 
@@ -202,6 +225,9 @@ python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 100
 python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent ckpt:runs/bc/bc.pt --n 1000
 python -m vgcbot.evaluate --ckpt runs/ppo/latest.pt --opponent heuristic --n 400 --engine showdown --ports 8000 8001
 ```
+
+`bash scripts/train_small.sh` runs these three steps as in the results above (about 45
+minutes on 4 CPU cores).
 
 With `--engine showdown` the scripts start the Showdown servers they need on the given
 ports and stop them at the end (servers already running are left alone). `runs/` is
@@ -289,6 +315,7 @@ vgc_bot/
   data/vocab.json           species, moves, items, abilities (Showdown + Champions)
   scripts/gen_teams.js      builds and validates a team pool for a format
   scripts/gen_vocab.js      writes the vocabularies
+  scripts/train_small.sh    BC, PPO and evaluation on pikapro, as in the results
   vgcbot/
     encoder.py   battle -> tokens + legal-action masks
     actions.py   per-slot action space and joint rules
