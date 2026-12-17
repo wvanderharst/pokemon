@@ -1,0 +1,12 @@
+.venv/
+pokemon-showdown/
+runs/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+*.npz
+*.pt
+
+# The team pool and vocabularies are part of the bot (the repo root ignores data/).
+!data/

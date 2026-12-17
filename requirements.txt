@@ -1,0 +1,5 @@
+# On Linux, PyPI's torch wheel is the CUDA build: it runs on an NVIDIA GPU as is.
+torch>=2.4
+poke-env==0.17.0
+numpy>=1.26
+pytest>=8

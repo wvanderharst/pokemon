@@ -1,0 +1,409 @@
+"""Turns a poke-env DoubleBattle into the model's input.
+
+The battle becomes a set of entity tokens, the representation that worked for
+ps-ppo, pokemon-showdown-rl and MewsTruck: one token per Pokémon (our six in
+battle.team order, then the opponent's six) and one field token. Each Pokémon
+token carries ids (species, item, ability, four moves) for the embeddings,
+plus numbers: HP, status, boosts, types, stats, volatiles, and for each move
+its power, type, target and how well it hits the Pokémon on the other side.
+
+Only what a player can see is used. Opponent moves, items and abilities are
+known from open team sheets or once revealed; otherwise they are "unknown".
+
+encode_battle() returns a dict of numpy arrays with fixed shapes, so many
+battles can be stacked into one batch for the GPU.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Iterable
+
+import numpy as np
+from poke_env.battle import (
+    STACKABLE_CONDITIONS,
+    DoubleBattle,
+    Effect,
+    Field,
+    Move,
+    MoveCategory,
+    Pokemon,
+    PokemonType,
+    SideCondition,
+    Status,
+    Weather,
+)
+from poke_env.environment.doubles_env import DoublesEnv
+
+from .actions import N_ACTIONS
+from .vocab import PAD, UNK, Vocab, default_vocab, to_id
+
+N_TOKENS_MON = 12  # 6 ours + 6 theirs
+N_MOVE_SLOTS = 4
+
+TYPES = list(PokemonType)
+STATUSES = list(Status)
+CATEGORIES = list(MoveCategory)
+WEATHERS = list(Weather)
+FIELDS = list(Field)
+SIDE_CONDITIONS = list(SideCondition)
+STAT_KEYS = ["hp", "atk", "def", "spa", "spd", "spe"]
+BOOST_KEYS = ["atk", "def", "spa", "spd", "spe", "accuracy", "evasion"]
+SHOWDOWN_TARGETS = [
+    "normal", "any", "adjacentAlly", "adjacentAllyOrSelf", "adjacentFoe",
+    "allAdjacent", "allAdjacentFoes", "allies", "allySide", "allyTeam",
+    "foeSide", "all", "randomNormal", "scripted", "self",
+]
+TIMED_SIDE_CONDITIONS = [
+    SideCondition.TAILWIND, SideCondition.REFLECT,
+    SideCondition.LIGHT_SCREEN, SideCondition.AURORA_VEIL,
+]
+EFFECTS = [
+    getattr(Effect, n) for n in (
+        "PROTECT SUBSTITUTE TAUNT ENCORE CONFUSION LEECH_SEED YAWN PERISH0 PERISH1 "
+        "PERISH2 PERISH3 FOLLOW_ME RAGE_POWDER HELPING_HAND DESTINY_BOND SALT_CURE "
+        "HEAL_BLOCK DISABLE TORMENT FOCUS_ENERGY CHARGE ROOST TRAPPED PARTIALLY_TRAPPED "
+        "INFESTATION QUICK_GUARD WIDE_GUARD SPOTLIGHT POWDER ENDURE FLINCH LOCKED_MOVE "
+        "STOCKPILE TAR_SHOT GLAIVE_RUSH DRAGON_CHEER NO_RETREAT THROAT_CHOP IMPRISON "
+        "INGRAIN AQUA_RING MAGNET_RISE SMACK_DOWN LASER_FOCUS MINIMIZE FLASH_FIRE "
+        "SLOW_START QUARK_DRIVE PROTOSYNTHESIS ATTRACT CURSE SYRUP_BOMB COMMANDER "
+        "MUST_RECHARGE SPIKY_SHIELD BANEFUL_BUNKER BURNING_BULWARK KINGS_SHIELD "
+        "SILK_TRAP CRAFTY_SHIELD MAT_BLOCK"
+    ).split()
+    if hasattr(Effect, n)
+]
+
+MOVE_F = (
+    1 + 1 + 1 + 1                 # present, power, accuracy, priority
+    + len(CATEGORIES) + len(TYPES) + 1  # category, type, pp left
+    + len(SHOWDOWN_TARGETS)
+    + 19                          # effect flags
+    + 1                           # STAB
+    + 4                           # effectiveness on, and presence of, the two foes in front
+)
+MON_F = (
+    10                            # identity and state flags, hp, level
+    + len(STATUSES) + 1
+    + len(BOOST_KEYS)
+    + len(TYPES)
+    + 6 + 7                       # base stats, stats + known flag
+    + len(EFFECTS)
+    + 4                           # protect counter, first turn, recharge, preparing
+    + 5                           # mega form, mega stone, item known, no item, ability known
+    + 1                           # moves known
+)
+FIELD_F = (
+    len(WEATHERS) + 1 + 1
+    + len(FIELDS) + 1
+    + 2 * (len(SIDE_CONDITIONS) + len(TIMED_SIDE_CONDITIONS))
+    + 11
+)
+
+
+def _onehot(n: int, i: int | None) -> list[float]:
+    v = [0.0] * n
+    if i is not None and 0 <= i < n:
+        v[i] = 1.0
+    return v
+
+
+def _effectiveness(move: Move, target: Pokemon | None) -> float:
+    if target is None or move.category == MoveCategory.STATUS:
+        return 0.0
+    try:
+        mult = target.damage_multiplier(move)
+    except Exception:  # unknown types on an unrevealed form
+        return 0.0
+    if mult <= 0:
+        return -2.0
+    return max(-2.0, min(2.0, math.log2(mult))) / 2.0
+
+
+def _move_features(move: Move | None, user: Pokemon, foes_in_front: list[Pokemon | None]) -> list[float]:
+    if move is None:
+        return [0.0] * MOVE_F
+    try:
+        target = move.target
+    except Exception:
+        target = None
+    acc = move.accuracy
+    acc = 1.0 if acc is True else float(acc or 0.0)
+    secondary = move.secondary or []
+    sec_chance = max((s.get("chance", 0) or 0 for s in secondary if isinstance(s, dict)), default=0)
+    try:
+        pp_left = move.current_pp / move.max_pp if move.max_pp else 1.0
+    except Exception:
+        pp_left = 1.0
+    f = [
+        1.0,
+        min(move.base_power / 150.0, 2.0),
+        acc,
+        move.priority / 5.0,
+    ]
+    f += _onehot(len(CATEGORIES), CATEGORIES.index(move.category) if move.category in CATEGORIES else None)
+    f += _onehot(len(TYPES), TYPES.index(move.type) if move.type in TYPES else None)
+    f.append(pp_left)
+    f += _onehot(len(SHOWDOWN_TARGETS), SHOWDOWN_TARGETS.index(target) if target in SHOWDOWN_TARGETS else None)
+    f += [
+        float(move.is_protect_move),
+        float(move.is_side_protect_move),
+        float((move.heal or 0) > 0),
+        float((move.drain or 0) > 0),
+        float((move.recoil or 0) > 0),
+        float(bool(move.self_switch)),
+        float(bool(move.force_switch)),
+        float(move.weather is not None),
+        float(move.terrain is not None),
+        float(move.side_condition is not None),
+        float(move.pseudo_weather is not None),
+        float(move.status is not None),
+        float(bool(move.boosts)),
+        float(bool(move.self_boost)),
+        float(move.volatile_status is not None),
+        float(bool(move.breaks_protect)),
+        min(move.crit_ratio, 3) / 3.0,
+        min(move.expected_hits, 5) / 5.0,
+        sec_chance / 100.0,
+    ]
+    f.append(float(move.type in user.types))
+    for foe in foes_in_front[:2]:
+        f.append(_effectiveness(move, foe))
+    for foe in foes_in_front[:2]:
+        f.append(float(foe is not None and not foe.fainted))
+    return f
+
+
+def _mon_features(
+    mon: Pokemon | None,
+    *,
+    is_own: bool,
+    slot: int | None,
+    brought: bool,
+    revealed: bool,
+    vocab: Vocab,
+) -> tuple[list[int], list[float]]:
+    if mon is None:
+        return [PAD, PAD, PAD], [0.0] * MON_F
+    item = mon.item
+    item_known = item not in (None, "unknown_item")
+    ability = mon.ability
+    ids = [
+        vocab.species_id(mon.species),
+        vocab.item_id(item) if item_known and item else (PAD if item == "" else UNK),
+        vocab.ability_id(ability) if ability else UNK,
+    ]
+    f = [
+        float(is_own),
+        1.0,
+        float(slot is not None),
+        float(slot == 0),
+        float(slot == 1),
+        float(mon.fainted),
+        float(mon.current_hp_fraction),
+        float(revealed),
+        float(brought),
+        mon.level / 100.0,
+    ]
+    status_index = STATUSES.index(mon.status) + 1 if mon.status in STATUSES else 0
+    f += _onehot(len(STATUSES) + 1, status_index)
+    f += [mon.boosts.get(k, 0) / 6.0 for k in BOOST_KEYS]
+    types = set(mon.types)
+    f += [float(t in types) for t in TYPES]
+    f += [mon.base_stats.get(k, 0) / 200.0 for k in STAT_KEYS]
+    stats = mon.stats or {}
+    known = is_own and all(stats.get(k) for k in STAT_KEYS[1:])
+    f += [(stats.get(k) or 0) / 250.0 if known else 0.0 for k in STAT_KEYS] + [float(known)]
+    effects = mon.effects
+    f += [float(e in effects) for e in EFFECTS]
+    f += [
+        min(mon.protect_counter, 3) / 3.0,
+        float(mon.first_turn),
+        float(mon.must_recharge),
+        float(bool(mon.preparing)),
+    ]
+    species_id = to_id(mon.species)
+    f += [
+        float("mega" in species_id and species_id not in ("meganium", "yanmega")),
+        float(item_known and to_id(item) in vocab.mega_stones),
+        float(item_known),
+        float(item == ""),
+        float(bool(ability)),
+    ]
+    f.append(min(len(mon.moves), 4) / 4.0)
+    return ids, f
+
+
+def own_team(battle: DoubleBattle) -> list[Pokemon]:
+    return list(battle.team.values())[:6]
+
+
+def seen_opponents(battle: DoubleBattle) -> list[Pokemon]:
+    """Opponent Pokémon that have appeared in the battle.
+
+    poke-env's opponent_team falls back to the team preview six before any
+    has appeared; this does not.
+    """
+    return list(getattr(battle, "_opponent_team", {}).values())
+
+
+def opponent_team(battle: DoubleBattle) -> list[Pokemon]:
+    """The opponent's six: team preview order merged with what has been seen."""
+    seen = seen_opponents(battle)
+    preview = sorted(battle.teampreview_opponent_team, key=lambda m: m.species)
+    out: list[Pokemon] = []
+    used: set[int] = set()
+    for p in preview:
+        match = None
+        for i, m in enumerate(seen):
+            if i not in used and m.base_species == p.base_species:
+                match = i
+                break
+        if match is not None:
+            used.add(match)
+            out.append(seen[match])
+        else:
+            out.append(p)
+    out += [m for i, m in enumerate(seen) if i not in used]
+    return out[:6]
+
+
+def _side_features(conditions: dict, turn: int) -> list[float]:
+    f = []
+    for sc in SIDE_CONDITIONS:
+        if sc not in conditions:
+            f.append(0.0)
+        elif sc in STACKABLE_CONDITIONS:
+            f.append(min(conditions[sc], 3) / 3.0)
+        else:
+            f.append(1.0)
+    for sc in TIMED_SIDE_CONDITIONS:
+        f.append(min(max(turn - conditions[sc], 0), 8) / 8.0 if sc in conditions else 0.0)
+    return f
+
+
+def potential(battle: DoubleBattle) -> float:
+    """HP balance in [-1, 1]: our brought HP minus theirs, for reward shaping."""
+    ours = [m for m in own_team(battle) if m.selected_in_teampreview or m.revealed]
+    own_hp = sum(m.current_hp_fraction for m in ours[:4])
+    opp_seen = seen_opponents(battle)
+    opp_hp = sum(m.current_hp_fraction for m in opp_seen[:4]) + max(0, 4 - len(opp_seen))
+    return (own_hp - opp_hp) / 4.0
+
+
+def encode_battle(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.ndarray]:
+    vocab = vocab or default_vocab()
+    own = own_team(battle)
+    opp = opponent_team(battle)
+    own_active = list(battle.active_pokemon)
+    opp_active = list(battle.opponent_active_pokemon)
+
+    species = np.zeros(N_TOKENS_MON, np.int64)
+    items = np.zeros(N_TOKENS_MON, np.int64)
+    abilities = np.zeros(N_TOKENS_MON, np.int64)
+    moves = np.zeros((N_TOKENS_MON, N_MOVE_SLOTS), np.int64)
+    mon_x = np.zeros((N_TOKENS_MON, MON_F), np.float32)
+    move_x = np.zeros((N_TOKENS_MON, N_MOVE_SLOTS, MOVE_F), np.float32)
+    present = np.zeros(N_TOKENS_MON, bool)
+
+    def slot_of(mon: Pokemon, actives: list[Pokemon | None]) -> int | None:
+        for s, a in enumerate(actives):
+            if a is not None and a is mon:
+                return s
+        return None
+
+    sides: list[tuple[list[Pokemon], list[Pokemon | None], list[Pokemon | None], bool, int]] = [
+        (own, own_active, opp_active, True, 0),
+        (opp, opp_active, own_active, False, 6),
+    ]
+    seen = seen_opponents(battle)
+    for team, actives, foes, is_own, offset in sides:
+        for i in range(6):
+            mon = team[i] if i < len(team) else None
+            k = offset + i
+            if mon is None:
+                continue
+            seen_in_battle = is_own or any(m is mon for m in seen)
+            brought = mon.selected_in_teampreview if is_own else seen_in_battle
+            ids, f = _mon_features(
+                mon, is_own=is_own, slot=slot_of(mon, actives), brought=brought,
+                revealed=mon.revealed if is_own else seen_in_battle, vocab=vocab,
+            )
+            species[k], items[k], abilities[k] = ids
+            if not seen_in_battle:
+                f[6] = 1.0  # not yet seen: assume full HP
+            mon_x[k] = f
+            present[k] = True
+            for j, mv in enumerate(list(mon.moves.values())[:N_MOVE_SLOTS]):
+                moves[k, j] = vocab.move_id(mv.id)
+                move_x[k, j] = _move_features(mv, mon, foes)
+
+    def token_index(mon: Pokemon | None, team: list[Pokemon], offset: int) -> int:
+        if mon is None:
+            return -1
+        for i, m in enumerate(team):
+            if m is mon:
+                return offset + i
+        return -1
+
+    own_active_idx = [token_index(m, own, 0) for m in own_active[:2]] + [-1] * (2 - len(own_active[:2]))
+    opp_active_idx = [token_index(m, opp, 6) for m in opp_active[:2]] + [-1] * (2 - len(opp_active[:2]))
+    # Showdown targets -2, -1, 0, 1, 2 -> the token they point at (-1: none).
+    target_idx = [own_active_idx[1], own_active_idx[0], -1, opp_active_idx[0], opp_active_idx[1]]
+
+    turn = battle.turn
+    fx: list[float] = []
+    weather = next(iter(battle.weather), None)
+    fx += _onehot(len(WEATHERS) + 1, WEATHERS.index(weather) + 1 if weather in WEATHERS else 0)
+    fx.append(min(max(turn - battle.weather[weather], 0), 8) / 8.0 if weather is not None else 0.0)
+    fx += [float(fl in battle.fields) for fl in FIELDS]
+    tr = battle.fields.get(Field.TRICK_ROOM)
+    fx.append(min(max(turn - tr, 0), 5) / 5.0 if tr is not None else 0.0)
+    fx += _side_features(battle.side_conditions, turn)
+    fx += _side_features(battle.opponent_side_conditions, turn)
+    can_mega = list(battle.can_mega_evolve) + [False, False]
+    force = list(battle.force_switch) + [False, False]
+    own_alive = sum(1 for m in own if (m.selected_in_teampreview or m.revealed) and not m.fainted)
+    opp_seen = seen
+    opp_alive = sum(1 for m in opp_seen if not m.fainted) + max(0, 4 - len(opp_seen))
+    fx += [
+        min(turn, 20) / 20.0,
+        float(battle.teampreview),
+        float(can_mega[0]),
+        float(can_mega[1]),
+        float(battle.used_mega_evolve),
+        float(battle.opponent_used_mega_evolve),
+        float(force[0]),
+        float(force[1]),
+        min(own_alive, 4) / 4.0,
+        min(opp_alive, 4) / 4.0,
+        float(len(battle.teampreview_opponent_team) > 0),
+    ]
+    field_x = np.asarray(fx, np.float32)
+    assert field_x.shape[0] == FIELD_F, (field_x.shape, FIELD_F)
+
+    mask = np.zeros((2, N_ACTIONS), bool)
+    if not battle.teampreview:
+        for pos in range(2):
+            mask[pos] = np.asarray(DoublesEnv.get_action_mask_individual(battle, pos), bool)
+    preview_mask = np.zeros(6, bool)
+    preview_mask[: len(own)] = True
+
+    return {
+        "species": species,
+        "items": items,
+        "abilities": abilities,
+        "moves": moves,
+        "mon_x": mon_x,
+        "move_x": move_x,
+        "field_x": field_x,
+        "present": present,
+        "own_active_idx": np.asarray(own_active_idx, np.int64),
+        "target_idx": np.asarray(target_idx, np.int64),
+        "mask": mask,
+        "preview_mask": preview_mask,
+    }
+
+
+def collate(obs_list: Iterable[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:
+    obs_list = list(obs_list)
+    return {k: np.stack([o[k] for o in obs_list]) for k in obs_list[0]}

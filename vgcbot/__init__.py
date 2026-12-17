@@ -1,0 +1,15 @@
+"""A transformer bot for Pokémon VGC doubles (Pokémon Champions, Showdown).
+
+Layout:
+    vocab      ids for species, moves, items and abilities
+    encoder    a poke-env DoubleBattle -> entity tokens + legal-action masks
+    actions    the per-slot action space and the joint (two-slot) rules
+    model      the entity-token transformer: two slot heads, preview head, value
+    policy     sampling and log-probs for a batch, used by play and by PPO
+    batcher    one queue that batches every live battle's decision for the GPU
+    player     poke-env players: the neural bot, and a recording teacher
+    teams      the team pool
+    servers    local Showdown servers and server configurations
+"""
+
+__version__ = "0.1.0"
