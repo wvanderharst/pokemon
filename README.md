@@ -467,6 +467,29 @@ Parting Shot barely change: what they set up pays off after more than two turns,
 only the value head sees. MCTS still reports search errors (352 in 400 games) and is
 not yet better than the depth-2 lookahead.
 
+### Search during training
+
+`train_ppo --search-frac 0.25` (`SEARCH=0.25` for `scripts/train_scratch.sh`) also
+searches while training, as expert iteration does (AlphaZero, and KataGo's idea of
+searching only part of the moves to keep it cheap). In that share of the learner's games,
+each turn decision is searched with chance `--search-p` (0.3), at most `--search-max` (4)
+per game:
+
+- the candidates are the policy's 3 most likely pairs (`--search-options`), pruned as
+  Leela's search is, by the network's own policy;
+- each is played from 2 copies of the battle (`--search-playouts`), so 2 sampled replies
+  of the opponent's network, one turn ahead (`--search-horizon`), and scored there with
+  the value head;
+- the branch loss then moves the policy, among those pairs, towards the ones that did
+  better (the same loss as branching, `--branch-coef`, `--branch-temp`).
+
+The games themselves are played by the policy as before, so PPO stays on-policy and the
+search only teaches. Only the searched games are played on poke-env battles (forking
+needs them); the rest keep the engine's own observation. The log row's
+`branch.search` gives the points, how often the search's best pair was not the
+policy's first choice (`changed`) and by how much it did better (`gain`, in win
+probability).
+
 ### Observation in Rust
 
 The network's seats no longer go through poke-env. `rust/vgcbot_obs.rs`, compiled into

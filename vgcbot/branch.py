@@ -73,6 +73,8 @@ class Point:
     turn: int
     options: list[Option] = field(default_factory=list)
     values: list[list[float]] = field(default_factory=list)
+    search: bool = False  # a search point: the options are the policy's most likely pairs
+
 
     def q(self) -> list[float | None]:
         return [float(np.mean(v)) if v else None for v in self.values]
@@ -144,11 +146,15 @@ class Brancher:
     """
 
     def __init__(self, seats: list[Agent], *, frac: float = 0.25, p_turn: float = 0.3, max_turns: int = 2,
-                 preview: bool = True, protect_weight: float = 0.3, support: Support | None = None, seed: int = 0):
+                 preview: bool = True, protect_weight: float = 0.3, support: Support | None = None, seed: int = 0,
+                 search_frac: float = 0.0, search_p: float = 0.0, search_max: int = 0):
         self.seats = {id(a) for a in seats}
         self.frac, self.p_turn, self.max_turns, self.preview = frac, p_turn, max_turns, preview
         self.protect_weight = protect_weight
         self.support = support or Support()
+        # search points: in a share search_frac of the games, each turn decision of the
+        # chosen side with a real choice is searched with chance search_p, at most search_max
+        self.search_frac, self.search_p, self.search_max = search_frac, search_p, search_max
         self.rng = random.Random(seed)
         self.points: list[Point] = []
         self._games: dict[int, dict | None] = {}
@@ -165,10 +171,14 @@ class Brancher:
     def __call__(self, i: int, m: _Match) -> None:
         if i not in self._games:
             sides = [s for s in (0, 1) if id(m.agents[s]) in self.seats]
-            self._games[i] = (
-                {"side": self.rng.choice(sides), "turns": 0, "preview": False}
-                if sides and self.rng.random() < self.frac else None
-            )
+            st = None
+            if sides:
+                branch = self.rng.random() < self.frac
+                search = self.search_p > 0 and self.rng.random() < self.search_frac
+                if branch or search:
+                    st = {"side": self.rng.choice(sides), "turns": 0, "preview": not branch, "branch": branch,
+                          "search": search, "searched": 0}
+            self._games[i] = st
         st = self._games[i]
         if st is None:
             return
@@ -186,17 +196,24 @@ class Brancher:
                 return
             self.points.append(Point(m.fork(self._agents(m)), s, "preview", obs, 0))
             return
-        if any(b.force_switch) or st["turns"] >= self.max_turns:
+        if any(b.force_switch):
             return
-        obs = encode_battle(b)
-        moves = self.support.turn_moves(obs)
-        if not moves:
-            return
-        p = self.p_turn if any(name != "protect" for _, _, name in moves) else self.p_turn * self.protect_weight
-        if self.rng.random() >= p:
-            return
-        st["turns"] += 1
-        self.points.append(Point(m.fork(self._agents(m)), s, "turn", obs, m.b.turn))
+        obs = None
+        if st["branch"] and st["turns"] < self.max_turns:
+            obs = encode_battle(b)
+            moves = self.support.turn_moves(obs)
+            if moves:
+                p = self.p_turn if any(name != "protect" for _, _, name in moves) else self.p_turn * self.protect_weight
+                if self.rng.random() < p:
+                    st["turns"] += 1
+                    self.points.append(Point(m.fork(self._agents(m)), s, "turn", obs, m.b.turn))
+                    return
+        if st["search"] and st["searched"] < self.search_max and self.rng.random() < self.search_p:
+            obs = obs if obs is not None else encode_battle(b)
+            if int(obs["mask"][0].sum()) * int(obs["mask"][1].sum()) <= 1:
+                return  # nothing to choose
+            st["searched"] += 1
+            self.points.append(Point(m.fork(self._agents(m)), s, "turn", obs, m.b.turn, search=True))
 
     def take(self) -> list[Point]:
         out, self.points = self.points, []
@@ -205,25 +222,29 @@ class Brancher:
 
 
 # ---------------------------------------------------------- picking options
-def choose_options(points: list[Point], k: int, support: Support, seed: int = 0) -> None:
+def choose_options(points: list[Point], k: int, support: Support, seed: int = 0, search_k: int = 3) -> None:
     """Fills each point's options: the policy's own choice and up to k-1 others.
 
     Turns: a support move an active Pokémon can use, the network choosing its
     target and the partner's action. Team preview: the policy's four with a
     benched support Pokémon swapped in (at a random place, so sometimes as a lead),
     or, when they are all brought, a back one moved to the lead.
+    Search points: the policy's search_k most likely legal pairs ("top1" first).
     Points left with fewer than two options are dropped.
     """
     rng = random.Random(seed)
     requests: dict[int, list] = defaultdict(list)  # batcher -> (point, label, obs)
     previews: dict[int, list] = defaultdict(list)
     batchers = {}
+    searched: dict[int, list] = defaultdict(list)
     for p in points:
         bt = p.match.agents[p.side].batcher
         if bt is None:
             raise ValueError("options need the network's policy on the branching side")
         batchers[id(bt)] = bt
-        if p.kind == "turn":
+        if p.search:
+            searched[id(bt)].append(p)
+        elif p.kind == "turn":
             requests[id(bt)].append((p, "policy", p.obs, None))
             moves = support.turn_moves(p.obs)
             rng.shuffle(moves)
@@ -246,6 +267,12 @@ def choose_options(points: list[Point], k: int, support: Support, seed: int = 0)
             o = Option(label, a1=int(a1), a2=int(a2))
             if all(o.key() != q.key() for q in p.options):
                 p.options.append(o)
+    if searched:
+        from .search import expand
+
+        for key, ps in searched.items():
+            for p, (cands, _, _) in zip(ps, expand(batchers[key], [p.obs for p in ps], search_k)):
+                p.options = [Option(f"top{j + 1}", a1=int(a), a2=int(b)) for j, (a, b) in enumerate(cands)]
     for key, ps in previews.items():
         rows = batchers[key].preview_batch([p.obs for p in ps])
         for p, (picks, _, _) in zip(ps, rows):
@@ -297,7 +324,8 @@ def _forced_message(o: Option, battle) -> str:
 
 
 def run_points(points: list[Point], *, playouts: int = 2, horizon: int | None = 2, preview_horizon: int | None = 3,
-               concurrency: int = 256, seed: int = 0) -> SimStats:
+               concurrency: int = 256, seed: int = 0, search_playouts: int | None = None,
+               search_horizon: int | None = 1) -> SimStats:
     """Plays every option of every point `playouts` times, each from its own fork
     (own random stream), and stores the scores in `point.values`.
 
@@ -305,6 +333,7 @@ def run_points(points: list[Point], *, playouts: int = 2, horizon: int | None = 
     `horizon` turns later with its network's win probability (None: play to the
     end). preview_horizon: the same for team previews, counted from turn 0.
     A branch that ends sooner is scored by its result (1, 0, or 0.5 for a tie).
+    Search points use search_playouts (default: playouts) and search_horizon.
     """
     import time
     from collections import deque
@@ -314,11 +343,12 @@ def run_points(points: list[Point], *, playouts: int = 2, horizon: int | None = 
     stats = SimStats()
     queue = deque()
     for pi, p in enumerate(points):
-        h = preview_horizon if p.kind == "preview" else horizon
+        h = preview_horizon if p.kind == "preview" else (search_horizon if p.search else horizon)
         if p.match.agents[p.side].batcher is None:
             h = None  # nothing to score with: play to the end
+        n_play = (search_playouts or playouts) if p.search else playouts
         for oi in range(len(p.options)):
-            for _ in range(playouts):
+            for _ in range(n_play):
                 queue.append((pi, oi, None if h is None else p.turn + h))
     live: dict[int, _Job] = {}
     n = 0
@@ -419,7 +449,7 @@ def records(points: list[Point]) -> list[dict]:
         rows = [(o, float(np.mean(v)), len(v)) for o, v in zip(p.options, p.values) if v]
         if len(rows) < 2:
             continue
-        rec = {"kind": p.kind, "obs": p.obs, "labels": [o.label for o, _, _ in rows],
+        rec = {"kind": p.kind, "obs": p.obs, "search": p.search, "labels": [o.label for o, _, _ in rows],
                "q": np.array([q for _, q, _ in rows], np.float32), "n": np.array([c for _, _, c in rows], np.int64)}
         if p.kind == "turn":
             rec["a1"] = np.array([o.a1 for o, _, _ in rows], np.int64)
@@ -457,11 +487,13 @@ def summary(recs: list[dict]) -> dict[str, dict]:
 
 
 def branch_round(points: list[Point], *, k: int, playouts: int, horizon: int | None, preview_horizon: int | None,
-                 concurrency: int, support: Support, seed: int) -> tuple[list[dict], SimStats]:
+                 concurrency: int, support: Support, seed: int, search_k: int = 3, search_playouts: int | None = None,
+                 search_horizon: int | None = 1) -> tuple[list[dict], SimStats]:
     """choose_options, run_points and records, for a list of points."""
-    choose_options(points, k, support, seed)
+    choose_options(points, k, support, seed, search_k=search_k)
     stats = run_points(points, playouts=playouts, horizon=horizon, preview_horizon=preview_horizon,
-                       concurrency=concurrency, seed=seed + 1)
+                       concurrency=concurrency, seed=seed + 1, search_playouts=search_playouts,
+                       search_horizon=search_horizon)
     return records(points), stats
 
 

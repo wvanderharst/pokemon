@@ -6,7 +6,8 @@
 # its teacher, and once it wins half its games against it (DROP_HEUR, over 5 iterations)
 # it trains against itself and its past selves only, with a check match against the
 # heuristic every 10 iterations. Both slots choose at once (one softmax over the legal pairs of actions).
-# Safe to stop and run again (--resume); BRANCH>0 on a later run turns on branching.
+# Safe to stop and run again (--resume); BRANCH>0 on a later run turns on branching,
+# SEARCH>0 a one-turn search on some decisions that the policy learns from.
 #
 #   ITERS=1000 bash scripts/train_scratch.sh [runs/scratch]
 set -euo pipefail
@@ -23,8 +24,9 @@ ZA=${ZA:-0.0015}
 ZA_MAX_ENT=${ZA_MAX_ENT:-1.4}
 BRANCH=${BRANCH:-0}
 DROP_HEUR=${DROP_HEUR:-0.5}
+SEARCH=${SEARCH:-0}      # share of the learner's games with one-turn search points (0.25: a quarter)
 mkdir -p "$OUT"
 python -m vgcbot.train_ppo --resume --model "$MODEL" --teams "$TEAMS" --ent-coef-start "$ENT_START" \
     --ent-decay-iters "$ENT_DECAY" --za-coef "$ZA" --za-adapt --za-max-entropy "$ZA_MAX_ENT" --workers "$WORKERS" \
-    --branch-frac "$BRANCH" --drop-heuristic-at "$DROP_HEUR" --battles-per-iter 512 --iters "$ITERS" --minibatch "$MINIBATCH" \
+    --branch-frac "$BRANCH" --search-frac "$SEARCH" --drop-heuristic-at "$DROP_HEUR" --battles-per-iter 512 --iters "$ITERS" --minibatch "$MINIBATCH" \
     --out "$OUT/ppo" 2>&1 | tee -a "$OUT/ppo.log"

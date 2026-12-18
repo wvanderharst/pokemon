@@ -303,11 +303,14 @@ def branch_update(model, opt, batches: list[dict], args, device) -> dict[str, fl
 def branch_settings(args) -> dict | None:
     from .branch import parse_horizon
 
-    if args.branch_frac <= 0:
+    if args.branch_frac <= 0 and args.search_frac <= 0:
         return None
     return {"frac": args.branch_frac, "p_turn": args.branch_turn_p, "max_turns": args.branch_turns,
             "preview": not args.no_branch_preview, "options": args.branch_options, "playouts": args.branch_playouts,
-            "horizon": parse_horizon(args.branch_horizon), "preview_horizon": parse_horizon(args.branch_preview_horizon)}
+            "horizon": parse_horizon(args.branch_horizon), "preview_horizon": parse_horizon(args.branch_preview_horizon),
+            "search_frac": args.search_frac, "search_p": args.search_p, "search_max": args.search_max,
+            "search_options": args.search_options, "search_playouts": args.search_playouts,
+            "search_horizon": parse_horizon(args.search_horizon)}
 
 
 def branch_log(recs: list[dict], bstats: list) -> dict:
@@ -318,8 +321,15 @@ def branch_log(recs: list[dict], bstats: list) -> dict:
     from .branch import advantages
 
     adv = {k: [len(v), round(float(np.mean(v)), 4)] for k, v in sorted(advantages(recs).items()) if len(v) >= 5}
-    return {"points": len(recs), "branches": sum(st.games for st in bstats), "errors": sum(st.errors for st in bstats),
-            "seconds": round(max((st.seconds for st in bstats), default=0.0), 1), "advantage": adv}
+    out = {"points": len(recs), "branches": sum(st.games for st in bstats), "errors": sum(st.errors for st in bstats),
+           "seconds": round(max((st.seconds for st in bstats), default=0.0), 1), "advantage": adv}
+    searched = [r for r in recs if r.get("search")]
+    if searched:
+        # how often the search's best pair is not the policy's most likely one, and by how much it is better
+        best = [int(np.argmax(r["q"])) for r in searched]
+        out["search"] = {"points": len(searched), "changed": round(float(np.mean([b != 0 for b in best])), 3),
+                         "gain": round(float(np.mean([r["q"].max() - r["q"][0] for r in searched])), 4)}
+    return out
 
 
 # ---------------------------------------------------------------- training
@@ -484,7 +494,15 @@ def main(argv=None):
     bp.add_argument("--branch-horizon", default="2",
                     help="score a turn's branch this many turns later with the value head ('end': play it out)")
     bp.add_argument("--branch-preview-horizon", default="3", help="the same for team previews, from turn 0")
-    bp.add_argument("--branch-coef", type=float, default=1.0, help="weight of the branch loss")
+    bp.add_argument("--search-frac", type=float, default=0.0,
+                    help="share of the learner's games with search points (0: off): turn decisions searched one turn "
+                         "ahead over the policy's most likely pairs; the branch loss moves the policy towards the best")
+    bp.add_argument("--search-p", type=float, default=0.3, help="chance to search each turn decision of such a game")
+    bp.add_argument("--search-max", type=int, default=4, help="at most this many search points per game")
+    bp.add_argument("--search-options", type=int, default=3, help="the policy's most likely pairs to compare")
+    bp.add_argument("--search-playouts", type=int, default=2, help="branches per pair (each a sampled reply)")
+    bp.add_argument("--search-horizon", default="1", help="turns before scoring with the value head")
+    bp.add_argument("--branch-coef", type=float, default=1.0, help="weight of the branch (and search) loss")
     bp.add_argument("--branch-temp", type=float, default=0.1, help="advantage temperature, in win probability")
     bp.add_argument("--branch-clip", type=float, default=3.0, help="advantages clipped to this many temperatures")
     bp.add_argument("--branch-epochs", type=int, default=1)
@@ -567,8 +585,8 @@ def main(argv=None):
         else:
             learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
     else:
-        if args.branch_frac > 0:
-            raise SystemExit("--branch-frac needs --engine pikapro (battles are forked in the engine)")
+        if args.branch_frac > 0 or args.search_frac > 0:
+            raise SystemExit("--branch-frac and --search-frac need --engine pikapro (battles are forked in the engine)")
         procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
     log = open(out / "log.jsonl", "a")
     try:
@@ -637,7 +655,7 @@ def main(argv=None):
                 "za_preview_coef": round(zap_used, 6),
                 "support": support,
             }
-            if args.branch_frac > 0:
+            if args.branch_frac > 0 or args.search_frac > 0:
                 row["branch"] = branch_log(recs, bstats)
             if args.drop_heuristic_at is not None and args.engine == "pikapro":
                 heur = "heuristic" in parse_mix(args.mix)

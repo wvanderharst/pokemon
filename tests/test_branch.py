@@ -179,3 +179,45 @@ def test_equal_options_leave_the_policy_alone():
     args = SimpleNamespace(minibatch=64, branch_temp=0.1, branch_clip=3.0, branch_coef=1.0, branch_epochs=1, max_grad_norm=1.0)
     stats = branch_update(model, torch.optim.SGD(model.parameters(), lr=0.0), branch_targets(model, recs, args, "cpu"), args, "cpu")
     assert abs(stats["branch_turn/kl"]) < 1e-4  # the target is the policy itself
+
+
+def test_search_points_compare_the_policys_top_pairs(teams):
+    torch.manual_seed(0)
+    model = build_model(ModelConfig.small())
+    learner = sim.make_agent("neural", InferenceBatcher(model), record=True, name="learner")
+    support = branch.Support()
+    br = branch.Brancher([learner], frac=0.0, support=support, seed=0, search_frac=1.0, search_p=1.0, search_max=2)
+    games = [sim.Game(learner, learner, "self") for _ in range(6)]
+    results, _ = sim.play(games, teams, concurrency=6, seed=3, hook=br)
+    assert all(r.error is None for r in results)
+    learner.player.take_episodes()
+    points = br.take()
+    assert points and all(p.search and p.kind == "turn" for p in points)  # no support or preview points
+    assert len(points) <= 2 * len(games)
+    recs, stats = branch.branch_round(points, k=3, playouts=5, horizon=2, preview_horizon=3, concurrency=64,
+                                      support=support, seed=1, search_k=3, search_playouts=2, search_horizon=1)
+    assert stats.errors == 0 and recs
+    for p in points:
+        assert 2 <= len(p.options) <= 3 and [o.label for o in p.options] == [f"top{j + 1}" for j in range(len(p.options))]
+        assert all(branch.legal_turn(p.obs, o.a1, o.a2) for o in p.options)
+        assert all(len(v) == 2 for v in p.values)  # search_playouts, not playouts
+    assert all(r["search"] for r in recs)
+
+
+def test_branched_play_hooks_only_a_share_of_the_games(teams):
+    from vgcbot.workers import branched_play
+
+    torch.manual_seed(0)
+    model = build_model(ModelConfig.small())
+    learner = sim.make_agent("neural", InferenceBatcher(model), record=True, name="learner")
+    heur = sim.make_agent("heuristic")
+    games = [sim.Game(learner, learner, "self") for _ in range(10)] + [sim.Game(learner, heur, "heuristic") for _ in range(6)]
+    settings = {"frac": 0.0, "p_turn": 0.3, "max_turns": 2, "preview": True, "options": 3, "playouts": 2,
+                "horizon": 2, "preview_horizon": 3, "search_frac": 0.25, "search_p": 1.0, "search_max": 1,
+                "search_options": 3, "search_playouts": 2, "search_horizon": 1}
+    results, stats, recs, bstats = branched_play(games, teams, concurrency=16, seed=4, learner=learner, branch=settings)
+    assert len(results) == len(games) and all(r.error is None for r in results)
+    assert stats.games == len(games)
+    assert sorted(r.label for r in results) == sorted(g.label for g in games)
+    assert 0 < len(recs) < len(games) and all(r["search"] for r in recs)
+    assert bstats.errors == 0
