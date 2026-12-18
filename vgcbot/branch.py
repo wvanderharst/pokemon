@@ -41,8 +41,9 @@ import numpy as np
 from poke_env.environment.doubles_env import DoublesEnv
 
 from .actions import MOVE_START, N_ACTIONS, N_PICKS, joint_mask_np
+from . import fast as fastobs
 from .encoder import encode_battle
-from .sim import Agent, SimStats, _Match, quiet
+from .sim import Agent, SimStats, _Match, fast_obs, quiet
 from .support import support_table
 from .vocab import Vocab
 
@@ -183,24 +184,37 @@ class Brancher:
         if st is None:
             return
         s = st["side"]
-        f = m.feeders[s]
-        if f.pending is None:
-            return
-        b = f.battle
-        if b.teampreview:
+        if m.fast[s]:  # a seat on the engine's own observation (vgcbot.fast)
+            if not m.need[s] or m.over:
+                return
+            kind = m.b.request_kind(s)
+            teampreview, force = kind == "team_preview", kind == "force_switch"
+
+            def observe():
+                return fastobs.strip(fast_obs(m, s))
+        else:
+            f = m.feeders[s]
+            if f.pending is None:
+                return
+            b = f.battle
+            teampreview, force = b.teampreview, any(b.force_switch)
+
+            def observe():
+                return encode_battle(b)
+        if teampreview:
             if not self.preview or st["preview"]:
                 return
             st["preview"] = True
-            obs = encode_battle(b)
+            obs = observe()
             if not any(self.support.team_moves(obs, k) for k in range(6) if obs["preview_mask"][k]):
                 return
             self.points.append(Point(m.fork(self._agents(m)), s, "preview", obs, 0))
             return
-        if any(b.force_switch):
+        if force:
             return
         obs = None
         if st["branch"] and st["turns"] < self.max_turns:
-            obs = encode_battle(b)
+            obs = observe()
             moves = self.support.turn_moves(obs)
             if moves:
                 p = self.p_turn if any(name != "protect" for _, _, name in moves) else self.p_turn * self.protect_weight
@@ -209,7 +223,7 @@ class Brancher:
                     self.points.append(Point(m.fork(self._agents(m)), s, "turn", obs, m.b.turn))
                     return
         if st["search"] and st["searched"] < self.search_max and self.rng.random() < self.search_p:
-            obs = obs if obs is not None else encode_battle(b)
+            obs = obs if obs is not None else observe()
             if int(obs["mask"][0].sum()) * int(obs["mask"][1].sum()) <= 1:
                 return  # nothing to choose
             st["searched"] += 1
@@ -323,6 +337,29 @@ def _forced_message(o: Option, battle) -> str:
     return DoublesEnv.action_to_order(np.array([o.a1, o.a2]), battle, strict=True).message
 
 
+def _fast_seat(j: int, job: "_Job", m: _Match, s: int, asks: dict, pending: dict) -> None:
+    """run_points for a seat on the engine's own observation: the forced option, the
+    value head at the horizon, or the network's choice (queued in `pending`)."""
+    kind = m.b.request_kind(s)
+    ag = m.agents[s]
+    if s == job.side and job.forced is not None:
+        o, job.forced = job.forced, None
+        msg = fastobs.preview_choice(o.picks) if o.picks else fastobs.choice(fast_obs(m, s), o.a1, o.a2)
+        m.need[s] = False
+        try:
+            m.resolved |= bool(m.b.submit(s, msg))
+        except ValueError:
+            m.error = "the forced choice was refused"
+        return
+    if (s == job.side and job.until is not None and kind not in ("team_preview", "force_switch")
+            and m.b.turn >= job.until):
+        asks[id(ag.batcher)].append((j, ag.batcher, fastobs.strip(fast_obs(m, s))))
+        job.asked = True
+        return
+    m.need[s] = False
+    pending[id(ag)]["preview" if kind == "team_preview" else "turn"].append((m, s, ag, fast_obs(m, s)))
+
+
 def run_points(points: list[Point], *, playouts: int = 2, horizon: int | None = 2, preview_horizon: int | None = 3,
                concurrency: int = 256, seed: int = 0, search_playouts: int | None = None,
                search_horizon: int | None = 1) -> SimStats:
@@ -371,6 +408,15 @@ def run_points(points: list[Point], *, playouts: int = 2, horizon: int | None = 
         for j, job in live.items():
             m = job.match
             for s in (0, 1):
+                if m.fast[s]:
+                    if not m.need[s] or m.over or job.asked:
+                        continue
+                    acted.add(j)
+                    try:
+                        _fast_seat(j, job, m, s, asks, pending)
+                    except Exception as e:
+                        m.error = f"{type(e).__name__}: {e}"
+                    continue
                 f = m.feeders[s]
                 if f.pending is None or m.over or job.asked:
                     continue
@@ -408,14 +454,22 @@ def run_points(points: list[Point], *, playouts: int = 2, horizon: int | None = 
                 if not items:
                     continue
                 ag = items[0][2]
-                obs = [it[3] for it in items]
+                obs = [fastobs.strip(it[3]) if it[0].fast[it[1]] else it[3] for it in items]
                 if kind == "turn":
                     for (m, s, _, o), (a1, a2, logp, v) in zip(items, ag.batcher.act_batch(obs)):
-                        if not m.over:
+                        if m.over:
+                            continue
+                        if m.fast[s]:
+                            m.submit_fast(s, fastobs.choice(o, a1, a2))
+                        else:
                             m.submit(s, ag.player.order_for(m.feeders[s].battle, o, a1, a2, logp, v).message, neural=True)
                 else:
                     for (m, s, _, o), (picks, logp, v) in zip(items, ag.batcher.preview_batch(obs)):
-                        if not m.over:
+                        if m.over:
+                            continue
+                        if m.fast[s]:
+                            m.submit_fast(s, fastobs.preview_choice(picks))
+                        else:
                             m.submit(s, ag.player.preview_message(m.feeders[s].battle, o, picks, logp, v), neural=True)
         for j, job in list(live.items()):
             m = job.match

@@ -111,8 +111,7 @@ def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch:
     """sim.play, and with `branch` settings, the learner's branch and search points played out after.
     Returns (results, sim stats, branch records, branch sim stats or None).
 
-    Only the games that may be branched or searched are played under the hook (which
-    needs poke-env battles to fork); the rest stay on the engine's own observation."""
+    All games are played at once; the hook branches or searches some of them."""
     from . import sim
 
     if not branch:
@@ -120,21 +119,17 @@ def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch:
         return results, stats, [], None
     from .branch import Brancher, Support, branch_round
 
-    frac, search_frac = branch["frac"], branch.get("search_frac", 0.0) if branch.get("search_p", 0.0) > 0 else 0.0
-    share = max(frac, search_frac)
-    rng = random.Random(seed)
-    hooked = [g for g in games if rng.random() < share]
-    plain = [g for g in games if not any(g is h for h in hooked)]
+    frac = branch["frac"]
+    search_frac = branch.get("search_frac", 0.0) if branch.get("search_p", 0.0) > 0 else 0.0
     support = Support()
-    brancher = Brancher([learner], frac=frac / share if share else 0.0, p_turn=branch["p_turn"],
-                        max_turns=branch["max_turns"], preview=branch["preview"], support=support, seed=seed,
-                        search_frac=search_frac / share if share else 0.0, search_p=branch.get("search_p", 0.0),
-                        search_max=branch.get("search_max", 0))
-    results, stats = sim.play(hooked, teams, concurrency=concurrency, seed=seed, hook=brancher) if hooked else ([], None)
-    if plain:
-        res2, st2 = sim.play(plain, teams, concurrency=concurrency, seed=seed + len(hooked))
-        results = results + res2
-        stats = merge_stats(stats, st2)
+    # Every game under the hook, on the engine's own observation (the hook picks the
+    # games it branches or searches): one round of decisions for all of them, so the
+    # network's batches hold every game's, and the copies are as quick as the games.
+    brancher = Brancher([learner], frac=frac, p_turn=branch["p_turn"], max_turns=branch["max_turns"],
+                        preview=branch["preview"], support=support, seed=seed, search_frac=search_frac,
+                        search_p=branch.get("search_p", 0.0), search_max=branch.get("search_max", 0))
+    results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed, hook=brancher,
+                              fast=sim.fastobs.available())
     recs, bstats = branch_round(brancher.take(), k=branch["options"], playouts=branch["playouts"],
                                 horizon=branch["horizon"], preview_horizon=branch["preview_horizon"],
                                 concurrency=concurrency, support=support, seed=seed,

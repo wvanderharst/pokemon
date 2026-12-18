@@ -469,6 +469,8 @@ def main(argv=None):
     ap.add_argument("--engine", choices=["pikapro", "showdown"], default="pikapro", help="where the battles run")
     ap.add_argument("--concurrency", type=int, default=512, help="pikapro: battles at once (per worker)")
     ap.add_argument("--workers", type=int, default=0, help="pikapro: rollout processes (0: play in this process)")
+    ap.add_argument("--overlap", action="store_true",
+                    help="workers play the next iteration's battles while the learner trains (one iteration behind)")
     ap.add_argument("--worker-device", default="cpu", help="where the workers run the network (cpu, or cuda to share the GPU)")
     ap.add_argument("--remote-inference", action="store_true",
                     help="workers: the network's games are played in this process, on its device (the GPU), "
@@ -624,6 +626,37 @@ def main(argv=None):
             raise SystemExit("--branch-frac and --search-frac need --engine pikapro (battles are forked in the engine)")
         procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
     log = open(out / "log.jsonl", "a", encoding="utf-8")
+    # --overlap: the workers play iteration it+1's battles while the learner trains on it's
+    # (with the weights from before that update, one iteration behind; PPO's ratio corrects
+    # for it). Their forward passes are served from a frozen copy of those weights.
+    executor = pending = None
+    serve_learner = learner
+    if args.overlap and workers is not None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        executor = ThreadPoolExecutor(1, thread_name_prefix="rollout")
+        frozen = copy.deepcopy(model).eval()
+        for p in frozen.parameters():
+            p.requires_grad_(False)
+        serve_learner = InferenceBatcher(frozen, max_batch=args.max_batch)
+
+    def rollout(w, i):
+        """Iteration i's battles on workers `w`, with the learner's weights as they are now:
+        run now, or with --overlap started in the background (a Future)."""
+        state = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
+        if serve_learner is not learner:
+            serve_learner.model.load_state_dict(state)
+        members = list(league.members)
+        serve = {"learner": serve_learner, **dict(members)} if args.remote_inference else None
+        seeds = [iteration_seed(args.seed, i, k) for k in range(w.n)]
+
+        def job():
+            served0 = dict(w.served)
+            out = w.run(state, members, args.battles_per_iter, seeds, serve=serve)
+            return out + ({k: w.served[k] - served0[k] for k in served0},)
+
+        return executor.submit(job) if executor is not None else job()
+
     try:
         ent_end = args.ent_coef
         for it in range(start, args.iters + 1):
@@ -641,17 +674,21 @@ def main(argv=None):
             extra, mean_batch, n_games = {}, None, None
             recs, bstats = [], []
             if workers is not None:
-                seeds = [iteration_seed(args.seed, it, w) for w in range(workers.n)]
-                served0 = dict(workers.served)
-                episodes, res, wstats, wall, (recs, bstats) = workers.run(
-                    model.state_dict(), league.members, args.battles_per_iter, seeds,
-                    serve={"learner": learner, **dict(league.members)} if args.remote_inference else None)
+                t_wait = time.time()
+                if pending is not None and pending[0] == it:
+                    episodes, res, wstats, wall, (recs, bstats), d = pending[1].result()
+                else:
+                    r = rollout(workers, it)
+                    episodes, res, wstats, wall, (recs, bstats), d = r.result() if executor is not None else r
+                pending = None
+                extra_wait = round(time.time() - t_wait, 1)
                 results = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(res).items()}
                 extra = {k: sum(getattr(st, a) for st in wstats) for k, a in
                          (("sim_errors", "errors"), ("sim_fallbacks", "fallbacks"), ("sim_rejected", "rejected"))}
                 mean_batch = sum(st.neural_decisions for st in wstats) / max(sum(st.forward_passes for st in wstats), 1)
+                if args.overlap:
+                    extra["wait_s"] = extra_wait  # how long the learner waited for the battles
                 if args.remote_inference:
-                    d = {k: workers.served[k] - served0[k] for k in served0}
                     mean_batch = d["rows"] / max(d["passes"], 1)
                     extra["inference"] = {"passes": d["passes"], "requests": d["requests"], "rows": d["rows"],
                                           "seconds": round(d["seconds"], 1)}
@@ -676,6 +713,8 @@ def main(argv=None):
             if args.za_adapt:
                 args.za_coef = za.coef
                 args.za_preview_coef = za_preview.coef
+            if (executor is not None and it < args.iters and it + 1 != args.search_start):
+                pending = (it + 1, rollout(workers, it + 1))  # the next battles, while this update runs
             t1 = time.time()
             targets = branch_targets(model, recs, args, device) if recs else []
             stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device)
@@ -717,6 +756,8 @@ def main(argv=None):
                         print(f"win rate against the heuristic {sum(recent) / len(recent):.3f} over 5 iterations: "
                               f"training against itself only from now on ({args.mix})", flush=True)
                         if workers is not None:
+                            if pending is not None:
+                                pending[1].exception()  # let the battles under way finish first
                             workers.close()
                             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
                                                      concurrency=args.concurrency,
@@ -735,6 +776,7 @@ def main(argv=None):
                          "za": za.state(), "za_preview": za_preview.state(), "mix": args.mix,
                          "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
                                  "torch": torch.get_rng_state()}}, state_path)
+            row["iter_s"] = round(time.time() - t0, 1)
             print(json.dumps(row), flush=True)
             log.write(json.dumps(row) + "\n")
             log.flush()
@@ -744,6 +786,8 @@ def main(argv=None):
         stop_servers(procs)
         if workers is not None:
             workers.close()
+        if executor is not None:
+            executor.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":

@@ -287,6 +287,17 @@ workers' requests together and runs them on its GPU, with one CUDA context. The 
 keep a CPU copy of the network only for search. The log row's `inference` gives the
 passes, requests and rows served, and `mean_batch` becomes the GPU's batch size.
 
+Searched and branched games run on the engine's own observation too (vgcbot.fast and
+the Rust belief), and a worker plays all its games in one go, the hook picking the ones
+it searches: in a 256-game test the rollout took 11-12 s instead of 22-23 s, with GPU
+batches of 56 instead of 34.
+
+`--overlap` lets the workers play the next iteration's battles while the learner trains
+on this one's: the learner then waits for no battles, but they come from the weights one
+update older. In a CPU-only test that roughly doubled PPO's KL (0.04 to 0.08-0.11) and
+raised the clipped share (0.25 to 0.31-0.38), so it is off by default; `wait_s` and
+`iter_s` in the log row show what it saves.
+
 ```bash
 # e.g. a 16-core machine with one GPU
 python -m vgcbot.train_bc --model base --games 40000 --epochs 10 --batch 1024 --out runs/bc
