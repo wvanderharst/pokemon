@@ -49,7 +49,7 @@ class Vocab:
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Vocab":
-        raw = json.loads(Path(path or DATA_DIR / "vocab.json").read_text())
+        raw = json.loads(Path(path or DATA_DIR / "vocab.json").read_text(encoding="utf-8"))
         return cls(
             species=cls._index(raw["species"]),
             moves=cls._index(raw["moves"]),

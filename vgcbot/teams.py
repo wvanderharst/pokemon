@@ -13,7 +13,7 @@ DEFAULT_POOL = DATA_DIR / "teams_regmd.packed"
 
 
 def load_pool(path: str | Path | None = None) -> list[str]:
-    lines = Path(path or DEFAULT_POOL).read_text().splitlines()
+    lines = Path(path or DEFAULT_POOL).read_text(encoding="utf-8").splitlines()
     return [line.strip() for line in lines if line.strip()]
 
 

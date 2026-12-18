@@ -55,9 +55,9 @@ def ensure_local_config(showdown_dir: str | Path) -> None:
         if not example.exists():
             return
         shutil.copy(example, cfg)
-    text = cfg.read_text()
+    text = cfg.read_text(encoding="utf-8")
     if CHAT_MARK not in text:
-        cfg.write_text(text.rstrip("\n") + "\n\n" + CHAT_COMMAND)
+        cfg.write_text(text.rstrip("\n") + "\n\n" + CHAT_COMMAND, encoding="utf-8")
 
 
 def start_local_servers(showdown_dir: str | Path, ports: list[int], log_dir: str | Path | None = None) -> list[subprocess.Popen]:

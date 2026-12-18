@@ -125,7 +125,7 @@ def recent_rows(path: Path, n: int) -> list[dict]:
     """The last `n` rows of a log.jsonl."""
     if not path.exists():
         return []
-    return [json.loads(r) for r in path.read_text().splitlines()[-n:] if r]
+    return [json.loads(r) for r in path.read_text(encoding="utf-8").splitlines()[-n:] if r]
 
 
 def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = True) -> dict:
@@ -576,7 +576,7 @@ def main(argv=None):
             args.mix = st["mix"]  # the heuristic may have been dropped (--drop-heuristic-at)
         log_path = out / "log.jsonl"
         if log_path.exists():  # drop rows of iterations after the saved state
-            rows = [r for r in log_path.read_text().splitlines() if r and json.loads(r)["iter"] < start]
+            rows = [r for r in log_path.read_text(encoding="utf-8").splitlines() if r and json.loads(r)["iter"] < start]
             log_path.write_text("".join(r + "\n" for r in rows))
         print(f"resuming after iteration {st['iter']}/{args.iters}, league {[n for n, _ in st['league']]}", flush=True)
         if start > args.iters:
@@ -604,7 +604,7 @@ def main(argv=None):
         if args.branch_frac > 0 or args.search_frac > 0:
             raise SystemExit("--branch-frac and --search-frac need --engine pikapro (battles are forked in the engine)")
         procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
-    log = open(out / "log.jsonl", "a")
+    log = open(out / "log.jsonl", "a", encoding="utf-8")
     try:
         ent_end = args.ent_coef
         for it in range(start, args.iters + 1):

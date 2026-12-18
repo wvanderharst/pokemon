@@ -549,7 +549,7 @@ def main(argv=None):
     if args.out:
         out["points_q"] = [{"kind": r["kind"], "labels": r["labels"], "q": r["q"].round(4).tolist(),
                             "n": r["n"].tolist()} for r in recs]
-        with open(args.out, "w") as fh:
+        with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(out, fh, indent=1)
 
 

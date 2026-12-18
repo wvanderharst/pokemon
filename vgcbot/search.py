@@ -467,7 +467,7 @@ def main(argv=None):
                       "ci95": [round(lo, 4), round(hi, 4)], "searched": look.decisions, "changed": look.changed,
                       "seconds": round(stats.seconds, 1), "errors": stats.errors, **extra}, indent=1))
     if args.report:
-        with open(args.report, "w") as fh:
+        with open(args.report, "w", encoding="utf-8") as fh:
             json.dump(change_report(look.log), fh, indent=1)
 
 

@@ -75,7 +75,7 @@ for _species, _abilities in DEX_ABILITIES.items():
 _CHAMPIONS_MOVES = Path(__file__).resolve().parents[1] / "data" / "champions_moves.json"
 if _CHAMPIONS_MOVES.exists():
     _moves = GenData.from_gen(9).moves
-    for _id, _fields in json.loads(_CHAMPIONS_MOVES.read_text()).items():
+    for _id, _fields in json.loads(_CHAMPIONS_MOVES.read_text(encoding="utf-8")).items():
         _fields = {k: v for k, v in _fields.items() if k != "isNonstandard"}
         if _id in _moves and _fields:
             _moves[_id].update(_fields)

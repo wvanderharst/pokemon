@@ -58,7 +58,7 @@ The bot brings a random team from its pool each battle. Ctrl+C here stops it.
 def read_team(path: str | None) -> str | None:
     if not path:
         return None
-    return Path(path).read_text().strip()
+    return Path(path).read_text(encoding="utf-8").strip()
 
 
 def make_bot(args, batcher: InferenceBatcher) -> NeuralPlayer:
