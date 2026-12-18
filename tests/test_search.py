@@ -81,3 +81,17 @@ def test_describe_names_moves():
     assert search.describe(obs, 3, 0) == "switch"
     assert search.describe(obs, 7 + 5 * 1 + 3, 0) == "fakeout"
     assert search.describe(obs, 7 + 20 + 0 + 2, 0) == "protect+mega"
+
+
+def test_heuristic_check_reports_with_and_without_search():
+    from vgcbot import sim
+    from vgcbot.model import ModelConfig, build_model
+    from vgcbot.teams import DATA_DIR, load_pool
+    from vgcbot.train_ppo import heuristic_check
+
+    torch.manual_seed(0)
+    teams = sim.usable_teams(load_pool(DATA_DIR / "teams_meta.packed")[:20])
+    out = heuristic_check(build_model(ModelConfig.small()), teams, 4, 1)
+    assert out["games"] == 4 and 0.0 <= out["win_rate"] <= 1.0
+    assert out["search"]["games"] == 4 and 0.0 <= out["search"]["win_rate"] <= 1.0
+    assert "search" not in heuristic_check(build_model(ModelConfig.small()), teams, 2, 1, search=False)

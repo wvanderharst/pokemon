@@ -128,17 +128,31 @@ def recent_rows(path: Path, n: int) -> list[dict]:
     return [json.loads(r) for r in path.read_text().splitlines()[-n:] if r]
 
 
-def heuristic_check(model, teams: list[str], n: int, it: int) -> dict:
+def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = True) -> dict:
     """A check match against the heuristic, not trained on: the policy as it plays in
-    training (sampled), `n` games."""
+    training (sampled), `n` games; with `search`, also the same `n` games (same teams and
+    seeds) played with the one-turn lookahead (vgcbot.search: the 3 most likely pairs,
+    2 playouts each), its own choices greedy."""
     from . import sim
 
-    b = InferenceBatcher(copy.deepcopy(model).eval(), max_batch=512)
+    net = copy.deepcopy(model).eval()
+    b = InferenceBatcher(net, max_batch=512)
     me, heur = sim.make_agent("neural", b, name="check"), sim.make_agent("heuristic")
     results, _ = sim.play([sim.Game(me, heur, "heuristic") for _ in range(n)], teams, concurrency=64,
                           seed=10_000 + it)
     ok = [r for r in results if r.error is None]
-    return {"games": len(ok), "win_rate": round(sum(r.score for r in ok) / max(len(ok), 1), 3)}
+    out = {"games": len(ok), "win_rate": round(sum(r.score for r in ok) / max(len(ok), 1), 3)}
+    if search:
+        from .search import Lookahead
+
+        g = sim.make_agent("neural", InferenceBatcher(net, max_batch=512, greedy=True), name="check_search")
+        hook = Lookahead([g], candidates=3, playouts=2, horizon=1, concurrency=256, seed=it)
+        results, _ = sim.play([sim.Game(g, heur, "heuristic") for _ in range(n)], teams, concurrency=64,
+                              seed=10_000 + it, hook=hook)
+        ok = [r for r in results if r.error is None]
+        out["search"] = {"games": len(ok), "win_rate": round(sum(r.score for r in ok) / max(len(ok), 1), 3),
+                         "changed": round(hook.changed / max(hook.decisions, 1), 3)}
+    return out
 
 
 # ------------------------------------------------------------------ update
@@ -458,6 +472,8 @@ def main(argv=None):
                          "the heuristic every --heuristic-check-every iterations keeps measuring it")
     ap.add_argument("--heuristic-check-every", type=int, default=10)
     ap.add_argument("--heuristic-check-games", type=int, default=100)
+    ap.add_argument("--no-search-check", action="store_true",
+                    help="check against the heuristic without search only (by default also with the one-turn lookahead)")
     ap.add_argument("--league-size", type=int, default=8)
     ap.add_argument("--snapshot-every", type=int, default=10)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -675,7 +691,8 @@ def main(argv=None):
                                                      device=str(pick_device(args.worker_device)),
                                                      max_batch=args.max_batch, branch=branch_settings(args))
                 elif it % args.heuristic_check_every == 0:
-                    row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it)
+                    row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it,
+                                                             search=not args.no_search_check)
             save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
             if it % args.snapshot_every == 0:
                 snap = out / f"iter_{it:05d}.pt"
