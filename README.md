@@ -503,6 +503,31 @@ still use poke-env.
   Showdown's validator allows it, but the game does not. Each now has one of its own
   abilities, the most used one (`teams.fix_team`, also applied by both team generators),
   and `tests/test_abilities.py` keeps it that way.
+- **More fixes found by longer checks:** poke-env resets the Protect counter at every
+  `|cant|` line, Queenly Majesty's too; a Ditto that faints while Transformed keeps its
+  target's types (a Double Shock type change does not stay). Still open, in the Reg M-D
+  pool only: Illusion and a few Castform and item cases in under 3% of positions. The
+  meta and tournament pools used for training check clean.
+
+### What a move does, spelled out
+
+Before, a move token said only "changes stats: yes/no", "user switches: yes/no". The bot
+had to learn from the move's name alone what Parting Shot or Follow Me does. In 20 games
+each it gave Follow Me a 3% chance and Parting Shot 2% when they could be used, and its
+team preview never brought Indeedee or Incineroar.
+
+Each move token now also carries `encoder.move_extra` (86 numbers, in Rust too): the stat
+stages it changes on the target and on the user, sure or by chance (Parting Shot: foe −1
+Atk/−1 SpA; Close Combat: own −1 Def/SpD; Icy Wind: foe −1 Spe); the status and volatile
+it starts (Follow Me, Helping Hand, Taunt, Encore, flinch at 20% for Rock Slide); the
+weather, terrain, side condition or room; contact/sound/punch/... flags; groups for effects
+Showdown writes in code (redirection, first-turn-only, Perish Song, turn order, swaps);
+heal, drain and recoil. A checkpoint saved before loads with zero weights on these inputs
+and plays exactly as it did (`model.upgrade_state_dict`, `tests/test_effects.py`).
+
+Team preview gets its own zero-avoiding weight (`--za-preview-coef`); with `--za-adapt`
+it rises while the bot brings fewer than 40% of its Pokémon that have a support move
+(protections aside), and falls over 60%.
 
 ## What to build next
 

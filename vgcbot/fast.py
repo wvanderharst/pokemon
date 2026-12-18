@@ -79,13 +79,14 @@ def tables(vocab: Vocab | None = None):
     m_maxpp = np.zeros(len(moves), np.float32)
     m_target = np.full(len(moves), -1, np.int64)
     m_stall = np.zeros(len(moves), bool)
+    m_extra = np.zeros((len(moves), enc.MOVE_EXTRA_F), np.float32)
     for i, name in enumerate(moves):
         try:
             mv = Move(to_id(name), gen=9)
-            head, tail, mtype, is_status = enc._move_static(mv)
+            head, tail, mtype, is_status, extra = enc._move_static(mv)
         except Exception:  # not in poke-env's data
             continue
-        m_head[i], m_tail[i] = head, tail
+        m_head[i], m_tail[i], m_extra[i] = head, tail, extra
         m_type[i] = enc.TYPE_INDEX.get(mtype, -1)
         m_status[i] = is_status
         m_maxpp[i] = mv.max_pp
@@ -134,7 +135,7 @@ def tables(vocab: Vocab | None = None):
         s_vocab, s_base, s_key, s_mega, i_vocab, i_stone, a_vocab,
         m_vocab, m_head, m_tail, m_type, m_status, m_maxpp, m_target, type_map, eff,
         single_turn, fx_turn, m_stall, index("moves", "curse"), index("moves", "pollenpuff"),
-        index("abilities", "quarkdrive"), index("moves", "infestation"),
+        index("abilities", "quarkdrive"), index("moves", "infestation"), m_extra,
     )
 
 

@@ -30,12 +30,14 @@ use crate::python::PyBattle;
 
 pub const N_TOKENS: usize = 12;
 pub const N_MOVES: usize = 4;
-pub const MOVE_F: usize = 67;
+pub const MOVE_F: usize = 67 + EXTRA_F;
 pub const MON_F: usize = 129;
 pub const FIELD_F: usize = 94;
 pub const N_ACTIONS: usize = 107;
 const HEAD_F: usize = 27; // present, power, accuracy, priority, category (3), type (20)
 const TAIL_F: usize = 34; // target (15), effect flags (19)
+/// vgcbot.encoder.MOVE_EXTRA_F: what a move does, spelled out.
+const EXTRA_F: usize = 86;
 const N_TYPES: usize = 20;
 const N_SIDE_CONDITIONS: usize = 24;
 const PAD: i64 = 0;
@@ -77,6 +79,8 @@ pub struct VgcTables {
     pollen_puff: usize,
     quark_drive: usize,
     infestation: usize,
+    /// vgcbot.encoder.move_extra of each move.
+    move_extra: Vec<[f32; EXTRA_F]>,
 }
 
 fn rows<const N: usize>(a: &PyReadonlyArray2<'_, f32>, what: &str) -> PyResult<Vec<[f32; N]>> {
@@ -115,6 +119,7 @@ impl VgcTables {
         pollen_puff: usize,
         quark_drive: usize,
         infestation: usize,
+        move_extra: PyReadonlyArray2<'_, f32>,
     ) -> PyResult<VgcTables> {
         let e = eff.as_array();
         if e.shape() != [N_TYPES, N_TYPES + 1, N_TYPES + 1] {
@@ -144,6 +149,7 @@ impl VgcTables {
             pollen_puff,
             quark_drive,
             infestation,
+            move_extra: rows::<EXTRA_F>(&move_extra, "move_extra")?,
         })
     }
 }
@@ -398,6 +404,18 @@ impl History {
                 self.preparing[s][i] = false;
                 self.recharge[s][i] = false;
             }
+            // poke-env's `cant_move`, at every `|cant|` line: also for the holder of an
+            // ability that blocks another's move (Queenly Majesty, Dazzling)
+            E::Cant { actor, .. }
+            | E::StatusCant { actor, .. }
+            | E::EffectCant { actor, .. }
+            | E::LostFocus { actor, .. }
+            | E::GravityCant { actor, .. }
+            | E::CantNoPp { actor, .. }
+            | E::CantFrom { actor, .. } => {
+                let (s, i) = at(actor);
+                self.stall_reset[s][i] = true;
+            }
             E::Switch { actor, .. } | E::Drag { actor, .. } => {
                 let (s, i) = at(actor);
                 let slot = usize::from(actor.pos.slot).min(MAX_ACTIVE - 1);
@@ -629,7 +647,15 @@ pub fn encode(view: &PlayerView<'_>, tables: &Tables, t: &VgcTables, hist: &Hist
             for i in 0..7 {
                 f[18 + i] = f32::from(boosts[i]) / 6.0;
             }
-            let types = m.types(tables);
+            // poke-env keeps a fainted Pokémon's Transform (a Ditto's types are its
+            // target's), not a type change (Double Shock): from the slot's last record
+            let types = if fainted && av.is_some_and(|a| a.transformed.is_some()) {
+                let mut last = m.clone();
+                last.active = av;
+                last.types(tables)
+            } else {
+                m.types(tables)
+            };
             let mut user_types = [None, None];
             if let Some(ty) = types {
                 user_types[0] = t.our_type(ty.set.primary);
@@ -732,6 +758,9 @@ pub fn encode(view: &PlayerView<'_>, tables: &Tables, t: &VgcTables, hist: &Hist
                         _ => 0.0,
                     };
                     x[base + 3 + s] = flag(alive);
+                }
+                if let Some(ex) = t.move_extra.get(i) {
+                    x[base + 5..base + 5 + EXTRA_F].copy_from_slice(ex);
                 }
             }
             o.present[tok] = true;

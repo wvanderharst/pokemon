@@ -323,6 +323,7 @@ def save_checkpoint(path, model: VGCTransformer, **extra) -> None:
             "config": model.cfg.to_dict(),
             "vocab_sizes": model.vocab_sizes,
             "state_dict": model.state_dict(),
+            "features": {"move_f": MOVE_F, "mon_f": MON_F},
             **extra,
         },
         path,
@@ -338,5 +339,29 @@ def load_checkpoint(path, device: str | torch.device = "cpu") -> tuple[VGCTransf
             "Train a new one (train_bc / train_ppo)."
         )
     model = VGCTransformer(ModelConfig(**ck["config"]), ck["vocab_sizes"])
-    model.load_state_dict(ck["state_dict"])
+    model.load_state_dict(upgrade_state_dict(ck["state_dict"], model.cfg, ck.get("features")))
     return model.to(device), ck
+
+
+# Feature counts before move_extra was added.
+OLD_FEATURES = {"move_f": 67, "mon_f": 129}
+
+
+def upgrade_state_dict(sd: dict, cfg: ModelConfig, features: dict | None) -> dict:
+    """A state dict saved with fewer input features (`features`, None for the
+    first version), widened to this code's: the new inputs get zero weights,
+    so the network computes exactly what it did until training moves them.
+    New features are only ever appended to move_x and mon_x."""
+    features = features or OLD_FEATURES
+    old_move, old_mon = features["move_f"], features["mon_f"]
+    if (old_move, old_mon) == (MOVE_F, MON_F):
+        return sd
+    if old_move > MOVE_F or old_mon > MON_F:
+        raise ValueError(f"checkpoint has more input features ({features}) than this code")
+    sd = dict(sd)
+    w = sd["move_net.0.weight"]  # [hidden, d_move + move_f]
+    sd["move_net.0.weight"] = torch.cat([w, w.new_zeros(w.shape[0], MOVE_F - old_move)], dim=1)
+    w = sd["mon_net.0.weight"]  # [hidden, species + item + ability + mon_f + 4 move vectors]
+    cut = cfg.d_species + cfg.d_item + cfg.d_ability + old_mon
+    sd["mon_net.0.weight"] = torch.cat([w[:, :cut], w.new_zeros(w.shape[0], MON_F - old_mon), w[:, cut:]], dim=1)
+    return sd

@@ -53,7 +53,7 @@ from .encoder import collate
 from .model import ModelConfig, atomic_save, build_model, load_checkpoint, save_checkpoint
 from .policy import evaluate, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
-from .support import ZeroAvoid, support_table, support_usage, usage_rate
+from .support import ZeroAvoid, preview_table, preview_usage, support_table, support_usage, usage_rate
 from .teams import load_pool, split_pool
 from .vocab import Vocab
 
@@ -154,7 +154,8 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                 pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
                 vloss = F.binary_cross_entropy_with_logits(out.value_logit.float(), ret.clamp(0.0, 1.0))
                 za = out.zero_avoid.mean()
-                loss = pg + args.vf_coef * vloss - args.ent_coef * ent.mean() + args.za_coef * za
+                za_coef = args.za_coef if kind == "turn" else args.za_preview_coef
+                loss = pg + args.vf_coef * vloss - args.ent_coef * ent.mean() + za_coef * za
                 if kind == "turn":
                     labels = torch.as_tensor(data["opp"][idx], device=device)
                     oloss, ohits, on = opp_loss(out.opp_logits, labels)
@@ -435,6 +436,9 @@ def main(argv=None):
     ap.add_argument("--za-adapt", action="store_true",
                     help="adapt the zero-avoiding weight to support-move usage (vgcbot/support.py): up while "
                          "usage is under 5%%, down over 15%% or when turn entropy passes 1.1, within [0.0005, 0.005]")
+    ap.add_argument("--za-preview-coef", type=float, default=None,
+                    help="the same at team preview (default: --za-coef); with --za-adapt it follows how often the "
+                         "bot brings a Pokemon with a support move: up under 40%%, down over 60%%")
     ap.add_argument("--opp-coef", type=float, default=0.25, help="opponent-action prediction weight")
     bp = ap.add_argument_group("branching (vgcbot/branch.py; pikapro only)")
     bp.add_argument("--branch-frac", type=float, default=0.0, help="share of the learner's games to branch in (0: off)")
@@ -479,8 +483,13 @@ def main(argv=None):
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     league = League(args.league_size, device, max_batch=args.max_batch)
     state_path = out / "resume.pt"  # everything needed to continue after the last finished iteration
+    if args.za_preview_coef is None:
+        args.za_preview_coef = args.za_coef
     za = ZeroAvoid(coef=args.za_coef)
+    # preview entropy adds up four picks (uniform: ln 6 + ln 5 + ln 4 + ln 3 = 5.9)
+    za_preview = ZeroAvoid(coef=args.za_preview_coef, target_low=0.4, target_high=0.6, max_entropy=4.0)
     table, watch = support_table(Vocab.load())
+    ptable = preview_table(table, Vocab.load())
     start = 1
     if args.resume and state_path.exists():
         st = torch.load(state_path, map_location=device, weights_only=False)
@@ -494,6 +503,8 @@ def main(argv=None):
         start = st["iter"] + 1
         if "za" in st:
             za = ZeroAvoid(**st["za"])
+        if "za_preview" in st:
+            za_preview = ZeroAvoid(**st["za_preview"])
         log_path = out / "log.jsonl"
         if log_path.exists():  # drop rows of iterations after the saved state
             rows = [r for r in log_path.read_text().splitlines() if r and json.loads(r)["iter"] < start]
@@ -553,16 +564,22 @@ def main(argv=None):
                 rate = usage_rate(chances, uses)
                 support = {"rate": None if rate is None else round(rate, 4),
                            **{name: [int(uses[i]), int(chances[i])] for i, name in watch.items() if chances[i]}}
+            if previews is not None:
+                have, brought = preview_usage(previews, ptable)
+                support["preview"] = [brought, have]
+                support["preview_rate"] = round(brought / have, 4) if have >= 30 else None
             if args.za_adapt:
                 args.za_coef = za.coef
+                args.za_preview_coef = za_preview.coef
             t1 = time.time()
             targets = branch_targets(model, recs, args, device) if recs else []
             stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device)
             if targets:
                 stats.update(branch_update(model, opt, targets, args, device))
-            za_used = args.za_coef
+            za_used, zap_used = args.za_coef, args.za_preview_coef
             if args.za_adapt:
                 za.update(support.get("rate"), stats.get("turn/entropy"))
+                za_preview.update(support.get("preview_rate"), stats.get("preview/entropy"))
             n_dec = 0 if turns is None else len(turns["logp"])
             row = {
                 "iter": it,
@@ -577,6 +594,7 @@ def main(argv=None):
                 **extra,
                 **{k: round(v, 4) for k, v in stats.items()},
                 "za_coef": round(za_used, 6),
+                "za_preview_coef": round(zap_used, 6),
                 "support": support,
             }
             if args.branch_frac > 0:
@@ -587,7 +605,7 @@ def main(argv=None):
                 save_checkpoint(snap, model, stage="ppo", iter=it, format=args.format)
                 league.add(f"iter_{it}", model, snap)
             atomic_save({"iter": it, "model": model.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
-                         "za": za.state(),
+                         "za": za.state(), "za_preview": za_preview.state(),
                          "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
                                  "torch": torch.get_rng_state()}}, state_path)
             print(json.dumps(row), flush=True)

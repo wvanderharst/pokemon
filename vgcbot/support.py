@@ -10,6 +10,10 @@ way of keeping rarely chosen actions alive) to that usage, conservatively: the
 indicator is smoothed over iterations, the weight moves by at most a small factor per
 iteration, stays within [low, high], and backs off faster than it rises when the
 policy gets too random (turn entropy above a ceiling).
+
+Team preview has its own weight, steered the same way by how often the bot brings a
+*support Pokémon* (one with a support move other than a protection) when it has one:
+preview_usage(). A bot that never brings its Indeedee never gets to try Follow Me.
 """
 
 from __future__ import annotations
@@ -59,6 +63,30 @@ def support_usage(turns: dict, table: np.ndarray) -> tuple[np.ndarray, np.ndarra
         used = is_move & chance[rows, slot]
         np.add.at(uses, mv[rows, slot][used], 1)
     return chances, uses
+
+
+def preview_table(table: np.ndarray, vocab: Vocab) -> np.ndarray:
+    """support_table without the protections (Protect, Detect, ...): the moves that make a
+    support Pokémon."""
+    from poke_env.data import GenData
+
+    dex = GenData.from_gen(9).moves
+    out = table.copy()
+    for name, i in vocab.moves.items():
+        if dex.get(name, {}).get("stallingMove"):
+            out[i] = False
+    return out
+
+
+def preview_usage(previews: dict, table: np.ndarray) -> tuple[int, int]:
+    """Over the team previews of a training batch, (support Pokémon on the teams, support
+    Pokémon brought). `table`: preview_table."""
+    obs = previews["obs"]
+    moves = np.clip(obs["moves"][:, :6], 0, len(table) - 1)        # [n, 6, 4] our six
+    support = table[moves].any(axis=2) & obs["preview_mask"]       # [n, 6]
+    picked = np.zeros_like(support)
+    np.put_along_axis(picked, np.asarray(previews["picks"]), True, axis=1)
+    return int(support.sum()), int((support & picked).sum())
 
 
 def usage_rate(chances: np.ndarray, uses: np.ndarray, min_chances: int = 30) -> float | None:

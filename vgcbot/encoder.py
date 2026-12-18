@@ -85,6 +85,39 @@ TYPE_INDEX = {t: i for i, t in enumerate(TYPES)}
 STATUS_INDEX = {s: i for i, s in enumerate(STATUSES)}
 EFFECT_INDEX = {e: i for i, e in enumerate(EFFECTS)}
 
+# What a move does, spelled out (move_extra), so the network need not learn it
+# from the move's name: the stat changes on the target and on the user (sure
+# and by chance), the status and volatile it starts, the field it sets, flags.
+MOVE_VOLATILES = (
+    "followme ragepowder spotlight helpinghand taunt encore disable torment yawn confusion "
+    "flinch substitute leechseed healblock destinybond imprison saltcure partiallytrapped"
+).split()
+MOVE_STATUSES = ["brn", "par", "slp", "psn", "tox", "frz"]
+MOVE_WEATHERS = ["sunnyday", "raindance", "sandstorm", "snowscape"]
+MOVE_TERRAINS = ["electricterrain", "grassyterrain", "psychicterrain", "mistyterrain"]
+MOVE_SIDES = ["tailwind", "reflect", "lightscreen", "auroraveil", "safeguard"]
+MOVE_PSEUDO = ["trickroom", "gravity"]
+MOVE_FLAGS = ["contact", "sound", "punch", "bite", "slicing", "pulse", "wind", "powder", "bullet"]
+REDIRECT_MOVES = {"followme", "ragepowder"}
+# effects Showdown writes in code, not in the move's data
+MOVE_GROUPS = {
+    "redirect": REDIRECT_MOVES | {"spotlight"},
+    "first_turn": {"fakeout", "firstimpression", "matblock"},
+    "perish": {"perishsong"},
+    "order": {"afteryou", "quash", "instruct"},
+    "allyswitch": {"allyswitch"},
+    "haze": {"haze", "clearsmog"},
+    "swap": {"trick", "switcheroo", "skillswap", "speedswap", "psychup", "soak", "worryseed",
+             "reflecttype", "magicpowder", "entrainment", "topsyturvy", "simplebeam", "gastroacid"},
+}
+BOOSTS_IN_CODE = {"partingshot": {"atk": -1, "spa": -1}, "strengthsap": {"atk": -1}}
+SELF_BOOSTS_IN_CODE = {"bellydrum": {"atk": 6}}
+HEAL_IN_CODE = {m: 0.5 for m in "morningsun synthesis moonlight shoreup healpulse floralhealing "
+                "junglehealing lunarblessing strengthsap".split()}
+MOVE_EXTRA_F = (
+    4 * len(BOOST_KEYS) + len(MOVE_STATUSES) + len(MOVE_VOLATILES) + len(MOVE_WEATHERS)
+    + len(MOVE_TERRAINS) + len(MOVE_SIDES) + len(MOVE_PSEUDO) + len(MOVE_FLAGS) + len(MOVE_GROUPS) + 3
+)
 MOVE_F = (
     1 + 1 + 1 + 1                 # present, power, accuracy, priority
     + len(CATEGORIES) + len(TYPES) + 1  # category, type, pp left
@@ -92,7 +125,9 @@ MOVE_F = (
     + 19                          # effect flags
     + 1                           # STAB
     + 4                           # effectiveness on, and presence of, the two foes in front
+    + MOVE_EXTRA_F                # move_extra
 )
+
 MON_F = (
     10                            # identity and state flags, hp, level
     + len(STATUSES) + 1
@@ -188,9 +223,69 @@ def _move_static(move: Move) -> tuple[list[float], list[float], object, bool]:
         min(move.expected_hits, 5) / 5.0,
         sec_chance / 100.0,
     ]
-    hit = (head, tail, move.type, move.category == MoveCategory.STATUS)
+    try:
+        extra = move_extra(move.id, move.entry)
+    except Exception:
+        extra = [0.0] * MOVE_EXTRA_F
+    hit = (head, tail, move.type, move.category == MoveCategory.STATUS, extra)
     _MOVE_STATIC[key] = hit
     return hit
+
+
+def _boost_vec(boosts: dict | None, scale: float = 1.0) -> list[float]:
+    boosts = boosts or {}
+    return [max(-1.0, min(1.0, scale * (boosts.get(k) or 0) / 2.0)) for k in BOOST_KEYS]
+
+
+def _frac(x) -> float:
+    if isinstance(x, (list, tuple)) and len(x) == 2 and x[1]:
+        return float(x[0]) / float(x[1])
+    return 0.0
+
+
+def move_extra(move_id: str, entry: dict) -> list[float]:
+    """move_extra of a move's data entry (poke-env's, with the Champions changes)."""
+    secondaries = entry.get("secondaries") or ([entry["secondary"]] if entry.get("secondary") else [])
+    secondaries = [x for x in secondaries if isinstance(x, dict)]
+    user = entry.get("self") or {}
+    self_boosts = dict(user.get("boosts") or {})
+    for k, v in ((entry.get("selfBoost") or {}).get("boosts") or {}).items():
+        self_boosts[k] = self_boosts.get(k, 0) + v
+    for k, v in SELF_BOOSTS_IN_CODE.get(move_id, {}).items():
+        self_boosts[k] = v
+    f = _boost_vec(entry.get("boosts") or BOOSTS_IN_CODE.get(move_id)) + _boost_vec(self_boosts)
+    sec_t, sec_s = [0.0] * len(BOOST_KEYS), [0.0] * len(BOOST_KEYS)
+    status = [0.0] * len(MOVE_STATUSES)
+    vol = [0.0] * len(MOVE_VOLATILES)
+    if entry.get("status") in MOVE_STATUSES:
+        status[MOVE_STATUSES.index(entry["status"])] = 1.0
+    for v in (entry.get("volatileStatus"), user.get("volatileStatus")):
+        if v in MOVE_VOLATILES:
+            vol[MOVE_VOLATILES.index(v)] = 1.0
+    for x in secondaries:
+        chance = (x.get("chance") or 100) / 100.0
+        for i, b in enumerate(_boost_vec(x.get("boosts"), chance)):
+            sec_t[i] += b
+        for i, b in enumerate(_boost_vec((x.get("self") or {}).get("boosts"), chance)):
+            sec_s[i] += b
+        if x.get("status") in MOVE_STATUSES:
+            j = MOVE_STATUSES.index(x["status"])
+            status[j] = max(status[j], chance)
+        if x.get("volatileStatus") in MOVE_VOLATILES:
+            j = MOVE_VOLATILES.index(x["volatileStatus"])
+            vol[j] = max(vol[j], chance)
+    f += [max(-1.0, min(1.0, b)) for b in sec_t + sec_s] + status + vol
+    f += [float(to_id(entry.get("weather") or "") == w) for w in MOVE_WEATHERS]
+    f += [float(entry.get("terrain") == t) for t in MOVE_TERRAINS]
+    f += [float(entry.get("sideCondition") == c) for c in MOVE_SIDES]
+    f += [float(entry.get("pseudoWeather") == c) for c in MOVE_PSEUDO]
+    flags = entry.get("flags") or {}
+    f += [float(bool(flags.get(fl))) for fl in MOVE_FLAGS]
+    f += [float(move_id in group) for group in MOVE_GROUPS.values()]
+    heal = _frac(entry.get("heal")) or HEAL_IN_CODE.get(move_id, 0.0)
+    f += [heal, _frac(entry.get("drain")), _frac(entry.get("recoil"))]
+    assert len(f) == MOVE_EXTRA_F
+    return f
 
 
 def _foes(foes_in_front: list[Pokemon | None]) -> tuple[list, list[float]]:
@@ -212,7 +307,7 @@ def _move_features(move: Move | None, user_types, foes: tuple[list, list[float]]
     """`user_types`: the user's types; `foes`: what _foes() returns for the foes in front of it."""
     if move is None:
         return [0.0] * MOVE_F
-    head, tail, mtype, is_status = _move_static(move)
+    head, tail, mtype, is_status, extra = _move_static(move)
     try:  # not static: a Transformed Pokémon's copied moves have 5 PP
         pp_left = move.current_pp / move.max_pp if move.max_pp else 1.0
     except Exception:
@@ -230,6 +325,7 @@ def _move_features(move: Move | None, user_types, foes: tuple[list, list[float]]
             hit = _effectiveness(mtype, is_status, foe)
         f.append(hit)
     f += alive
+    f += extra
     return f
 
 
@@ -503,6 +599,7 @@ def encode_battle(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str,
             species[k], items[k], abilities[k] = ids
             if not seen_in_battle:
                 f[6] = 1.0  # not yet seen: assume full HP
+
             mon_x[k] = f
             present[k] = True
             user_types = mon.types
