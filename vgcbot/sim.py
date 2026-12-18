@@ -20,6 +20,8 @@ round, which is the shape a GPU wants.
 from __future__ import annotations
 
 import argparse
+import copy
+import itertools
 import json
 import random
 import time
@@ -40,6 +42,7 @@ FORMAT = "championsvgc"  # pikapro's name for the current regulation's format
 SHOWDOWN_FORMAT = "gen9championsvgc2026regmd"
 ROLES = ("p1", "p2")
 MAX_RETRIES = 5
+_FORKS = itertools.count(1)
 
 
 @dataclass
@@ -70,6 +73,16 @@ def make_agent(kind: str, batcher: InferenceBatcher | None = None, *, record: bo
         raise ValueError(f"unknown agent kind {kind}")
     extra = {"record": record} if kind == "teacher" else {}
     return Agent(players[kind](**common, **extra), None, name or kind)
+
+
+def quiet(agent: Agent) -> Agent:
+    """The same player without recording: for battles that must leave no training
+    data behind (branches of a battle). Shares the network, so it costs no memory."""
+    if agent.batcher is not None:
+        return make_agent("neural", agent.batcher, name=agent.name)
+    if getattr(agent.player, "record", False):  # the recording teacher
+        return make_agent("heuristic", name=agent.name)
+    return agent
 
 
 def usable_teams(teams: list[str]) -> list[str]:
@@ -163,6 +176,28 @@ class _Match:
     def over(self) -> bool:
         return self.error is not None or self.b.over
 
+    def fork(self, agents: list[Agent] | None = None, seed: int | None = None, stats: SimStats | None = None) -> "_Match":
+        """A copy of this battle that goes on separately: the engine forked (with `seed`,
+        its own future randomness; without, the same future) and both clients' poke-env
+        battles copied. `agents` (per side) play the copy; by default the same ones.
+
+        Fork between rounds (no choice submitted yet this round) so every side that has
+        to decide still can."""
+        new = object.__new__(_Match)
+        new.__dict__.update(self.__dict__)
+        new.agents = list(agents) if agents is not None else list(self.agents)
+        new.stats = stats if stats is not None else self.stats
+        new.b = self.b.fork() if seed is None else self.b.fork(seed=seed)
+        new.retries = list(self.retries)
+        new.feeders = []
+        for s, f in enumerate(self.feeders):
+            # everything is copied but what is not battle state: the player and the logger
+            g = copy.deepcopy(f, {id(f.player): new.agents[s].player, id(f.logger): f.logger})
+            g.battle_tag = f"{f.battle_tag}-fork{next(_FORKS)}"
+            g.battle._battle_tag = g.battle_tag
+            new.feeders.append(g)
+        return new
+
     def _update(self, first: bool = False) -> None:
         n = self.b.event_count
         for s in (0, 1):
@@ -250,11 +285,14 @@ def play(
     concurrency: int = 128,
     seed: int = 0,
     teams_b: list[str] | None = None,
+    hook=None,
 ) -> tuple[list[GameResult], SimStats]:
     """Plays every game, `concurrency` at a time, and returns their results in order.
 
     Teams: `a` draws from `teams`, `b` from `teams_b` (default: the same pool).
     Game i uses battle seed `seed + i`; `a` plays p1 in even games and p2 in odd ones.
+    `hook(i, match)`, if given, sees every live battle at the start of every round,
+    before anyone decides (vgcbot.branch forks battles there).
     """
     rng = random.Random(seed)
     stats = SimStats()
@@ -284,6 +322,10 @@ def play(
         while queue and len(live) < concurrency:
             start(queue.pop())
         stats.rounds += 1
+        if hook is not None:
+            for i, m in live.items():
+                if not m.over:
+                    hook(i, m)
         # 1. every seat that must decide: built-in players now, the network batched
         pending: dict[int, dict[str, list]] = defaultdict(lambda: {"turn": [], "preview": []})
         acted: set[int] = set()

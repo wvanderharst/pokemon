@@ -115,6 +115,17 @@ class InferenceBatcher:
         self.stats.decisions += len(obs_list)
         return list(zip(picks.tolist(), logp.float().tolist(), v.float().tolist()))
 
+    def value_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[float]:
+        """The network's win probability for each observation (no action is chosen)."""
+        if len(obs_list) > self.max_batch:
+            return [r for s in range(0, len(obs_list), self.max_batch) for r in self.value_batch(obs_list[s : s + self.max_batch])]
+        with torch.inference_mode(), self._autocast():
+            obs = to_torch(collate(obs_list), self.device)
+            h, _ = self.model.encode(obs)
+            v = self.model.value(h)
+        self.stats.forward_passes += 1
+        return v.float().tolist()
+
     def _flush(self) -> None:
         if self._handle is not None:
             self._handle.cancel()

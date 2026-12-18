@@ -98,7 +98,8 @@ def test_rollout_workers_match_the_in_process_format():
     try:
         league = [("past", InferenceBatcher(past))]
         for it in range(2):  # the second call sends no league weights again
-            episodes, results, stats, wall = workers.run(model.state_dict(), league, 10, [it * 10, it * 10 + 1])
+            episodes, results, stats, wall, (recs, bstats) = workers.run(model.state_dict(), league, 10, [it * 10, it * 10 + 1])
+            assert recs == [] and bstats == []
             assert len(results) == 10 and all(r.error is None for r in results)
             assert sum(st.games for st in stats) == 10
             assert {r.label for r in results} <= {"self", "past", "heuristic"}

@@ -20,6 +20,11 @@ Each iteration:
      predicting the opponent's action, on the model's device (bf16 autocast
      on CUDA).
   4. every --snapshot-every iterations the learner joins the league.
+  5. with --branch-frac, in that share of the learner's games some decisions
+     (the team preview, turns where a support move can be used) are branched:
+     the position is copied and played on once per option, a few times each
+     (vgcbot/branch.py), and a second loss moves the policy, among the options
+     tried, towards those that did better (branch_update).
 
 The design follows what worked for Jaxcalibur, ps-ppo, pokemon-showdown-rl
 and the mikumiku/MewsTruck VGC bots: PPO self-play with league opponents,
@@ -175,6 +180,127 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
     return {k: float(np.mean(v)) for k, v in stats.items()}
 
 
+# ---------------------------------------------------------- branch points
+def _branch_batch(recs: list[dict], kind: str) -> dict | None:
+    """One row per option of every point of `kind`, and idx [points, K]: each point's
+    rows (-1 where it has fewer than K options); q [points, K]: the options' values."""
+    rs = [r for r in recs if r["kind"] == kind]
+    if not rs:
+        return None
+    K = max(len(r["q"]) for r in rs)
+    idx = np.full((len(rs), K), -1, np.int64)
+    q = np.zeros((len(rs), K), np.float32)
+    obs_rows, acts = [], defaultdict(list)
+    for p, r in enumerate(rs):
+        for j in range(len(r["q"])):
+            idx[p, j] = len(obs_rows)
+            obs_rows.append(r["obs"])
+            q[p, j] = r["q"][j]
+            for k in ("a1", "a2") if kind == "turn" else ("picks",):
+                acts[k].append(r[k][j])
+    obs = collate(obs_rows)
+    for k in HALF_KEYS:
+        obs[k] = obs[k].astype(np.float16)
+    return {"kind": kind, "obs": obs, "idx": idx, "q": q, **{k: np.asarray(v, np.int64) for k, v in acts.items()}}
+
+
+def _option_logp(model, data: dict, rows: np.ndarray, device) -> torch.Tensor:
+    obs = to_torch({k: v[rows] for k, v in data["obs"].items()}, device)
+    with amp.autocast(device):
+        if data["kind"] == "turn":
+            a1 = torch.as_tensor(data["a1"][rows], device=device)
+            a2 = torch.as_tensor(data["a2"][rows], device=device)
+            out = evaluate(model, obs, a1, a2)
+        else:
+            out = preview_evaluate(model, obs, torch.as_tensor(data["picks"][rows], device=device))
+    return out.logp.float()
+
+
+def branch_targets(model, recs: list[dict], args, device) -> list[dict]:
+    """Before the update (the policy that played): each point's target over its options.
+
+    The target is the policy renormalised over the options tried, reweighted by
+    exp(advantage / --branch-temp), with advantage = Q - the mean Q of the point's
+    options, clipped to +-(--branch-clip) temperatures. Options that did equally
+    well keep their probabilities; one that did 0.1 better (in win probability)
+    gains a factor e at temperature 0.1. Bounded, and it only shifts probability
+    among the options tried, so a noisy point cannot drive the policy far.
+    """
+    out = []
+    model.eval()
+    for kind in ("turn", "preview"):
+        data = _branch_batch(recs, kind)
+        if data is None:
+            continue
+        rows = np.arange(int(data["idx"].max()) + 1)
+        with torch.no_grad():
+            lp = torch.cat([_option_logp(model, data, rows[s : s + args.minibatch], device)
+                            for s in range(0, len(rows), args.minibatch)]).cpu().numpy()
+        valid = data["idx"] >= 0
+        old = np.where(valid, lp[np.clip(data["idx"], 0, None)], -np.inf)
+        n = valid.sum(1, keepdims=True)
+        mean_q = np.where(valid, data["q"], 0.0).sum(1, keepdims=True) / n
+        adv = np.clip((data["q"] - mean_q) / args.branch_temp, -args.branch_clip, args.branch_clip)
+        logits = np.where(valid, old + adv, -np.inf)
+        logits -= logits.max(1, keepdims=True)
+        target = np.exp(logits)
+        data["target"] = (target / target.sum(1, keepdims=True)).astype(np.float32)
+        out.append(data)
+    return out
+
+
+def branch_update(model, opt, batches: list[dict], args, device) -> dict[str, float]:
+    """Cross-entropy from each point's target to the policy renormalised over its options."""
+    model.train()
+    stats = defaultdict(list)
+    for data in batches:
+        kind, P, K = data["kind"], len(data["idx"]), data["idx"].shape[1]
+        per = max(1, args.minibatch // K)
+        for _ in range(args.branch_epochs):
+            perm = np.random.permutation(P)
+            for s in range(0, P, per):
+                pts = perm[s : s + per]
+                idx = data["idx"][pts]
+                valid = torch.as_tensor(idx >= 0, device=device)
+                lp = _option_logp(model, data, idx[idx >= 0], device)
+                full = torch.full(idx.shape, -1e9, device=device, dtype=lp.dtype)
+                full = full.masked_scatter(valid, lp)
+                logq = torch.log_softmax(full, 1).masked_fill(~valid, 0.0)
+                target = torch.as_tensor(data["target"][pts], device=device)
+                ce = -(target * logq).sum(1).mean()
+                opt.zero_grad(set_to_none=True)
+                (args.branch_coef * ce).backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+                opt.step()
+                with torch.no_grad():
+                    ent = -(target * torch.log(target.clamp(min=1e-12))).sum(1).mean()
+                    stats[f"branch_{kind}/kl"].append(float(ce - ent))
+        stats[f"branch_{kind}/points"].append(P)
+    return {k: float(np.mean(v)) for k, v in stats.items()}
+
+
+def branch_settings(args) -> dict | None:
+    from .branch import parse_horizon
+
+    if args.branch_frac <= 0:
+        return None
+    return {"frac": args.branch_frac, "p_turn": args.branch_turn_p, "max_turns": args.branch_turns,
+            "preview": not args.no_branch_preview, "options": args.branch_options, "playouts": args.branch_playouts,
+            "horizon": parse_horizon(args.branch_horizon), "preview_horizon": parse_horizon(args.branch_preview_horizon)}
+
+
+def branch_log(recs: list[dict], bstats: list) -> dict:
+    """What the log row says about the branch points: how many, how long, and per option
+    (with at least 5 points) the mean advantage over the policy's own choice."""
+    if not recs and not bstats:
+        return {}
+    from .branch import advantages
+
+    adv = {k: [len(v), round(float(np.mean(v)), 4)] for k, v in sorted(advantages(recs).items()) if len(v) >= 5}
+    return {"points": len(recs), "branches": sum(st.games for st in bstats), "errors": sum(st.errors for st in bstats),
+            "seconds": round(max((st.seconds for st in bstats), default=0.0), 1), "advantage": adv}
+
+
 # ---------------------------------------------------------------- training
 class League:
     """Frozen past snapshots of the learner, each with its batcher (and, for pikapro, its seat)."""
@@ -216,15 +342,20 @@ class League:
 
 
 def sim_rollouts(args, learner_agent, league: League, teams: list[str], it: int, builtin: dict):
-    """One iteration's battles on pikapro, in this process; returns what rollouts() does, plus the sim stats."""
+    """One iteration's battles on pikapro, in this process; returns what rollouts() does, plus the sim stats
+    and the branch records and stats (empty without --branch-frac)."""
     from . import sim
+
+    from .workers import branched_play
 
     games = sim.mixed_games(parse_mix(args.mix), args.battles_per_iter, learner_agent,
                             lambda: league.sample_agent() if league.members else None, builtin)
-    results, stats = sim.play(games, teams, concurrency=args.concurrency, seed=iteration_seed(args.seed, it))
+    t0 = time.perf_counter()
+    results, stats, recs, bstats = branched_play(games, teams, concurrency=args.concurrency, seed=iteration_seed(args.seed, it),
+                                                 learner=learner_agent, branch=branch_settings(args))
     episodes = learner_agent.player.take_episodes()
     rates = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(results).items()}
-    return episodes, rates, stats.seconds, stats
+    return episodes, rates, time.perf_counter() - t0, stats, recs, [bstats] if bstats is not None else []
 
 
 def iteration_seed(seed: int, it: int, worker: int = 0) -> int:
@@ -305,6 +436,21 @@ def main(argv=None):
                     help="adapt the zero-avoiding weight to support-move usage (vgcbot/support.py): up while "
                          "usage is under 5%%, down over 15%% or when turn entropy passes 1.1, within [0.0005, 0.005]")
     ap.add_argument("--opp-coef", type=float, default=0.25, help="opponent-action prediction weight")
+    bp = ap.add_argument_group("branching (vgcbot/branch.py; pikapro only)")
+    bp.add_argument("--branch-frac", type=float, default=0.0, help="share of the learner's games to branch in (0: off)")
+    bp.add_argument("--branch-turn-p", type=float, default=0.3,
+                    help="chance to branch at a turn where a support move can be used (x0.3 when that is only Protect)")
+    bp.add_argument("--branch-turns", type=int, default=2, help="at most this many turn points per game")
+    bp.add_argument("--no-branch-preview", action="store_true", help="do not branch team previews")
+    bp.add_argument("--branch-options", type=int, default=3, help="options per point, the policy's own included")
+    bp.add_argument("--branch-playouts", type=int, default=2, help="branches per option")
+    bp.add_argument("--branch-horizon", default="2",
+                    help="score a turn's branch this many turns later with the value head ('end': play it out)")
+    bp.add_argument("--branch-preview-horizon", default="3", help="the same for team previews, from turn 0")
+    bp.add_argument("--branch-coef", type=float, default=1.0, help="weight of the branch loss")
+    bp.add_argument("--branch-temp", type=float, default=0.1, help="advantage temperature, in win probability")
+    bp.add_argument("--branch-clip", type=float, default=3.0, help="advantages clipped to this many temperatures")
+    bp.add_argument("--branch-epochs", type=int, default=1)
     ap.add_argument("--max-grad-norm", type=float, default=1.0)
     ap.add_argument("--gamma", type=float, default=1.0)
     ap.add_argument("--lam", type=float, default=0.95)
@@ -370,10 +516,13 @@ def main(argv=None):
             from .workers import RolloutWorkers
 
             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix), concurrency=args.concurrency,
-                                     device=str(pick_device(args.worker_device)), max_batch=args.max_batch)
+                                     device=str(pick_device(args.worker_device)), max_batch=args.max_batch,
+                                     branch=branch_settings(args))
         else:
             learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
     else:
+        if args.branch_frac > 0:
+            raise SystemExit("--branch-frac needs --engine pikapro (battles are forked in the engine)")
         procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
     log = open(out / "log.jsonl", "a")
     try:
@@ -381,16 +530,18 @@ def main(argv=None):
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
             extra, mean_batch, n_games = {}, None, None
+            recs, bstats = [], []
             if workers is not None:
                 seeds = [iteration_seed(args.seed, it, w) for w in range(workers.n)]
-                episodes, res, wstats, wall = workers.run(model.state_dict(), league.members, args.battles_per_iter, seeds)
+                episodes, res, wstats, wall, (recs, bstats) = workers.run(model.state_dict(), league.members,
+                                                                          args.battles_per_iter, seeds)
                 results = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(res).items()}
                 extra = {k: sum(getattr(st, a) for st in wstats) for k, a in
                          (("sim_errors", "errors"), ("sim_fallbacks", "fallbacks"), ("sim_rejected", "rejected"))}
                 mean_batch = sum(st.neural_decisions for st in wstats) / max(sum(st.forward_passes for st in wstats), 1)
                 n_games = sum(st.games for st in wstats)
             elif args.engine == "pikapro":
-                episodes, results, wall, sstats = sim_rollouts(args, learner_agent, league, teams, it, builtin)
+                episodes, results, wall, sstats, recs, bstats = sim_rollouts(args, learner_agent, league, teams, it, builtin)
                 extra = {"sim_errors": sstats.errors, "sim_fallbacks": sstats.fallbacks, "sim_rejected": sstats.rejected}
                 n_games = sstats.games
             else:
@@ -405,7 +556,10 @@ def main(argv=None):
             if args.za_adapt:
                 args.za_coef = za.coef
             t1 = time.time()
+            targets = branch_targets(model, recs, args, device) if recs else []
             stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device)
+            if targets:
+                stats.update(branch_update(model, opt, targets, args, device))
             za_used = args.za_coef
             if args.za_adapt:
                 za.update(support.get("rate"), stats.get("turn/entropy"))
@@ -425,6 +579,8 @@ def main(argv=None):
                 "za_coef": round(za_used, 6),
                 "support": support,
             }
+            if args.branch_frac > 0:
+                row["branch"] = branch_log(recs, bstats)
             save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
             if it % args.snapshot_every == 0:
                 snap = out / f"iter_{it:05d}.pt"

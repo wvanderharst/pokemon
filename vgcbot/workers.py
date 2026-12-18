@@ -10,8 +10,11 @@ episodes back; the learner trains on all of them, on the GPU if there is one.
 Workers run their network on `device` (the CPU by default; on a machine with
 a GPU, "cuda" lets them share it).
 
+With `branch` (the settings of vgcbot.branch), each worker also branches some
+of the learner's decisions after its battles and sends back the points' records.
+
     workers = RolloutWorkers(4, model, teams, mix=..., concurrency=256)
-    episodes, results, stats = workers.run(it, model.state_dict(), league, n_battles, seed)
+    episodes, results, stats, wall, branch = workers.run(model.state_dict(), league, n_battles, seeds)
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ class WorkerSetup:
     device: str
     threads: int
     max_batch: int
+    branch: dict | None = None
 
 
 def _build(setup: WorkerSetup, state):
@@ -59,6 +63,26 @@ def _half(episodes: list[dict]) -> None:
         for step in ep["steps"]:
             for k in HALF_KEYS:
                 step["obs"][k] = step["obs"][k].astype(np.float16)
+
+
+def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch: dict | None):
+    """sim.play, and with `branch` settings, the learner's branch points played out after.
+    Returns (results, sim stats, branch records, branch sim stats or None)."""
+    from . import sim
+
+    if not branch:
+        results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed)
+        return results, stats, [], None
+    from .branch import Brancher, Support, branch_round
+
+    support = Support()
+    brancher = Brancher([learner], frac=branch["frac"], p_turn=branch["p_turn"], max_turns=branch["max_turns"],
+                        preview=branch["preview"], support=support, seed=seed)
+    results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed, hook=brancher)
+    recs, bstats = branch_round(brancher.take(), k=branch["options"], playouts=branch["playouts"],
+                                horizon=branch["horizon"], preview_horizon=branch["preview_horizon"],
+                                concurrency=concurrency, support=support, seed=seed)
+    return results, stats, recs, bstats
 
 
 def _serve(conn, setup: WorkerSetup) -> None:
@@ -88,24 +112,26 @@ def _serve(conn, setup: WorkerSetup) -> None:
             np.random.seed(seed)
             torch.manual_seed(seed)
             games = sim.mixed_games(setup.mix, n_battles, learner, lambda: league[random.choice(names)] if names else None, builtin)
-            results, stats = sim.play(games, teams, concurrency=setup.concurrency, seed=seed)
+            results, stats, recs, bstats = branched_play(games, teams, concurrency=setup.concurrency, seed=seed,
+                                                         learner=learner, branch=setup.branch)
             episodes = learner.player.take_episodes()
             _half(episodes)
-            conn.send(("ok", episodes, results, stats))
+            _half([{"steps": recs}])
+            conn.send(("ok", episodes, results, stats, recs, bstats))
         except Exception as e:  # report, and stay alive for the next job
             import traceback
 
-            conn.send(("error", f"{type(e).__name__}: {e}\n{traceback.format_exc()}", None, None))
+            conn.send(("error", f"{type(e).__name__}: {e}\n{traceback.format_exc()}", None, None, None, None))
 
 
 class RolloutWorkers:
     def __init__(self, n: int, model, teams: list[str], *, mix: dict[str, float], concurrency: int,
-                 device: str = "cpu", threads: int | None = None, max_batch: int = 512):
+                 device: str = "cpu", threads: int | None = None, max_batch: int = 512, branch: dict | None = None):
         if n < 1:
             raise ValueError("need at least one worker")
         threads = threads or max(1, (os.cpu_count() or 1) // n)
         setup = WorkerSetup(model.cfg.to_dict(), dict(model.vocab_sizes), list(teams), dict(mix), concurrency,
-                            device, threads, max_batch)
+                            device, threads, max_batch, dict(branch) if branch else None)
         ctx = mp.get_context("spawn")
         self.conns, self.procs = [], []
         for _ in range(n):
@@ -124,7 +150,9 @@ class RolloutWorkers:
         """Plays `n_battles` split over the workers (worker w with seed seeds[w]).
 
         `league_members`: (name, batcher) pairs; a worker is sent a member's
-        weights once. Returns (episodes, results, per-worker stats, wall seconds).
+        weights once. Returns (episodes, results, per-worker stats, wall seconds,
+        branch) where branch is (records, per-worker branch stats), empty without
+        branching.
         """
         t0 = time.perf_counter()
         state = {k: v.detach().to("cpu") for k, v in state_dict.items()}
@@ -139,18 +167,22 @@ class RolloutWorkers:
             self.sent[w] = set(names)
             conn.send((seeds[w], share[w], state, set(names), new))
         episodes, results, stats = [], [], []
+        recs, bstats = [], []
         errors = []
         for conn in self.conns:
-            status, eps, res, st = conn.recv()
+            status, eps, res, st, rc, bst = conn.recv()
             if status != "ok":
                 errors.append(eps)
                 continue
             episodes += eps
             results += res
             stats.append(st)
+            recs += rc
+            if bst is not None:
+                bstats.append(bst)
         if errors:
             raise RuntimeError("rollout worker failed:\n" + "\n".join(errors))
-        return episodes, results, stats, time.perf_counter() - t0
+        return episodes, results, stats, time.perf_counter() - t0, (recs, bstats)
 
     def close(self) -> None:
         for conn in self.conns:
