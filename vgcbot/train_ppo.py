@@ -470,6 +470,9 @@ def main(argv=None):
     ap.add_argument("--concurrency", type=int, default=512, help="pikapro: battles at once (per worker)")
     ap.add_argument("--workers", type=int, default=0, help="pikapro: rollout processes (0: play in this process)")
     ap.add_argument("--worker-device", default="cpu", help="where the workers run the network (cpu, or cuda to share the GPU)")
+    ap.add_argument("--remote-inference", action="store_true",
+                    help="workers: the network's games are played in this process, on its device (the GPU), "
+                         "batched across workers; the workers' own copies run only search")
     ap.add_argument("--ports", type=int, nargs="+", default=[8000], help="showdown: local server ports")
     ap.add_argument("--showdown-dir", default=default_showdown_dir())
     ap.add_argument("--pairs", type=int, default=16, help="showdown: player pairs")
@@ -613,7 +616,7 @@ def main(argv=None):
 
             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix), concurrency=args.concurrency,
                                      device=str(pick_device(args.worker_device)), max_batch=args.max_batch,
-                                     branch=branch_settings(args, start))
+                                     branch=branch_settings(args, start), remote=args.remote_inference)
         else:
             learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
     else:
@@ -632,19 +635,26 @@ def main(argv=None):
                 workers.close()
                 workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
                                          concurrency=args.concurrency, device=str(pick_device(args.worker_device)),
-                                         max_batch=args.max_batch, branch=branch_settings(args, it))
+                                         max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference)
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
             extra, mean_batch, n_games = {}, None, None
             recs, bstats = [], []
             if workers is not None:
                 seeds = [iteration_seed(args.seed, it, w) for w in range(workers.n)]
-                episodes, res, wstats, wall, (recs, bstats) = workers.run(model.state_dict(), league.members,
-                                                                          args.battles_per_iter, seeds)
+                served0 = dict(workers.served)
+                episodes, res, wstats, wall, (recs, bstats) = workers.run(
+                    model.state_dict(), league.members, args.battles_per_iter, seeds,
+                    serve={"learner": learner, **dict(league.members)} if args.remote_inference else None)
                 results = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(res).items()}
                 extra = {k: sum(getattr(st, a) for st in wstats) for k, a in
                          (("sim_errors", "errors"), ("sim_fallbacks", "fallbacks"), ("sim_rejected", "rejected"))}
                 mean_batch = sum(st.neural_decisions for st in wstats) / max(sum(st.forward_passes for st in wstats), 1)
+                if args.remote_inference:
+                    d = {k: workers.served[k] - served0[k] for k in served0}
+                    mean_batch = d["rows"] / max(d["passes"], 1)
+                    extra["inference"] = {"passes": d["passes"], "requests": d["requests"], "rows": d["rows"],
+                                          "seconds": round(d["seconds"], 1)}
                 n_games = sum(st.games for st in wstats)
             elif args.engine == "pikapro":
                 episodes, results, wall, sstats, recs, bstats = sim_rollouts(args, learner_agent, league, teams, it, builtin)
@@ -711,7 +721,7 @@ def main(argv=None):
                             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
                                                      concurrency=args.concurrency,
                                                      device=str(pick_device(args.worker_device)),
-                                                     max_batch=args.max_batch, branch=branch_settings(args, it))
+                                                     max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference)
                 elif it % args.heuristic_check_every == 0:
                     row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it,
                                                              search=not args.no_search_check, mode=args.search_mode,

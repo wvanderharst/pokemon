@@ -112,6 +112,33 @@ def test_rollout_workers_match_the_in_process_format():
     assert not any(p.is_alive() for p in workers.procs)
 
 
+def test_remote_inference_plays_the_same_way():
+    """Workers whose network games are played by the calling process (the inference
+    server): the same episodes and results as local workers give, and a network the
+    server does not know fails the job instead of hanging it."""
+    from vgcbot.workers import RolloutWorkers
+
+    torch.manual_seed(0)
+    model = build_model(ModelConfig.small())
+    past = build_model(ModelConfig.small())
+    workers = RolloutWorkers(2, model, load_pool()[:20], mix={"self": 0.5, "past": 0.25, "heuristic": 0.25},
+                             concurrency=8, remote=True)
+    try:
+        league = [("past", InferenceBatcher(past))]
+        serve = {"learner": InferenceBatcher(model), "past": league[0][1]}
+        episodes, results, stats, wall, _ = workers.run(model.state_dict(), league, 10, [0, 1], serve=serve)
+        assert len(results) == 10 and all(r.error is None for r in results)
+        assert len(episodes) >= 10 and workers.served["rows"] > 0
+        assert workers.served["requests"] >= workers.served["passes"] > 0
+        step = next(s for e in episodes for s in e["steps"] if s["kind"] == "turn")
+        assert step["obs"]["mon_x"].dtype == np.float16 and step["value"] is not None
+        with pytest.raises(RuntimeError, match="no network"):
+            workers.run(model.state_dict(), league, 4, [2, 3], serve={"past": league[0][1]})
+    finally:
+        workers.close()
+    assert not any(p.is_alive() for p in workers.procs)
+
+
 def _weights(path):
     return torch.load(path, weights_only=False)["state_dict"]
 

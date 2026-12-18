@@ -44,6 +44,7 @@ class WorkerSetup:
     threads: int
     max_batch: int
     branch: dict | None = None
+    remote: bool = False  # the network's games ask the learner's process (its GPU) for actions
 
 
 def _build(setup: WorkerSetup, state):
@@ -55,6 +56,47 @@ def _build(setup: WorkerSetup, state):
     for p in model.parameters():
         p.requires_grad_(False)
     return model
+
+
+class RemoteBatcher:
+    """A worker's batcher whose forward passes for playing (act_batch, preview_batch,
+    value_batch) run in the learner's process, on its device, batched with every other
+    worker's: see RolloutWorkers' inference server. Everything else (the model itself,
+    which search reads directly, greedy copies) is the worker's local `batcher`."""
+
+    def __init__(self, conn, key: str, batcher):
+        self._conn, self._key, self._local = conn, key, batcher
+
+    def __getattr__(self, name):
+        return getattr(self._local, name)
+
+    def _ask(self, kind: str, obs_list: list[dict]) -> list:
+        if not obs_list:
+            return []
+        from .encoder import collate
+
+        batch = collate(obs_list)
+        for k in HALF_KEYS:
+            if k in batch:
+                batch[k] = batch[k].astype(np.float16)
+        self._conn.send(("infer", self._key, kind, batch))
+        status, rows = self._conn.recv()
+        if status != "rows":
+            raise RuntimeError(f"inference server: {rows}")
+        st = self._local.stats
+        st.forward_passes += 1
+        if kind != "value":
+            st.decisions += len(obs_list)
+        return rows
+
+    def act_batch(self, obs_list):
+        return self._ask("turn", obs_list)
+
+    def preview_batch(self, obs_list):
+        return self._ask("preview", obs_list)
+
+    def value_batch(self, obs_list):
+        return self._ask("value", obs_list)
 
 
 def _half(episodes: list[dict]) -> None:
@@ -122,7 +164,12 @@ def _serve(conn, setup: WorkerSetup) -> None:
     from .batcher import InferenceBatcher
 
     model = _build(setup, None)
-    learner = sim.make_agent("neural", InferenceBatcher(model, max_batch=setup.max_batch), record=True, name="learner")
+
+    def batcher(m, key):
+        local = InferenceBatcher(m, max_batch=setup.max_batch)
+        return RemoteBatcher(conn, key, local) if setup.remote else local
+
+    learner = sim.make_agent("neural", batcher(model, "learner"), record=True, name="learner")
     league: dict[str, sim.Agent] = {}
     builtin: dict[str, sim.Agent] = {}
     teams = sim.usable_teams(setup.teams)
@@ -137,7 +184,7 @@ def _serve(conn, setup: WorkerSetup) -> None:
                 if name not in members:
                     del league[name]
             for name, sd in new_states.items():
-                league[name] = sim.make_agent("neural", InferenceBatcher(_build(setup, sd), max_batch=setup.max_batch), name=name)
+                league[name] = sim.make_agent("neural", batcher(_build(setup, sd), name), name=name)
             names = list(league)
             random.seed(seed)
             np.random.seed(seed)
@@ -157,12 +204,18 @@ def _serve(conn, setup: WorkerSetup) -> None:
 
 class RolloutWorkers:
     def __init__(self, n: int, model, teams: list[str], *, mix: dict[str, float], concurrency: int,
-                 device: str = "cpu", threads: int | None = None, max_batch: int = 512, branch: dict | None = None):
+                 device: str = "cpu", threads: int | None = None, max_batch: int = 512, branch: dict | None = None,
+                 remote: bool = False):
+        """remote: the workers' network games are played by the learner's process, on its
+        device, batched across workers (pass `serve` to run()); the workers keep a local
+        copy only for search."""
         if n < 1:
             raise ValueError("need at least one worker")
         threads = threads or max(1, (os.cpu_count() or 1) // n)
         setup = WorkerSetup(model.cfg.to_dict(), dict(model.vocab_sizes), list(teams), dict(mix), concurrency,
-                            device, threads, max_batch, dict(branch) if branch else None)
+                            device, threads, max_batch, dict(branch) if branch else None, remote)
+        self.remote = remote
+        self.served = {"requests": 0, "passes": 0, "rows": 0, "seconds": 0.0}
         ctx = mp.get_context("spawn")
         self.conns, self.procs = [], []
         for _ in range(n):
@@ -177,11 +230,13 @@ class RolloutWorkers:
     def n(self) -> int:
         return len(self.conns)
 
-    def run(self, state_dict, league_members: list[tuple[str, object]], n_battles: int, seeds: list[int]):
+    def run(self, state_dict, league_members: list[tuple[str, object]], n_battles: int, seeds: list[int],
+            serve: dict | None = None):
         """Plays `n_battles` split over the workers (worker w with seed seeds[w]).
 
         `league_members`: (name, batcher) pairs; a worker is sent a member's
-        weights once. Returns (episodes, results, per-worker stats, wall seconds,
+        weights once. With remote workers, `serve` ({"learner": batcher, name: batcher})
+        answers their forward passes meanwhile. Returns (episodes, results, per-worker stats, wall seconds,
         branch) where branch is (records, per-worker branch stats), empty without
         branching.
         """
@@ -200,8 +255,7 @@ class RolloutWorkers:
         episodes, results, stats = [], [], []
         recs, bstats = [], []
         errors = []
-        for conn in self.conns:
-            status, eps, res, st, rc, bst = conn.recv()
+        for status, eps, res, st, rc, bst in self._collect(serve):
             if status != "ok":
                 errors.append(eps)
                 continue
@@ -214,6 +268,50 @@ class RolloutWorkers:
         if errors:
             raise RuntimeError("rollout worker failed:\n" + "\n".join(errors))
         return episodes, results, stats, time.perf_counter() - t0, (recs, bstats)
+
+    def _collect(self, serve: dict | None) -> list[tuple]:
+        """Each worker's final message, in worker order. Meanwhile, the inference server:
+        every forward pass a worker asks for, batched with what the others asked at the
+        same time (same network, same kind) into one pass on the server's device."""
+        from multiprocessing.connection import wait
+
+        final: dict[int, tuple] = {}
+        index = {id(c): w for w, c in enumerate(self.conns)}
+        while len(final) < self.n:
+            ready = wait([c for w, c in enumerate(self.conns) if w not in final])
+            asks: dict[tuple[str, str], list] = {}
+            for conn in ready:
+                msg = conn.recv()
+                if msg[0] == "infer":
+                    asks.setdefault((msg[1], msg[2]), []).append((conn, msg[3]))
+                else:
+                    final[index[id(conn)]] = msg
+            if asks:
+                self._serve_batch(asks, serve)
+        return [final[w] for w in range(self.n)]
+
+    def _serve_batch(self, asks: dict, serve: dict | None) -> None:
+        t0 = time.perf_counter()
+        for (key, kind), items in asks.items():
+            try:
+                if serve is None or key not in serve:
+                    raise KeyError(f"no network {key!r} to serve")
+                b = serve[key]
+                batch = {k: np.concatenate([x[k] for _, x in items]) for k in items[0][1]}
+                passes = b.stats.forward_passes
+                rows = b.run_arrays(kind, batch)
+                self.served["passes"] += b.stats.forward_passes - passes
+                self.served["rows"] += len(rows)
+                at = 0
+                for conn, x in items:
+                    n = len(next(iter(x.values())))
+                    conn.send(("rows", rows[at : at + n]))
+                    at += n
+            except Exception as e:  # tell the workers; they raise and report the job failed
+                for conn, _ in items:
+                    conn.send(("error", f"{type(e).__name__}: {e}"))
+            self.served["requests"] += len(items)
+        self.served["seconds"] += time.perf_counter() - t0
 
     def close(self) -> None:
         for conn in self.conns:

@@ -9,7 +9,7 @@ index cc77b87..f1d72e8 100644
 +#[cfg(feature = "python")]
 +mod vgcbot_obs;
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
-index 7e75729..ab276b8 100644
+index 7e75729..2ab3dc6 100644
 --- a/crates/pikapro-py/src/python.rs
 +++ b/crates/pikapro-py/src/python.rs
 @@ -1261,6 +1261,21 @@ impl PyBattle {
@@ -34,7 +34,7 @@ index 7e75729..ab276b8 100644
      /// Parses a Showdown choice string against the current request.
      fn parse_choice(&self, side: &Bound<'_, PyAny>, choice: &str) -> PyResult<PyChoice> {
          let side = side_arg(side)?;
-@@ -1302,6 +1317,26 @@ impl PyBattle {
+@@ -1302,6 +1317,45 @@ impl PyBattle {
          PyBattle { game: self.game.clone() }
      }
  
@@ -49,6 +49,25 @@ index 7e75729..ab276b8 100644
 +        Ok(self.game.battle.respec(side, id, evs, nature))
 +    }
 +
++    /// Puts the set registered as Pokémon `id` of `side` (its index in the team
++    /// sheet) in place of benched Pokémon `out`, which has not been on the field.
++    /// For a search's copy of a battle; false if it cannot (see Battle::swap_member).
++    fn swap_member(&mut self, side: &Bound<'_, PyAny>, out: u8, id: u8) -> PyResult<bool> {
++        let side = side_arg(side)?;
++        let sheets = self.game.sheets.clone();
++        let Some(set) = sheets[side.index()].team.sets.get(id as usize) else {
++            return Err(PyValueError::new_err(format!("no Pokémon {id} on the team sheet")));
++        };
++        Ok(self.game.battle.swap_member(side, out, set, id))
++    }
++
++    /// The species on `side`'s team sheet, by stable id (its index in the sheet).
++    fn sheet_species(&self, side: &Bound<'_, PyAny>) -> PyResult<Vec<&'static str>> {
++        let side = side_arg(side)?;
++        let dex = self.game.battle.format().dex;
++        Ok(self.game.sheets[side.index()].team.sets.iter().map(|s| dex.species(s.species).name).collect())
++    }
++
 +    /// A search's control over chance in this copy: median damage rolls, no
 +    /// random critical hits, every move hits, no secondary effect below 100%;
 +    /// `outcome[side][id]` 1 makes the damage dealt to that Pokémon knock it
@@ -61,7 +80,7 @@ index 7e75729..ab276b8 100644
      fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyBattle {
          self.__copy__()
      }
-@@ -2234,6 +2269,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -2234,6 +2288,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_class::<PyChoice>()?;
      m.add_class::<PyActionSpace>()?;
      m.add_class::<PyBattle>()?;
@@ -120,7 +139,7 @@ index 4695f12..fb69509 100644
              mon.ability = AbilityState::Known(a);
          }
 diff --git a/crates/pikapro/src/battle.rs b/crates/pikapro/src/battle.rs
-index ee52c2c..35bf5e7 100644
+index ee52c2c..73d7a1e 100644
 --- a/crates/pikapro/src/battle.rs
 +++ b/crates/pikapro/src/battle.rs
 @@ -89,6 +89,18 @@ pub enum Progress {
@@ -159,7 +178,7 @@ index ee52c2c..35bf5e7 100644
              format,
          };
          // Showdown builds p1's Pokémon, then p2's (`setPlayer`), drawing a
-@@ -269,6 +284,40 @@ impl Battle {
+@@ -269,6 +284,66 @@ impl Battle {
          &self.state
      }
  
@@ -197,10 +216,36 @@ index ee52c2c..35bf5e7 100644
 +        true
 +    }
 +
++    /// Puts `set`, built as the battle would have built it with stable id `id`,
++    /// in place of the Pokémon with stable id `out` of `side`: one on the bench
++    /// that has not been on the field, so the other player cannot tell them
++    /// apart. For a search's copy of a battle, so that which Pokémon the
++    /// opponent brought and has not shown is a guess, not the real battle's.
++    /// Returns false (changing nothing) when `out` is not on the team, is or
++    /// was active (it moved, took damage or changed), or `id` is already on it.
++    pub fn swap_member(&mut self, side: SideId, out: u8, set: &PokemonSet, id: u8) -> bool {
++        let s = self.state.side(side);
++        if s.team.iter().any(|m| m.id == id) {
++            return false;
++        }
++        let Some(pos) = s.position_of(out) else { return false };
++        let old = &s.team[pos];
++        if s.is_active(pos as u8) || old.hp != old.max_hp() || old.active_turns != 0 || old.last_move.is_some() {
++            return false;
++        }
++        let mut mon = PokemonState::default();
++        build_pokemon(&mut mon, &self.format, set, id, &mut self.rng);
++        self.state.side_mut(side).team[pos] = mon;
++        self.masks_cached = resolve::events::Cached::No;
++        self.conditions_changed();
++        self.refresh_legal();
++        true
++    }
++
      /// The seed of the battle's current random stream: the one it was
      /// created with ([`BattleOptions::seed`]) or, for a [`Battle::fork`],
      /// the fork's. Replaying a battle takes its format, teams, choices and
-@@ -470,6 +519,7 @@ impl Battle {
+@@ -470,6 +545,7 @@ impl Battle {
              handler_calls,
              fresh_speeds,
              legal,
@@ -208,7 +253,7 @@ index ee52c2c..35bf5e7 100644
          } = self;
          Battle {
              format: format.clone(),
-@@ -496,9 +546,18 @@ impl Battle {
+@@ -496,9 +572,18 @@ impl Battle {
              handler_calls: *handler_calls,
              fresh_speeds: *fresh_speeds,
              legal: *legal,

@@ -222,3 +222,33 @@ def test_last_move_and_status_turns_follow_the_engine(teams):
     assert stats.errors == 0
     assert total > 50 and agree >= 0.9 * total, (agree, total)
     assert flagged > 0 and sleep + toxic >= 0  # sleep and toxic are rare with these teams
+
+
+def test_copies_guess_what_the_opponent_brought_and_has_not_shown():
+    """A search's copy keeps every opponent Pokémon the searching side has seen and
+    replaces the unseen back ones by guesses from the opponent's team sheet."""
+    teams = sim.usable_teams(load_pool("data/teams_tournament.packed")[:200])
+    h = sim.make_agent("heuristic")
+    res = {"hidden": 0, "changed": 0, "bad": 0}
+
+    class Hook:
+        def __call__(self, i, m):
+            if m.b.turn < 2 or m.b.over or m.b.request_kind(0) == "team_preview":
+                return
+            real = {x.id: B.base_species(x.species) for x in _team(m.b, 1)}
+            seen = sim.seen_species(m, 0)
+            sheet = {B.base_species(x) for x in m.b.sheet_species(1)}
+            for seed in range(2):
+                now = {x.id: B.base_species(x.species) for x in _team(m.fork(seed=seed, respec_for=0).b, 1)}
+                res["bad"] += sum(now.get(k) != sp for k, sp in real.items() if sp in seen)
+                new = set(now.values()) - set(real.values())
+                res["bad"] += len(new & seen) + len(set(now.values()) - sheet)
+                res["changed"] += len(new)
+                res["hidden"] += sum(sp not in seen for sp in real.values())
+
+        def after(self):
+            pass
+
+    _, stats = sim.play([sim.Game(h, h, "h") for _ in range(8)], teams, concurrency=8, seed=5, fast=True, hook=Hook())
+    assert stats.errors == 0 and res["bad"] == 0
+    assert res["hidden"] > 20 and res["changed"] > res["hidden"] // 5, res

@@ -95,36 +95,39 @@ class InferenceBatcher:
     def act_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[tuple[int, int, float, float]]:
         """(a1, a2, log-prob, win probability) for each observation, in one forward pass
         per `max_batch` of them."""
-        if len(obs_list) > self.max_batch:
-            return [r for s in range(0, len(obs_list), self.max_batch) for r in self.act_batch(obs_list[s : s + self.max_batch])]
-        with torch.inference_mode(), self._autocast():
-            obs = to_torch(collate(obs_list), self.device)
-            a1, a2, logp, v = act(self.model, obs, self.greedy, self.temperature)
-        self.stats.forward_passes += 1
-        self.stats.decisions += len(obs_list)
-        return list(zip(a1.tolist(), a2.tolist(), logp.float().tolist(), v.float().tolist()))
+        return self.run_arrays("turn", collate(obs_list)) if obs_list else []
 
     def preview_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[tuple[list[int], float, float]]:
         """(picks, log-prob, win probability) for each team-preview observation."""
-        if len(obs_list) > self.max_batch:
-            return [r for s in range(0, len(obs_list), self.max_batch) for r in self.preview_batch(obs_list[s : s + self.max_batch])]
-        with torch.inference_mode(), self._autocast():
-            obs = to_torch(collate(obs_list), self.device)
-            picks, logp, v = preview_act(self.model, obs, self.greedy, self.temperature)
-        self.stats.forward_passes += 1
-        self.stats.decisions += len(obs_list)
-        return list(zip(picks.tolist(), logp.float().tolist(), v.float().tolist()))
+        return self.run_arrays("preview", collate(obs_list)) if obs_list else []
 
     def value_batch(self, obs_list: list[dict[str, np.ndarray]]) -> list[float]:
         """The network's win probability for each observation (no action is chosen)."""
-        if len(obs_list) > self.max_batch:
-            return [r for s in range(0, len(obs_list), self.max_batch) for r in self.value_batch(obs_list[s : s + self.max_batch])]
+        return self.run_arrays("value", collate(obs_list)) if obs_list else []
+
+    def run_arrays(self, kind: str, batch: dict[str, np.ndarray]) -> list:
+        """act_batch ("turn"), preview_batch ("preview") or value_batch ("value") on
+        observations already stacked into arrays (vgcbot.workers' inference server
+        gets them so), one forward pass per `max_batch` rows."""
+        n = len(next(iter(batch.values())))
+        if n > self.max_batch:
+            out = []
+            for s in range(0, n, self.max_batch):
+                out += self.run_arrays(kind, {k: v[s : s + self.max_batch] for k, v in batch.items()})
+            return out
         with torch.inference_mode(), self._autocast():
-            obs = to_torch(collate(obs_list), self.device)
+            obs = to_torch(batch, self.device)
+            self.stats.forward_passes += 1
+            if kind == "turn":
+                a1, a2, logp, v = act(self.model, obs, self.greedy, self.temperature)
+                self.stats.decisions += n
+                return list(zip(a1.tolist(), a2.tolist(), logp.float().tolist(), v.float().tolist()))
+            if kind == "preview":
+                picks, logp, v = preview_act(self.model, obs, self.greedy, self.temperature)
+                self.stats.decisions += n
+                return list(zip(picks.tolist(), logp.float().tolist(), v.float().tolist()))
             h, _ = self.model.encode(obs)
-            v = self.model.value(h)
-        self.stats.forward_passes += 1
-        return v.float().tolist()
+            return self.model.value(h).float().tolist()
 
     def _flush(self) -> None:
         if self._handle is not None:

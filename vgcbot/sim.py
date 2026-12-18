@@ -190,7 +190,7 @@ class _Match:
         return self.error is not None or self.b.over
 
     def fork(self, agents: list[Agent] | None = None, seed: int | None = None, stats: SimStats | None = None,
-             respec_for: int | None = None) -> "_Match":
+             respec_for: int | None = None, back: bool = True) -> "_Match":
         """A copy of this battle that goes on separately: the engine forked (with `seed`,
         its own future randomness; without, the same future) and both clients' poke-env
         battles copied. `agents` (per side) play the copy; by default the same ones.
@@ -198,6 +198,8 @@ class _Match:
         respec_for: the side searching in the copy. Its opponent's stat spreads (which
         it cannot see) are drawn from its belief (vgcbot.belief) instead of kept, so a
         search scores its options without knowing them (see respec_opponents).
+        back: with respec_for, also guess the opponent's unseen back Pokémon
+        (guess_back); False keeps this battle's, e.g. one guess for a whole search tree.
 
         Fork between rounds (no choice submitted yet this round) so every side that has
         to decide still can."""
@@ -212,7 +214,7 @@ class _Match:
         new.trackers = {k: t.copy() for k, t in self.trackers.items()}
         new.tag = f"{self.tag}-fork{next(_FORKS)}"
         if respec_for is not None:
-            respec_opponents(new, respec_for, seed)
+            respec_opponents(new, respec_for, seed, back=back)
         new.feeders = []
         for s, f in enumerate(self.feeders):
             if f is None:
@@ -360,16 +362,59 @@ def belief_of(m: "_Match", side: int):
     return engine_tracker(m.trackers, m.b, side) if f is None else tracker_for(f.battle)
 
 
-def respec_opponents(m: "_Match", side: int, seed: int | None = None) -> None:
-    """Gives every Pokémon of `side`'s opponent in `m` (a copy) a stat spread and nature
-    drawn from what `side` still thinks possible for it. The engine keeps HP fractions, so all `side`
-    sees stays the same; what it cannot see is now a guess, as in the real battle."""
+def seen_species(m: "_Match", side: int) -> set[str]:
+    """The base species of the opponent's Pokémon that `side` has seen on the field."""
+    from .belief import base_species
+
+    tag = ROLES[1 - side]
+    out = set()
+    for line in m.b.log(ROLES[side], 0):
+        p = line.split("|")
+        if len(p) > 3 and p[1] in ("switch", "drag", "replace", "detailschange") and p[2].startswith(tag):
+            out.add(base_species(p[3].split(",")[0].strip()))
+    return out
+
+
+def guess_back(m: "_Match", side: int, rng: np.random.Generator) -> int:
+    """In `m` (a copy), puts in place of the opponent's brought Pokémon that `side` has
+    not seen yet a guess: as many drawn from the opponent's team sheet among those not
+    seen, so which ones they brought is no longer the real battle's. Returns how many
+    changed."""
+    from .belief import base_species
+
+    if not hasattr(m.b, "swap_member"):
+        return 0  # an engine built before swap_member: the copy keeps the real back
+    opp = 1 - side
+    sheet = [base_species(x) for x in m.b.sheet_species(opp)]
+    seen = seen_species(m, side)
+    team = m.b.state().sides[opp].team
+    hidden = [mon.id for mon in team if base_species(mon.species) not in seen and mon.hp > 0]
+    pool = [i for i, sp in enumerate(sheet) if sp not in seen]
+    if not hidden or len(pool) <= len(hidden):
+        return 0
+    pick = set(int(x) for x in rng.choice(pool, size=len(hidden), replace=False))
+    outs = [i for i in hidden if i not in pick]
+    ins = [i for i in sorted(pick) if i not in hidden]
+    changed = 0
+    for out, new in zip(outs, ins):
+        changed += bool(m.b.swap_member(opp, out, new))
+    return changed
+
+
+def respec_opponents(m: "_Match", side: int, seed: int | None = None, back: bool = True) -> None:
+    """Hides from a copy what `side` cannot see of its opponent: which Pokémon they
+    brought and have not shown (guess_back), and every Pokémon's stat spread and
+    nature, drawn from what `side` still thinks possible for it. The engine keeps HP
+    fractions, so all `side` sees stays the same; what it cannot see is now a guess,
+    as in the real battle."""
     from .belief import base_species
 
     if not hasattr(m.b, "respec"):
         return  # an engine built before respec: the copy keeps the real spreads
-    belief = belief_of(m, side)
     rng = np.random.default_rng(seed)
+    if back:  # off for a copy of a copy whose back line is already a guess (MCTS's tree)
+        guess_back(m, side, rng)
+    belief = belief_of(m, side)
     opp = 1 - side
     for mon in m.b.state().sides[opp].team:
         sp, nature = belief.sample(base_species(mon.species), rng)

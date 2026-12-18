@@ -157,6 +157,7 @@ class Lookahead:
         self._models: dict[int, Agent] = {}
         self._todo: list[tuple[_Match, int, Point]] = []
         self.decisions = self.changed = 0
+        self.copies = self.copy_errors = 0  # playout copies, and those that failed
         self.log: list = []  # (observation, network's choice, search's choice)
 
     def _sampler(self, agent: Agent) -> Agent:
@@ -195,8 +196,11 @@ class Lookahead:
                 p.options = [Option("greedy" if j == 0 else f"c{j}", a1=a, a2=b) for j, (a, b) in enumerate(cands)]
                 p.values = [[] for _ in p.options]
                 points.append((m, s, p))
-        run_points([p for _, _, p in points if len(p.options) > 1], playouts=self.playouts, horizon=self.horizon,
-                   preview_horizon=None, concurrency=self.concurrency, seed=self.rng.randrange(2**31))
+        st = run_points([p for _, _, p in points if len(p.options) > 1], playouts=self.playouts,
+                        horizon=self.horizon, preview_horizon=None, concurrency=self.concurrency,
+                        seed=self.rng.randrange(2**31))
+        self.copies += st.games
+        self.copy_errors += st.errors
         for m, s, p in points:
             if not p.options:
                 continue
@@ -275,7 +279,8 @@ class MCTS:
             if b.teampreview or any(b.force_switch):
                 continue
             me = self._sampler(ag)
-            self._todo.append((m, s, m.fork([me, me])))
+            # one guess of the opponent's back line for the whole tree: its nodes hold their actions
+            self._todo.append((m, s, m.fork([me, me], respec_for=s)))
 
     # -- the tree ----------------------------------------------------------
     def _new_nodes(self, items: list[tuple[_Match, int]]) -> list[_Node]:
@@ -379,7 +384,8 @@ class MCTS:
                 if roots[r].sides[s] is None or len(roots[r].sides[s].cands) < 2:
                     continue
                 try:
-                    active.append(_Sim(r, snap.fork(seed=self.rng.randrange(2**31), respec_for=todo[r][1]), roots[r]))
+                    active.append(_Sim(r, snap.fork(seed=self.rng.randrange(2**31), respec_for=todo[r][1],
+                                                    back=False), roots[r]))
                 except Exception:
                     self.errors += 1
             while active:
@@ -441,7 +447,7 @@ def main(argv=None):
     ap.add_argument("--c-puct", type=float, default=1.0, help="mcts: exploration weight")
     ap.add_argument("--candidates", type=int, default=4)
     ap.add_argument("--playouts", type=int, default=4)
-    ap.add_argument("--horizon", type=int, default=1)
+    ap.add_argument("--horizon", type=int, default=1, help="turns a playout goes on (0: to the end)")
     ap.add_argument("--margin", type=float, default=0.0)
     ap.add_argument("--teams", default=None)
     ap.add_argument("--teams-split", choices=["holdout", "train", "all"], default="holdout")
@@ -467,7 +473,7 @@ def main(argv=None):
     elif args.mode == "mcts":
         look = MCTS([a], simulations=args.simulations, candidates=args.candidates, c_puct=args.c_puct, seed=args.seed)
     else:
-        look = Lookahead([a], candidates=args.candidates, playouts=args.playouts, horizon=args.horizon,
+        look = Lookahead([a], candidates=args.candidates, playouts=args.playouts, horizon=args.horizon or None,
                          margin=args.margin, concurrency=256, seed=args.seed)
     results, stats = sim.play([sim.Game(a, b, "lookahead") for _ in range(args.games)], teams,
                               concurrency=args.concurrency, seed=args.seed, hook=look)
@@ -482,7 +488,8 @@ def main(argv=None):
                  "copies": look.copies,
                  "copies_per_decision": round(look.copies / max(look.decisions, 1), 1)}
     else:
-        extra = {"horizon": args.horizon, "playouts": args.playouts}
+        extra = {"horizon": args.horizon, "playouts": args.playouts, "copies": look.copies,
+                 "copy_errors": look.copy_errors}
     print(json.dumps({"a": f"{args.a} +{args.mode}", "b": args.b or args.a, "games": len(ok), "score_rate": round(p, 4),
                       "ci95": [round(lo, 4), round(hi, 4)], "searched": look.decisions, "changed": look.changed,
                       "seconds": round(stats.seconds, 1), "errors": stats.errors, **extra}, indent=1))

@@ -281,6 +281,12 @@ processes (about one per two cores), each playing `--concurrency` battles at onc
 workers run their copy of the network on the CPU by default; `--worker-device cuda`
 puts it on the GPU too (each worker has its own CUDA context).
 
+`--remote-inference` is the better use of a small GPU: the workers send every forward
+pass of their games to the learner's process (idle while they play), which batches all
+workers' requests together and runs them on its GPU, with one CUDA context. The workers
+keep a CPU copy of the network only for search. The log row's `inference` gives the
+passes, requests and rows served, and `mean_batch` becomes the GPU's batch size.
+
 ```bash
 # e.g. a 16-core machine with one GPU
 python -m vgcbot.train_bc --model base --games 40000 --epochs 10 --batch 1024 --out runs/bc
@@ -618,8 +624,11 @@ a stat narrows, about a third of its options are gone.
 Search no longer peeks either: every copy of a battle a search plays out (one-turn
 search, branching, MCTS) first gives the opponent's Pokémon a spread and nature drawn
 from what the searching side still thinks possible (pikapro's `Battle.respec`, added by
-`rust/pikapro-py.patch`), keeping their HP fractions. What the opponent's Pokémon,
-moves and items are, the copy still knows.
+`rust/pikapro-py.patch`), keeping their HP fractions. It also guesses which of
+the opponent's six they brought: each back Pokémon the searching side has not seen yet
+is replaced by one drawn from the team sheet's unseen ones (`Battle.swap_member`,
+`sim.guess_back`), so a copy can no longer switch in their real back line before it is
+revealed. Moves, items and abilities stay as they are: they are on the open team sheet.
 
 A checkpoint saved before these inputs loads with zero weights on them and plays as it
 did. Computing them costs a few milliseconds a decision on one core.
