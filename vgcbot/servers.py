@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import socket
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -34,10 +35,37 @@ def _port_open(port: int, host: str = "localhost") -> bool:
         return s.connect_ex((host, port)) == 0
 
 
+CHAT_MARK = "// vgcbot: lets a player post in its own battle"
+CHAT_COMMAND = CHAT_MARK + """ on this local server, where guests cannot
+// chat in battles. vgcbot.play's bot posts both players' win chances with it.
+exports.commands = Object.assign(exports.commands || {}, {
+	vgcbotsay(target, room, user) {
+		if (!room || !room.battle || !room.battle.playerTable[user.id]) return;
+		room.add(`|c|${user.getIdentity(room)}|${target.slice(0, 300)}`).update();
+	},
+});
+"""
+
+
+def ensure_local_config(showdown_dir: str | Path) -> None:
+    """Adds the /vgcbotsay command to the local server's config/config.js (once)."""
+    cfg = Path(showdown_dir) / "config" / "config.js"
+    if not cfg.exists():
+        example = cfg.with_name("config-example.js")
+        if not example.exists():
+            return
+        shutil.copy(example, cfg)
+    text = cfg.read_text()
+    if CHAT_MARK not in text:
+        cfg.write_text(text.rstrip("\n") + "\n\n" + CHAT_COMMAND)
+
+
 def start_local_servers(showdown_dir: str | Path, ports: list[int], log_dir: str | Path | None = None) -> list[subprocess.Popen]:
     """Starts a Showdown server on every port that is not already serving."""
     showdown_dir = Path(showdown_dir)
     procs = []
+    if any(not _port_open(port) for port in ports):
+        ensure_local_config(showdown_dir)
     for port in ports:
         if _port_open(port):
             continue

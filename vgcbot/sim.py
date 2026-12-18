@@ -165,6 +165,7 @@ class _Match:
         self.retries = [0, 0]
         self.resolved = False
         self.error: str | None = None
+        self.planned: dict[int, str] = {}  # side -> a choice decided before the round (vgcbot.search)
         self._update(first=True)
         self._requests()
         if self.feeders[0].battle.teampreview:  # both accept open team sheets, as in VGC
@@ -189,6 +190,7 @@ class _Match:
         new.stats = stats if stats is not None else self.stats
         new.b = self.b.fork() if seed is None else self.b.fork(seed=seed)
         new.retries = list(self.retries)
+        new.planned = {}
         new.feeders = []
         for s, f in enumerate(self.feeders):
             # everything is copied but what is not battle state: the player and the logger
@@ -292,7 +294,9 @@ def play(
     Teams: `a` draws from `teams`, `b` from `teams_b` (default: the same pool).
     Game i uses battle seed `seed + i`; `a` plays p1 in even games and p2 in odd ones.
     `hook(i, match)`, if given, sees every live battle at the start of every round,
-    before anyone decides (vgcbot.branch forks battles there).
+    before anyone decides (vgcbot.branch forks battles there); then `hook.after()`,
+    if it has one, runs once. A choice it leaves in `match.planned[side]` is played
+    instead of asking that side's player (vgcbot.search decides there).
     """
     rng = random.Random(seed)
     stats = SimStats()
@@ -326,6 +330,8 @@ def play(
             for i, m in live.items():
                 if not m.over:
                     hook(i, m)
+            if hasattr(hook, "after"):
+                hook.after()
         # 1. every seat that must decide: built-in players now, the network batched
         pending: dict[int, dict[str, list]] = defaultdict(lambda: {"turn": [], "preview": []})
         acted: set[int] = set()
@@ -337,7 +343,10 @@ def play(
                 acted.add(i)
                 ag = m.agents[s]
                 try:
-                    if ag.batcher is None:
+                    if s in m.planned:
+                        f.pending = None
+                        m.submit(s, m.planned.pop(s), neural=False)
+                    elif ag.batcher is None:
                         m.submit(s, f.decide(), neural=False)
                     else:
                         f.pending = None

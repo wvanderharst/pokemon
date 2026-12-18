@@ -41,10 +41,11 @@ def label_opponent_actions(battle: AbstractBattle, steps: list[dict]) -> None:
 
 
 class NeuralPlayer(Player):
-    def __init__(self, batcher: InferenceBatcher | None, *, record: bool = False, **kwargs):
+    def __init__(self, batcher: InferenceBatcher | None, *, record: bool = False, say_win_chance: bool = False, **kwargs):
         super().__init__(**kwargs)
         self.batcher = batcher
         self.record = record
+        self.say_win_chance = say_win_chance  # post the network's win probability in the battle chat
         self._steps: dict[str, list[dict]] = {}
         self.episodes: list[dict] = []
         self.fallback_orders = 0
@@ -56,6 +57,7 @@ class NeuralPlayer(Player):
     async def _teampreview(self, battle: AbstractBattle) -> str:
         obs = encode_battle(battle)
         picks, logp, value = await self.batcher.preview(obs)
+        await self._say(battle, value)
         return self.preview_message(battle, obs, picks, logp, value)
 
     def preview_message(self, battle: AbstractBattle, obs: dict, picks: list[int], logp: float, value: float) -> str:
@@ -77,7 +79,24 @@ class NeuralPlayer(Player):
         assert isinstance(battle, DoubleBattle), "this bot plays doubles"
         obs = encode_battle(battle)
         a1, a2, logp, value = await self.batcher.act(obs)
+        if not any(battle.force_switch):  # once per turn
+            await self._say(battle, value)
         return self.order_for(battle, obs, a1, a2, logp, value)
+
+    async def _say(self, battle: AbstractBattle, value: float) -> None:
+        """Both players' chances as the network sees them (they add up to 100%, ties aside)."""
+        if not self.say_win_chance:
+            return
+        when = "team preview" if battle.teampreview else f"turn {battle.turn}"
+        me = round(100 * float(value))
+        try:
+            # /vgcbotsay: the local server's command for this (vgcbot.servers), as guests cannot chat in battles
+            await self.ps_client.send_message(
+                f"/vgcbotsay Win chance ({when}): {self.username} {me}% - {battle.opponent_username or 'you'} {100 - me}%",
+                room=battle.battle_tag,
+            )
+        except Exception:  # chat is a nicety; never let it cost a move
+            pass
 
     def order_for(self, battle: DoubleBattle, obs: dict, a1: int, a2: int, logp: float, value: float) -> BattleOrder:
         """The order for the network's actions (and the record of it)."""

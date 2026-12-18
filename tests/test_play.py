@@ -24,6 +24,20 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+class Person(RandomPlayer):
+    """A scripted player that also keeps the battle chat."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.chat: list[str] = []
+
+    async def _handle_battle_message(self, split_messages):
+        for m in split_messages:
+            if len(m) > 2 and m[1] in ("c", "c:"):
+                self.chat.append(m[-1])
+        return await super()._handle_battle_message(split_messages)
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("localhost", 0))
@@ -53,7 +67,7 @@ def test_play_in_browser_accepts_a_challenge_from_anyone(ckpt):
         out = "".join(lines)
         assert f"http://localhost:{port}" in out and "Find a user" in out
 
-        person = RandomPlayer(
+        person = Person(
             account_configuration=AccountConfiguration("someone", None),
             server_configuration=local_server(port),
             battle_format="gen9championsvgc2026regmd",
@@ -62,6 +76,8 @@ def test_play_in_browser_accepts_a_challenge_from_anyone(ckpt):
         )
         asyncio.run(asyncio.wait_for(person.send_challenges("testbot", 1), 300))
         assert person.n_finished_battles == 1
+        said = [c for c in person.chat if c.startswith("Win chance")]
+        assert said and "team preview" in said[0] and "testbot" in said[0] and "someone" in said[0], person.chat
         rest, _ = bot.communicate(timeout=120)
         assert "done:" in rest and "/1 won" in rest, rest
     finally:

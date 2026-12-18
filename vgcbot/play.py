@@ -74,7 +74,8 @@ def make_bot(args, batcher: InferenceBatcher) -> NeuralPlayer:
     )
     if args.server == "local":
         account = AccountConfiguration(args.name, None)
-        return NeuralPlayer(batcher, account_configuration=account, server_configuration=local_server(args.port), **common)
+        return NeuralPlayer(batcher, account_configuration=account, server_configuration=local_server(args.port),
+                            say_win_chance=not args.quiet, **common)
     if args.server == "showdown":
         account = AccountConfiguration(os.environ["PS_USERNAME"], os.environ["PS_PASSWORD"])
         return NeuralPlayer(batcher, account_configuration=account, server_configuration=SHOWDOWN, **common)
@@ -128,6 +129,8 @@ def main(argv=None):
     ap.add_argument("--accept-from", default=None, help="accept challenges only from this user (local: anyone by default)")
     ap.add_argument("--n", type=int, default=None, help="challenges to accept (default: no limit locally, 10 elsewhere)")
     ap.add_argument("--concurrent", type=int, default=1)
+    ap.add_argument("--quiet", action="store_true",
+                    help="local: do not post the win chances (the bot's and yours) in the battle chat each turn")
     ap.add_argument("--accept-ots", action=argparse.BooleanOptionalAction, default=None,
                     help="accept open team sheets (default: on for a local server)")
     ap.add_argument("--sample", action="store_true", help="sample instead of playing the most likely action")
