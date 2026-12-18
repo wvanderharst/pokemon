@@ -436,6 +436,9 @@ def main(argv=None):
     ap.add_argument("--za-adapt", action="store_true",
                     help="adapt the zero-avoiding weight to support-move usage (vgcbot/support.py): up while "
                          "usage is under 5%%, down over 15%% or when turn entropy passes 1.1, within [0.0005, 0.005]")
+    ap.add_argument("--za-max-entropy", type=float, default=1.1,
+                    help="with --za-adapt: turn entropy above which the weight backs off whatever the usage "
+                         "(also applied to a resumed run)")
     ap.add_argument("--za-preview-coef", type=float, default=None,
                     help="the same at team preview (default: --za-coef); with --za-adapt it follows how often the "
                          "bot brings a Pokemon with a support move: up under 40%%, down over 60%%")
@@ -485,7 +488,7 @@ def main(argv=None):
     state_path = out / "resume.pt"  # everything needed to continue after the last finished iteration
     if args.za_preview_coef is None:
         args.za_preview_coef = args.za_coef
-    za = ZeroAvoid(coef=args.za_coef)
+    za = ZeroAvoid(coef=args.za_coef, max_entropy=args.za_max_entropy)
     # preview entropy adds up four picks (uniform: ln 6 + ln 5 + ln 4 + ln 3 = 5.9)
     za_preview = ZeroAvoid(coef=args.za_preview_coef, target_low=0.4, target_high=0.6, max_entropy=4.0)
     table, watch = support_table(Vocab.load())
@@ -502,7 +505,7 @@ def main(argv=None):
         torch.set_rng_state(st["rng"]["torch"].cpu())
         start = st["iter"] + 1
         if "za" in st:
-            za = ZeroAvoid(**st["za"])
+            za = ZeroAvoid(**{**st["za"], "max_entropy": args.za_max_entropy})
         if "za_preview" in st:
             za_preview = ZeroAvoid(**st["za_preview"])
         log_path = out / "log.jsonl"

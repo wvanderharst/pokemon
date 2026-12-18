@@ -19,8 +19,9 @@ MINIBATCH=${MINIBATCH:-1024}
 ITERS=${ITERS:-200}
 ZA=${ZA:-0.0015}
 BRANCH=${BRANCH:-0.25}
+ZA_MAX_ENT=${ZA_MAX_ENT:-1.1}  # turn entropy above which the zero-avoiding weight backs off
 mkdir -p "$OUT"
-python -m vgcbot.train_ppo --resume --init "$INIT" --teams "$TEAMS" --za-coef "$ZA" --za-adapt --workers "$WORKERS" \
+python -m vgcbot.train_ppo --resume --init "$INIT" --teams "$TEAMS" --za-coef "$ZA" --za-adapt --za-max-entropy "$ZA_MAX_ENT" --workers "$WORKERS" \
     --branch-frac "$BRANCH" --battles-per-iter 512 --iters "$ITERS" --minibatch "$MINIBATCH" \
     --out "$OUT/ppo" 2>&1 | tee -a "$OUT/ppo.log"
 opps=(heuristic "ckpt:$INIT")
