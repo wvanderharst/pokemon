@@ -788,6 +788,21 @@ def _matchup(att: D.Fighter, wa: np.ndarray, dfn: D.Fighter, wd: np.ndarray, mid
     return (min(float(share.min()), 2.0), min(float(share.max()), 2.0), float(ko @ w2 / w2.sum()))
 
 
+def field_of(obs: dict) -> tuple[str, str, list[frozenset]]:
+    """The weather, the terrain and each side's screens (ours, theirs) in an observation."""
+    fx = obs["field_x"]
+    wi = int(np.argmax(fx[: len(WEATHERS) + 1]))
+    weather = D.to_id(WEATHERS[wi - 1].name) if wi > 0 else ""
+    weather = {"snow": "snowscape", "hail": "snowscape"}.get(weather, weather)
+    flds = [FIELDS[i].name for i in np.flatnonzero(fx[_F_OFF : _F_OFF + len(FIELDS)] > 0.5)]
+    terrain = next((D.to_id(f) for f in flds if f.endswith("TERRAIN")), "")
+    sides = []
+    for off in (_OWN_SIDE, _OPP_SIDE):
+        on = {D.to_id(SIDE_CONDITIONS[i].name) for i in np.flatnonzero(fx[off : off + len(SIDE_CONDITIONS)] > 0)}
+        sides.append(frozenset(on & {"reflect", "lightscreen", "auroraveil"}))
+    return weather, terrain, sides
+
+
 def derive(obs: dict, tracker: Tracker | None) -> dict:
     """The observation with est_x and dmg_x added (see the module docstring)."""
     if tracker is not None:
@@ -811,16 +826,7 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
                 for slot in range(N_MOVE_SLOTS):
                     if move_name(int(obs["moves"][k, slot])) == last:
                         dmg[k, slot, 6] = 1.0
-    fx = obs["field_x"]
-    wi = int(np.argmax(fx[: len(WEATHERS) + 1]))
-    weather = D.to_id(WEATHERS[wi - 1].name) if wi > 0 else ""
-    weather = {"snow": "snowscape", "hail": "snowscape"}.get(weather, weather)
-    flds = [FIELDS[i].name for i in np.flatnonzero(fx[_F_OFF : _F_OFF + len(FIELDS)] > 0.5)]
-    terrain = next((D.to_id(f) for f in flds if f.endswith("TERRAIN")), "")
-    sides = []
-    for off in (_OWN_SIDE, _OPP_SIDE):
-        on = {D.to_id(SIDE_CONDITIONS[i].name) for i in np.flatnonzero(fx[off : off + len(SIDE_CONDITIONS)] > 0)}
-        sides.append(frozenset(on & {"reflect", "lightscreen", "auroraveil"}))
+    weather, terrain, sides = field_of(obs)
     own_act = [int(i) for i in obs["own_active_idx"]]
     opp_act = [int(obs["target_idx"][3]), int(obs["target_idx"][4])]
     for actives, foes, foe_screens in ((own_act, opp_act, sides[1]), (opp_act, own_act, sides[0])):

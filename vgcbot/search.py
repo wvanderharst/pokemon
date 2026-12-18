@@ -427,7 +427,11 @@ def main(argv=None):
     ap.add_argument("--a", required=True, help="the bot that looks ahead: ckpt:<path>")
     ap.add_argument("--b", default=None, help="its opponent (default: the same bot without lookahead)")
     ap.add_argument("--games", type=int, default=200)
-    ap.add_argument("--mode", choices=["lookahead", "mcts"], default="lookahead")
+    ap.add_argument("--mode", choices=["lookahead", "mcts", "counted"], default="lookahead")
+    ap.add_argument("--opponent-options", type=int, default=8, help="counted: the opponent's likeliest pairs")
+    ap.add_argument("--depth", type=int, default=1, help="counted: turns searched (1 or 2)")
+    ap.add_argument("--candidates2", type=int, default=3, help="counted, depth 2: our pairs on the second turn")
+    ap.add_argument("--opponent-options2", type=int, default=3, help="counted, depth 2: theirs on the second turn")
     ap.add_argument("--simulations", type=int, default=32, help="mcts: simulations per decision")
     ap.add_argument("--c-puct", type=float, default=1.0, help="mcts: exploration weight")
     ap.add_argument("--candidates", type=int, default=4)
@@ -448,7 +452,13 @@ def main(argv=None):
     teams = sim.usable_teams({"holdout": held, "train": train, "all": train + held}[args.teams_split])
     a = sim._agent_from_spec(args.a, device, greedy=True)
     b = sim._agent_from_spec(args.b or args.a, device, greedy=True)  # a separate seat, even for the same bot
-    if args.mode == "mcts":
+    if args.mode == "counted":
+        from .counted import CountedLookahead
+
+        look = CountedLookahead([a], candidates=args.candidates, opponent_options=args.opponent_options,
+                                depth=args.depth, candidates2=args.candidates2,
+                                opponent_options2=args.opponent_options2, margin=args.margin, seed=args.seed)
+    elif args.mode == "mcts":
         look = MCTS([a], simulations=args.simulations, candidates=args.candidates, c_puct=args.c_puct, seed=args.seed)
     else:
         look = Lookahead([a], candidates=args.candidates, playouts=args.playouts, horizon=args.horizon,
@@ -461,6 +471,9 @@ def main(argv=None):
     if args.mode == "mcts":
         extra = {"simulations": args.simulations, "search_errors": look.errors,
                  "mean_depth": round(float(np.mean(look.depths)), 2) if look.depths else None}
+    elif args.mode == "counted":
+        extra = {"depth": args.depth, "opponent_options": args.opponent_options, "copies": look.copies,
+                 "copies_per_decision": round(look.copies / max(look.decisions, 1), 1)}
     else:
         extra = {"horizon": args.horizon, "playouts": args.playouts}
     print(json.dumps({"a": f"{args.a} +{args.mode}", "b": args.b or args.a, "games": len(ok), "score_rate": round(p, 4),

@@ -488,13 +488,43 @@ def summary(recs: list[dict]) -> dict[str, dict]:
 
 def branch_round(points: list[Point], *, k: int, playouts: int, horizon: int | None, preview_horizon: int | None,
                  concurrency: int, support: Support, seed: int, search_k: int = 3, search_playouts: int | None = None,
-                 search_horizon: int | None = 1) -> tuple[list[dict], SimStats]:
-    """choose_options, run_points and records, for a list of points."""
+                 search_horizon: int | None = 1, search_mode: str = "sampled",
+                 search_opponent: int = 8) -> tuple[list[dict], SimStats]:
+    """choose_options, run_points and records, for a list of points. With search_mode
+    "counted" the search points are scored by vgcbot.counted instead of playouts."""
     choose_options(points, k, support, seed, search_k=search_k)
-    stats = run_points(points, playouts=playouts, horizon=horizon, preview_horizon=preview_horizon,
+    played = points
+    if search_mode == "counted":
+        searched = [p for p in points if p.search]
+        played = [p for p in points if not p.search]
+        count_points(searched, opponent_options=search_opponent, seed=seed + 2)
+    stats = run_points(played, playouts=playouts, horizon=horizon, preview_horizon=preview_horizon,
                        concurrency=concurrency, seed=seed + 1, search_playouts=search_playouts,
                        search_horizon=search_horizon)
     return records(points), stats
+
+
+def count_points(points: list[Point], *, opponent_options: int = 8, seed: int = 0) -> None:
+    """Scores search points' options with vgcbot.counted (one turn): each option's value
+    is its counted expectation against the opponent's likeliest replies."""
+    from .counted import Counted
+
+    groups: dict[int, list[Point]] = defaultdict(list)
+    for p in points:
+        groups[id(p.match.agents[p.side].batcher)].append(p)
+    for ps in groups.values():
+        me = ps[0].match.agents[ps[0].side]
+        c = Counted(me.batcher, candidates=len(ps[0].options), opponent_options=opponent_options, seed=seed)
+        nodes, keep = [], []
+        for p in ps:
+            try:
+                nodes.append(c.node(p.match, p.side, p.match.agents[p.side]))
+                keep.append(p)
+            except Exception:
+                p.values = [[] for _ in p.options]
+        c.search(nodes, cands=[[(o.a1, o.a2) for o in p.options] for p in keep])
+        for p, n in zip(keep, nodes):
+            p.values = [[float(v)] if v >= 0 else [] for v in n.scores]
 
 
 def parse_horizon(s: str) -> int | None:

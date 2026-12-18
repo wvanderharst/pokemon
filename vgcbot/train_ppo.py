@@ -128,11 +128,13 @@ def recent_rows(path: Path, n: int) -> list[dict]:
     return [json.loads(r) for r in path.read_text(encoding="utf-8").splitlines()[-n:] if r]
 
 
-def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = True) -> dict:
+def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = True, mode: str = "sampled",
+                    opponent_options: int = 8) -> dict:
     """A check match against the heuristic, not trained on: the policy as it plays in
     training (sampled), `n` games; with `search`, also the same `n` games (same teams and
     seeds) played with the one-turn lookahead (vgcbot.search: the 3 most likely pairs,
-    2 playouts each), its own choices greedy."""
+    2 playouts each), its own choices greedy. With mode "counted": vgcbot.counted's
+    one-turn search instead (4 pairs against the opponent's `opponent_options`)."""
     from . import sim
 
     net = copy.deepcopy(model).eval()
@@ -146,7 +148,12 @@ def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = Tru
         from .search import Lookahead
 
         g = sim.make_agent("neural", InferenceBatcher(net, max_batch=512, greedy=True), name="check_search")
-        hook = Lookahead([g], candidates=3, playouts=2, horizon=1, concurrency=256, seed=it)
+        if mode == "counted":
+            from .counted import CountedLookahead
+
+            hook = CountedLookahead([g], candidates=4, opponent_options=opponent_options, depth=1, seed=it)
+        else:
+            hook = Lookahead([g], candidates=3, playouts=2, horizon=1, concurrency=256, seed=it)
         results, _ = sim.play([sim.Game(g, heur, "heuristic") for _ in range(n)], teams, concurrency=64,
                               seed=10_000 + it, hook=hook)
         ok = [r for r in results if r.error is None]
@@ -314,17 +321,20 @@ def branch_update(model, opt, batches: list[dict], args, device) -> dict[str, fl
     return {k: float(np.mean(v)) for k, v in stats.items()}
 
 
-def branch_settings(args) -> dict | None:
+def branch_settings(args, it: int | None = None) -> dict | None:
+    """The branch and search settings at iteration `it` (search only from --search-start on)."""
     from .branch import parse_horizon
 
-    if args.branch_frac <= 0 and args.search_frac <= 0:
+    search_frac = args.search_frac if it is None or it >= args.search_start else 0.0
+    if args.branch_frac <= 0 and search_frac <= 0:
         return None
     return {"frac": args.branch_frac, "p_turn": args.branch_turn_p, "max_turns": args.branch_turns,
             "preview": not args.no_branch_preview, "options": args.branch_options, "playouts": args.branch_playouts,
             "horizon": parse_horizon(args.branch_horizon), "preview_horizon": parse_horizon(args.branch_preview_horizon),
-            "search_frac": args.search_frac, "search_p": args.search_p, "search_max": args.search_max,
+            "search_frac": search_frac, "search_p": args.search_p, "search_max": args.search_max,
             "search_options": args.search_options, "search_playouts": args.search_playouts,
-            "search_horizon": parse_horizon(args.search_horizon)}
+            "search_horizon": parse_horizon(args.search_horizon), "search_mode": args.search_mode,
+            "search_opponent": args.search_opponent_options}
 
 
 def branch_log(recs: list[dict], bstats: list) -> dict:
@@ -397,7 +407,7 @@ def sim_rollouts(args, learner_agent, league: League, teams: list[str], it: int,
                             lambda: league.sample_agent() if league.members else None, builtin)
     t0 = time.perf_counter()
     results, stats, recs, bstats = branched_play(games, teams, concurrency=args.concurrency, seed=iteration_seed(args.seed, it),
-                                                 learner=learner_agent, branch=branch_settings(args))
+                                                 learner=learner_agent, branch=branch_settings(args, it))
     episodes = learner_agent.player.take_episodes()
     rates = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(results).items()}
     return episodes, rates, time.perf_counter() - t0, stats, recs, [bstats] if bstats is not None else []
@@ -518,6 +528,12 @@ def main(argv=None):
     bp.add_argument("--search-options", type=int, default=3, help="the policy's most likely pairs to compare")
     bp.add_argument("--search-playouts", type=int, default=2, help="branches per pair (each a sampled reply)")
     bp.add_argument("--search-horizon", default="1", help="turns before scoring with the value head")
+    bp.add_argument("--search-start", type=int, default=0, help="search only from this iteration on")
+    bp.add_argument("--search-mode", choices=["sampled", "counted"], default="sampled",
+                    help="sampled: each pair played --search-playouts times with sampled replies and random dice; "
+                         "counted: against the opponent's likeliest replies, each outcome that matters (a faint or "
+                         "not) played once and weighed by its counted chance (vgcbot.counted)")
+    bp.add_argument("--search-opponent-options", type=int, default=8, help="counted: the opponent's likeliest pairs")
     bp.add_argument("--branch-coef", type=float, default=1.0, help="weight of the branch (and search) loss")
     bp.add_argument("--branch-temp", type=float, default=0.1, help="advantage temperature, in win probability")
     bp.add_argument("--branch-clip", type=float, default=3.0, help="advantages clipped to this many temperatures")
@@ -597,7 +613,7 @@ def main(argv=None):
 
             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix), concurrency=args.concurrency,
                                      device=str(pick_device(args.worker_device)), max_batch=args.max_batch,
-                                     branch=branch_settings(args))
+                                     branch=branch_settings(args, start))
         else:
             learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
     else:
@@ -611,6 +627,12 @@ def main(argv=None):
             if args.ent_coef_start is not None:
                 f = min(1.0, (it - 1) / max(args.ent_decay_iters, 1))
                 args.ent_coef = args.ent_coef_start + f * (ent_end - args.ent_coef_start)
+            if it == args.search_start and it != start and args.search_frac > 0 and workers is not None:
+                print(f"iteration {it}: search on ({args.search_mode})", flush=True)
+                workers.close()
+                workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
+                                         concurrency=args.concurrency, device=str(pick_device(args.worker_device)),
+                                         max_batch=args.max_batch, branch=branch_settings(args, it))
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
             extra, mean_batch, n_games = {}, None, None
@@ -689,10 +711,11 @@ def main(argv=None):
                             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
                                                      concurrency=args.concurrency,
                                                      device=str(pick_device(args.worker_device)),
-                                                     max_batch=args.max_batch, branch=branch_settings(args))
+                                                     max_batch=args.max_batch, branch=branch_settings(args, it))
                 elif it % args.heuristic_check_every == 0:
                     row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it,
-                                                             search=not args.no_search_check)
+                                                             search=not args.no_search_check, mode=args.search_mode,
+                                                             opponent_options=args.search_opponent_options)
             save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
             if it % args.snapshot_every == 0:
                 snap = out / f"iter_{it:05d}.pt"

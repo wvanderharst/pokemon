@@ -490,6 +490,32 @@ needs them); the rest keep the engine's own observation. The log row's
 policy's first choice (`changed`) and by how much it did better (`gain`, in win
 probability).
 
+### Counted search
+
+`vgcbot/counted.py` searches without sampling. In a turn, what changes the game is which
+Pokémon faint; everything else either happens or not by choice. So each pairing of our
+candidate and an opponent reply is played on a copy of the battle under a *fate*
+(`Battle.set_fate`, added to pikapro by `rust/pikapro-py.patch`): the median damage
+roll, no random critical hits, every move hits, and only certain (100%) secondary
+effects. For every Pokémon that a move might or might not knock out, the damage
+calculator counts the chance it faints, over damage rolls, the opponent's possible stats
+and accuracy. The (at most 2) uncertain ones between 3% and 97% are branched: the copy
+is played again with the engine told to knock them out or keep them at 1 HP, weighted by
+that chance. Each outcome is scored by the value head, or with `--depth 2` searched
+once more.
+
+- one turn: our 4 likeliest pairs against the opponent's 8 likeliest (their own policy,
+  seen from their side, with their stats drawn from what is still possible);
+- play, depth 2: 6 pairs against 8, then 3 against 3 on the next turn:
+  `python -m vgcbot.search --mode counted --depth 2 --candidates 6 --opponent-options 8 --candidates2 3 --opponent-options2 3`;
+- training: `train_ppo --search-mode counted --search-start 300 --search-opponent-options 8`
+  plays without search for the first 299 iterations, then scores the search points
+  (`--search-frac`, 4 pairs with `--search-options 4`) this way instead of with playouts.
+  The heuristic check then reports the network alone and with counted search.
+
+Search when playing on Showdown (`vgcbot.play`) is not there yet: the bot has no engine
+copy of a Showdown battle to search on.
+
 ### Observation in Rust
 
 The network's seats no longer go through poke-env. `rust/vgcbot_obs.rs`, compiled into

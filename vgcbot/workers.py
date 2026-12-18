@@ -97,7 +97,9 @@ def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch:
                                 horizon=branch["horizon"], preview_horizon=branch["preview_horizon"],
                                 concurrency=concurrency, support=support, seed=seed,
                                 search_k=branch.get("search_options", 3), search_playouts=branch.get("search_playouts"),
-                                search_horizon=branch.get("search_horizon", 1))
+                                search_horizon=branch.get("search_horizon", 1),
+                                search_mode=branch.get("search_mode", "sampled"),
+                                search_opponent=branch.get("search_opponent", 8))
     return results, stats, recs, bstats
 
 

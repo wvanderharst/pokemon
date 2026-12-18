@@ -9,7 +9,7 @@ index cc77b87..f1d72e8 100644
 +#[cfg(feature = "python")]
 +mod vgcbot_obs;
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
-index 7e75729..c6d9f8c 100644
+index 7e75729..ab276b8 100644
 --- a/crates/pikapro-py/src/python.rs
 +++ b/crates/pikapro-py/src/python.rs
 @@ -1261,6 +1261,21 @@ impl PyBattle {
@@ -34,7 +34,7 @@ index 7e75729..c6d9f8c 100644
      /// Parses a Showdown choice string against the current request.
      fn parse_choice(&self, side: &Bound<'_, PyAny>, choice: &str) -> PyResult<PyChoice> {
          let side = side_arg(side)?;
-@@ -1302,6 +1317,17 @@ impl PyBattle {
+@@ -1302,6 +1317,26 @@ impl PyBattle {
          PyBattle { game: self.game.clone() }
      }
  
@@ -49,10 +49,19 @@ index 7e75729..c6d9f8c 100644
 +        Ok(self.game.battle.respec(side, id, evs, nature))
 +    }
 +
++    /// A search's control over chance in this copy: median damage rolls, no
++    /// random critical hits, every move hits, no secondary effect below 100%;
++    /// `outcome[side][id]` 1 makes the damage dealt to that Pokémon knock it
++    /// out, 2 leaves it at 1 HP or more, 0 as computed. `None` turns it off.
++    #[pyo3(signature = (outcome=None))]
++    fn set_fate(&mut self, outcome: Option<[[u8; 6]; 2]>) {
++        self.game.battle.set_fate(outcome);
++    }
++
      fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyBattle {
          self.__copy__()
      }
-@@ -2234,6 +2260,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -2234,6 +2269,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_class::<PyChoice>()?;
      m.add_class::<PyActionSpace>()?;
      m.add_class::<PyBattle>()?;
@@ -111,10 +120,46 @@ index 4695f12..fb69509 100644
              mon.ability = AbilityState::Known(a);
          }
 diff --git a/crates/pikapro/src/battle.rs b/crates/pikapro/src/battle.rs
-index ee52c2c..a1047ac 100644
+index ee52c2c..35bf5e7 100644
 --- a/crates/pikapro/src/battle.rs
 +++ b/crates/pikapro/src/battle.rs
-@@ -269,6 +269,40 @@ impl Battle {
+@@ -89,6 +89,18 @@ pub enum Progress {
+ ///    [`Battle::submit`]. When the last required choice arrives the battle
+ ///    resolves synchronously and issues the next requests.
+ /// 3. Repeat until [`Battle::result`] is `Some`.
++/// A search's control over chance in a copy of a battle ([`Battle::set_fate`]):
++/// while `active`, every damage roll is the median one, no hit is critical
++/// unless it always is, every move hits, and secondary effects below 100% do
++/// not happen; `outcome[side][id]` makes the damage a move deals to that
++/// Pokémon knock it out (1) or leave it at 1 HP or more (2), or leaves it as
++/// computed (0).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Fate {
++    pub active: bool,
++    pub outcome: [[u8; 6]; 2],
++}
++
+ #[derive(Clone, Debug)]
+ pub struct Battle {
+     pub(crate) format: Format,
+@@ -153,6 +165,8 @@ pub struct Battle {
+     /// Legal actions for each side's current request, computed once per
+     /// request (see [`Battle::refresh_legal`]).
+     pub(crate) legal: [LegalActions; 2],
++    /// A search's control over chance (see [`Fate`]); inactive by default.
++    pub(crate) fate: Fate,
+ }
+ 
+ impl Battle {
+@@ -210,6 +224,7 @@ impl Battle {
+             handler_calls: 0,
+             fresh_speeds: 0,
+             legal: [LegalActions::default(); 2],
++            fate: Fate::default(),
+             format,
+         };
+         // Showdown builds p1's Pokémon, then p2's (`setPlayer`), drawing a
+@@ -269,6 +284,40 @@ impl Battle {
          &self.state
      }
  
@@ -155,3 +200,140 @@ index ee52c2c..a1047ac 100644
      /// The seed of the battle's current random stream: the one it was
      /// created with ([`BattleOptions::seed`]) or, for a [`Battle::fork`],
      /// the fork's. Replaying a battle takes its format, teams, choices and
+@@ -470,6 +519,7 @@ impl Battle {
+             handler_calls,
+             fresh_speeds,
+             legal,
++            fate,
+         } = self;
+         Battle {
+             format: format.clone(),
+@@ -496,9 +546,18 @@ impl Battle {
+             handler_calls: *handler_calls,
+             fresh_speeds: *fresh_speeds,
+             legal: *legal,
++            fate: *fate,
+         }
+     }
+ 
++    /// Sets or clears (`None`) a search's control over chance; see [`Fate`].
++    pub fn set_fate(&mut self, outcome: Option<[[u8; 6]; 2]>) {
++        self.fate = match outcome {
++            Some(outcome) => Fate { active: true, outcome },
++            None => Fate::default(),
++        };
++    }
++
+     /// Appends an event, first flushing any traced RNG draws so they appear
+     /// where they happened.
+     #[inline]
+diff --git a/crates/pikapro/src/resolve/effects.rs b/crates/pikapro/src/resolve/effects.rs
+index f41ac71..2e1ebb5 100644
+--- a/crates/pikapro/src/resolve/effects.rs
++++ b/crates/pikapro/src/resolve/effects.rs
+@@ -106,7 +106,7 @@ pub(crate) fn hit_step_accuracy(
+     };
+     match acc {
+         None => true,
+-        Some(acc) if battle.rng.chance(acc, 100) => true,
++        Some(acc) if battle.fate.active || battle.rng.chance(acc, 100) => true,
+         miss => {
+             // A `smartTarget` move's first miss is silent and
+             // turns `smartTarget` off.
+diff --git a/crates/pikapro/src/resolve/moves.rs b/crates/pikapro/src/resolve/moves.rs
+index 1161087..bae7624 100644
+--- a/crates/pikapro/src/resolve/moves.rs
++++ b/crates/pikapro/src/resolve/moves.rs
+@@ -1648,7 +1648,8 @@ fn roll_damage_inner(
+         None,
+     );
+     let crit_ratio = ratio.min(4) as usize;
+-    let mut crit = power::will_crit(move_id) || (crit_ratio > 0 && battle.rng.chance(1, CRIT_MULT[crit_ratio]));
++    let mut crit = power::will_crit(move_id)
++        || (crit_ratio > 0 && !battle.fate.active && battle.rng.chance(1, CRIT_MULT[crit_ratio]));
+     if crit {
+         // `runEvent('CriticalHit', target, null, move)`: Battle Armor and
+         // Shell Armor stop it.
+@@ -1759,7 +1760,8 @@ fn roll_damage_inner(
+         // Showdown truncates here rather than rounding.
+         d = d * 3 / 2;
+     }
+-    d = d * (100 - battle.rng.random(16)) / 100;
++    let roll = if battle.fate.active { 7 } else { battle.rng.random(16) };
++    d = d * (100 - roll) / 100;
+     // STAB. Types changed by moves (Soak, Forest's Curse, Roost) count.
+     // `if (type !== '???')`: neither Struggle nor a typeless Revelation
+     // Dance (after Burn Up or Double Shock) gets STAB or a Stellar boost.
+@@ -1823,13 +1825,29 @@ fn roll_damage_inner(
+         battle.emit_for(target_actor, |target| BattleEvent::ZBroken { target });
+     }
+     // `tr(baseDamage, 16)`, which custom games skip (`Math.trunc`).
+-    Some(if d == 0 {
++    let d = if d == 0 {
+         1
+     } else if battle.format.cartridge_overflow {
+         d % 65536
+     } else {
+         d
+-    })
++    };
++    Some(fated_damage(battle, target, d))
++}
++
++/// The damage under a search's [`crate::battle::Fate`]: enough to knock the
++/// target out, or at most what leaves it 1 HP, when the fate says so.
++fn fated_damage(battle: &Battle, target: Position, d: u32) -> u32 {
++    if !battle.fate.active {
++        return d;
++    }
++    let Some(m) = battle.state.at(target) else { return d };
++    let hp = m.hp as u32;
++    match battle.fate.outcome[target.side.index()].get(m.id as usize).copied().unwrap_or(0) {
++        1 => d.max(hp),
++        2 => d.min(hp.saturating_sub(1)),
++        _ => d,
++    }
+ }
+ 
+ /// `-fail` plus `[still]`, which clears the target from the `|move|` line.
+diff --git a/crates/pikapro/src/resolve/secondaries.rs b/crates/pikapro/src/resolve/secondaries.rs
+index 318603a..bcb8fc7 100644
+--- a/crates/pikapro/src/resolve/secondaries.rs
++++ b/crates/pikapro/src/resolve/secondaries.rs
+@@ -39,7 +39,7 @@ pub(crate) fn self_drops(battle: &mut Battle, targets: &Targets, user: Position,
+     for _ in targets.iter() {
+         if data.self_boosts.is_some() {
+             // `self.chance` (Diamond Storm) is not in the data.
+-            if battle.rng.random(100) < super::power::self_chance(battle) {
++            if fated_roll(battle) < super::power::self_chance(battle) {
+                 self_hit(battle, user, move_id, data);
+             }
+             // (Parental Bond's `move.multihit = 2` is in `data` already.)
+@@ -97,7 +97,7 @@ pub(crate) fn secondaries(battle: &mut Battle, targets: &Targets, user: Position
+             if i < 8 && kept & (1 << i) == 0 {
+                 continue;
+             }
+-            let roll = battle.rng.random(100);
++            let roll = fated_roll(battle);
+             if roll < chance(battle, user, secondary, own) {
+                 secondary_hit(battle, t, user, secondary);
+             }
+@@ -153,7 +153,7 @@ fn chance(battle: &Battle, user: Position, secondary: &Secondary, own: bool) ->
+ pub(crate) fn substitute_secondaries(battle: &mut Battle, user: Position, data: &MoveData) {
+     let extra = battle.move_state.added_flinch.then_some(&ADDED_FLINCH);
+     for (secondary, own) in ordered(battle, data, extra) {
+-        let roll = battle.rng.random(100);
++        let roll = fated_roll(battle);
+         if roll < chance(battle, user, secondary, own)
+             && let Some(b) = secondary.self_boosts
+         {
+@@ -236,3 +236,9 @@ mod tests {
+         assert_eq!(with_self(&b, &data), 0b10);
+     }
+ }
++
++/// A secondary effect's roll: 99 under a search's fate, so only effects
++/// that always happen do.
++fn fated_roll(battle: &mut Battle) -> u32 {
++    if battle.fate.active { 99 } else { battle.rng.random(100) }
++}
