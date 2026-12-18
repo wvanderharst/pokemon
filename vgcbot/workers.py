@@ -215,6 +215,7 @@ class RolloutWorkers:
         setup = WorkerSetup(model.cfg.to_dict(), dict(model.vocab_sizes), list(teams), dict(mix), concurrency,
                             device, threads, max_batch, dict(branch) if branch else None, remote)
         self.remote = remote
+        self.gather_ms = 20.0  # how long the inference server waits for the other workers' requests
         self.served = {"requests": 0, "passes": 0, "rows": 0, "seconds": 0.0}
         ctx = mp.get_context("spawn")
         self.conns, self.procs = [], []
@@ -278,14 +279,29 @@ class RolloutWorkers:
         final: dict[int, tuple] = {}
         index = {id(c): w for w, c in enumerate(self.conns)}
         while len(final) < self.n:
-            ready = wait([c for w, c in enumerate(self.conns) if w not in final])
             asks: dict[tuple[str, str], list] = {}
-            for conn in ready:
-                msg = conn.recv()
-                if msg[0] == "infer":
-                    asks.setdefault((msg[1], msg[2]), []).append((conn, msg[3]))
-                else:
-                    final[index[id(conn)]] = msg
+            waiting: set[int] = set()  # workers whose request is in `asks`
+            deadline = None
+            # Gather until every worker still playing has asked (each waits for its answer,
+            # so the batch holds all of them) or `gather_ms` after the first request.
+            while True:
+                live = [c for w, c in enumerate(self.conns) if w not in final and w not in waiting]
+                if not live:
+                    break
+                timeout = None if deadline is None else max(0.0, deadline - time.perf_counter())
+                ready = wait(live, timeout)
+                if not ready:
+                    break
+                for conn in ready:
+                    msg = conn.recv()
+                    w = index[id(conn)]
+                    if msg[0] == "infer":
+                        asks.setdefault((msg[1], msg[2]), []).append((conn, msg[3]))
+                        waiting.add(w)
+                        if deadline is None:
+                            deadline = time.perf_counter() + self.gather_ms / 1000.0
+                    else:
+                        final[w] = msg
             if asks:
                 self._serve_batch(asks, serve)
         return [final[w] for w in range(self.n)]
