@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from meta_teams import ROOT, packed, showdown, species_clause_key  # noqa: E402
+from vgcbot.teams import ability_usage, fix_team  # noqa: E402
 
 API = "https://play.limitlesstcg.com/api"
 SKIP = re.compile(r"off.?meta|ban.?list|underdog|little cup|\blc\b|mono.?type|draft|random|\bnfe\b|1v1|singles|"
@@ -164,6 +165,7 @@ def main(argv=None):
             req["moves"].update(m.get("attacks") or [])
             req["natures"].add(m.get("nature") or "")
     canon = json.loads(showdown(args.showdown_dir, "canon", stdin=json.dumps({k: sorted(v) for k, v in req.items()})))
+    usage = ability_usage()
     teams, meta, seen, bad = [], [], set(), 0
     for t, placing, deck in entries:
         sets = convert(deck, canon, stones, stats)
@@ -174,7 +176,7 @@ def main(argv=None):
         if sig in seen:
             continue
         seen.add(sig)
-        teams.append(packed(sets))
+        teams.append(fix_team(packed(sets), usage))  # one of its own abilities each
         meta.append({"tournament": t["name"], "id": t["id"], "date": t["date"][:10], "players": t["players"],
                      "placing": placing})
     verdicts = showdown(args.showdown_dir, "validate", args.format, stdin="\n".join(teams) + "\n").splitlines()

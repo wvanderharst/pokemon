@@ -31,6 +31,9 @@ def showdown(showdown_dir: str, *args: str, stdin: str | None = None) -> str:
                           text=True, check=True).stdout
 
 
+sys.path.insert(0, str(ROOT))
+from vgcbot.teams import ability_usage, fix_team  # noqa: E402
+
 MAX_STONES = 2  # one Pokémon Mega Evolves per battle; real teams carry one or two stones
 
 
@@ -130,9 +133,11 @@ def main(argv=None):
     gen = Generator(json.load(open(args.stats)), json.loads(showdown(args.showdown_dir, "megastones")),
                     json.loads(showdown(args.showdown_dir, "movecats")))
     rng = random.Random(args.seed)
+    usage = ability_usage()
     kept = []
     while len(kept) < args.n:
-        batch = [packed(gen.team(rng)) for _ in range(args.n - len(kept))]
+        # each Pokémon with one of its own abilities (usage lists a Mega's under the Mega)
+        batch = [fix_team(packed(gen.team(rng)), usage) for _ in range(args.n - len(kept))]
         verdicts = showdown(args.showdown_dir, "validate", args.format, stdin="\n".join(batch) + "\n").splitlines()
         good = [t for t, v in zip(batch, verdicts) if v == "OK"]
         print(f"{len(good)} of {len(batch)} teams valid for {args.format}", file=sys.stderr)

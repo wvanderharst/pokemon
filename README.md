@@ -445,21 +445,78 @@ matched against players who opted in with `/allowbots`; a bot playing rated game
 normal account breaks Showdown's rules. `--server showdown --accept-from NAME` only
 accepts challenges from that user.
 
+### Search at play time
+
+`python -m vgcbot.search` plays the network with a lookahead: for each decision it tries
+the policy's top joint actions against the opponent's likely replies, simulates two turns
+ahead on forks of the pikapro battle, and scores the leaves with the value head. The
+bot is the 9.6M meta-teams model after 250 PPO iterations; all games on pikapro.
+
+| Matchup | Games | Score |
+|---|---|---|
+| Network alone vs heuristic | 400 | 76.0% [71.6, 79.9] |
+| **Depth-2 search vs heuristic** | 400 | **83.5%** [79.6, 86.8] |
+| Depth-2 search vs the same network alone | 600 | 68.8% |
+| MCTS, 32 simulations, vs the network alone | 400 | 63.5% [58.7, 68.1] |
+
+What the search changes (`h2_changes.json`, 1,683 slot decisions): it changed 467 of the
+network's choices (62 only in target). It plays Protect far more often (12 → 64) and
+switches more (16 → 37), and swaps spread moves for single-target ones (Hyper Voice →
+Moonblast, Dazzling Gleam → Draining Kiss, Close Combat → Dire Claw). Follow Me and
+Parting Shot barely change: what they set up pays off after more than two turns, which
+only the value head sees. MCTS still reports search errors (352 in 400 games) and is
+not yet better than the depth-2 lookahead.
+
+### Observation in Rust
+
+The network's seats no longer go through poke-env. `rust/vgcbot_obs.rs`, compiled into
+pikapro's Python module (`scripts/build_pikapro.sh`, run by `setup.sh` when `cargo` is
+there), builds the model's input straight from pikapro's player view:
+`battle.vgc_obs(side, tables)` returns the same arrays as `encoder.encode_battle`, plus
+what turning the network's action into a Showdown choice needs (`vgcbot/fast.py`). With
+it, `sim.play` uses no poke-env battle for those seats; the heuristic and Showdown play
+still use poke-env.
+
+- **Speed:** 0.031 ms per observation against 0.59 ms (19 times faster). On the CPU,
+  self-play is then limited by the network (90% of the time), not by Python.
+- **Same input as poke-env, checked feature by feature** (`tests/test_fast.py`): 4,454
+  positions of heuristic games and 2,964 of the trained bot (with Megas) give identical
+  arrays. The only exception is Illusion, where poke-env merges Zoroark with the
+  Pokémon it poses as (two games in 200) and the Rust view is the more accurate. The
+  choices sent to the engine are the same in all 1,808 turns checked.
+- Getting there meant reproducing what poke-env does, also where it's odd: Perish counts
+  add up (perish 2 keeps perish 3), Protect and Follow Me last until the next `|turn|`,
+  Helping Hand and Endure until the Pokémon leaves, a foe keeps the species its team sheet
+  names (Greninja-Bond) and Aegislash its last forme's stats.
+- Where poke-env or pikapro were wrong, they were fixed rather than copied:
+  - `vgcbot/pokeenv_fixes.py`, loaded with the encoder: Mega Z and X/Y formes (poke-env
+    turned Absol-Mega-Z back into Absol-Mega); Champions' move changes (62 moves:
+    power, accuracy, PP, type, Milk Drink's ally target), exported from Showdown's
+    Champions mod into `data/champions_moves.json`; Champions Mega abilities missing from
+    poke-env's Pokédex (Heatran-Mega, the Tatsugiri Megas).
+  - pikapro's view (`rust/pikapro-py.patch`): a foe's ability comes from its open team
+    sheet rather than from a guess on its species; a Focus Sash used up earlier in the same
+    move no longer hides an item stolen with Pickpocket. pikapro's own view checker passes
+    400 of 400 battles with these changes.
+- **Team pools:** 23% of the meta pool's Pokémon (2,792) and 67 tournament ones carried
+  their Mega's ability on the base form (Charizard with Drought, Gengar with Shadow Tag).
+  Showdown's validator allows it, but the game does not. Each now has one of its own
+  abilities, the most used one (`teams.fix_team`, also applied by both team generators),
+  and `tests/test_abilities.py` keeps it that way.
+
 ## What to build next
 
 In order of expected gain:
 
-1. **No Python per decision.** The encoder in Rust on pikapro's `VecEnv` worker threads
-   (its `Encoder` trait reads the same player view poke-env does), with the action masks
-   and orders from pikapro's factored action space; the model then sees batches of
-   thousands from one process. The end state for GPU scale is Jaxcalibur's: the battle
-   engine itself on the GPU, with self-play never leaving the device.
+1. **No Python per decision.** The observation is in Rust now (above); next, pikapro's
+   `VecEnv` worker threads running the battles too, so the model sees batches of thousands
+   from one process, and the search and branching on the Rust path. The end state for GPU
+   scale is Jaxcalibur's: the battle engine itself on the GPU.
 2. **Human data.** Behaviour cloning on VGC-Bench's open-team-sheet replays (or freshly
    scraped Reg M-D replays) instead of the heuristic teacher, weighted by rating.
-3. **Search at play time.** A one-turn simultaneous-move search over the policy's top
-   joint actions against the likely replies (the opponent-action head gives them), with
-   the value net at the leaves (what openVGCengine, mikumiku and MewsTruck do; MewsTruck
-   reports +2–5 points), then Jaxcalibur's regret-matching pUCT for deeper search.
+3. **Deeper search.** The depth-2 lookahead adds 7.5 points against the heuristic (above);
+   Jaxcalibur's regret-matching pUCT, and training on the search's choices (as AlphaZero
+   does), are next.
 4. **Closed team sheets.** A belief over the opponent's hidden sets from usage stats or
    tournament teams, fed into the encoder (CTS is half of the vgc.bot ladders).
 5. **Model upgrades that were measured elsewhere:** Jaxcalibur's event-history tokens
@@ -484,6 +541,8 @@ In order of expected gain:
   scripts/gen_vocab.js      writes the vocabularies
   scripts/train_small.sh    BC, PPO and evaluation on pikapro, as in the results
   scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
+  scripts/build_pikapro.sh  builds pikapro with the Rust observation (rust/)
+  data/champions_moves.json Champions' changes to moves, from Showdown's Champions mod
   checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py); python -m vgcbot.play plays it
   checkpoints/small.pt      the trained 1.6M bot
   .devcontainer/            GitHub Codespaces: installs everything, starts the bot, prints the address
@@ -497,6 +556,9 @@ In order of expected gain:
     batcher.py   one GPU forward pass for many live battles
     player.py    poke-env players (neural, recording teacher)
     sim.py       battles in-process on pikapro, every decision of a round in one batch
+    fast.py      the observation from pikapro's Rust side (rust/vgcbot_obs.rs), and choices from it
+    pokeenv_fixes.py  corrections to poke-env (Mega formes, Champions moves and abilities)
+    search.py    lookahead and MCTS at play time
     workers.py   rollout processes for PPO on pikapro
     arena.py     running many matchups on local Showdown servers
     train_bc.py, train_ppo.py, evaluate.py, play.py, export.py

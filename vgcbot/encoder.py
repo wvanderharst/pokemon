@@ -39,6 +39,7 @@ from poke_env.battle import (
 )
 from poke_env.environment.doubles_env import DoublesEnv
 
+from . import pokeenv_fixes  # noqa: F401  (corrections to poke-env, on import)
 from .actions import N_ACTIONS
 from .vocab import PAD, UNK, Vocab, default_vocab, to_id
 
@@ -376,9 +377,14 @@ _NO_LABEL = (-1, -1)
 
 def turn_events(battle: DoubleBattle) -> dict[int, list[list[str]]]:
     """The battle log split by turn: messages after |turn|t, up to the next."""
+    return turn_events_from(getattr(battle, "_replay_data", []))
+
+
+def turn_events_from(messages: Iterable[list[str]]) -> dict[int, list[list[str]]]:
+    """turn_events of protocol messages split on "|" (poke-env's _replay_data)."""
     out: dict[int, list[list[str]]] = {}
     turn = 0
-    for msg in getattr(battle, "_replay_data", []):
+    for msg in messages:
         if len(msg) > 2 and msg[1] == "turn":
             try:
                 turn = int(msg[2])
@@ -402,8 +408,13 @@ def opponent_choices(battle: DoubleBattle) -> dict[int, list[tuple[str, str] | N
     role = battle.opponent_role
     if role is None:
         return {}
+    return opponent_choices_from(getattr(battle, "_replay_data", []), role)
+
+
+def opponent_choices_from(messages: Iterable[list[str]], role: str) -> dict[int, list[tuple[str, str] | None]]:
+    """opponent_choices of protocol messages split on "|", for the opponent `role` ("p1" or "p2")."""
     out = {}
-    for turn, events in turn_events(battle).items():
+    for turn, events in turn_events_from(messages).items():
         choice: list[tuple[str, str] | None] = [None, None]
         done = [False, False]
         for msg in events:

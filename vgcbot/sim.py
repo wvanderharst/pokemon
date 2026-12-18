@@ -34,6 +34,7 @@ from pikapro.compat.poke_env.feeder import Decision
 from pikapro.compat.poke_env.driver import _locked_move_targets, _stale_move_targets, _switch_names
 from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
 
+from . import fast as fastobs
 from .batcher import InferenceBatcher
 from .encoder import encode_battle
 from .player import NeuralPlayer, RecordingHeuristicPlayer
@@ -154,13 +155,20 @@ class _Quirks:
 
 
 class _Match:
-    def __init__(self, game: Game, a_side: int, teams: list[str], seed: int, stats: SimStats):
+    def __init__(self, game: Game, a_side: int, teams: list[str], seed: int, stats: SimStats, fast: bool = False):
         self.game = game
         self.a_side = a_side
         self.agents = [game.a, game.b] if a_side == 0 else [game.b, game.a]
         self.stats = stats
         self.b = pikapro.Battle(FORMAT, teams, seed=seed, players=list(ROLES))
-        self.feeders = [Feeder(FORMAT, s, player=self.agents[s].player, username=ROLES[s]) for s in (0, 1)]
+        # A network seat with `fast` reads its observation from the engine (vgcbot.fast, in
+        # Rust) and keeps no poke-env battle; the others are poke-env players fed by a Feeder.
+        self.fast = [fast and self.agents[s].batcher is not None for s in (0, 1)]
+        self.need = [False, False]  # fast seats: a choice is owed
+        self.tag = f"{SHOWDOWN_FORMAT}-fast{next(_FORKS)}"
+        self.feeders = [
+            None if self.fast[s] else Feeder(FORMAT, s, player=self.agents[s].player, username=ROLES[s]) for s in (0, 1)
+        ]
         self.start = 0
         self.retries = [0, 0]
         self.resolved = False
@@ -168,10 +176,12 @@ class _Match:
         self.planned: dict[int, str] = {}  # side -> a choice decided before the round (vgcbot.search)
         self._update(first=True)
         self._requests()
-        if self.feeders[0].battle.teampreview:  # both accept open team sheets, as in VGC
+        if self.b.request_kind(0) == "team_preview":  # both accept open team sheets, as in VGC
             lines = self.b.open_team_sheets()
             for f in self.feeders:
-                f.receive(lines)
+                if f is not None:
+                    f.receive(lines)
+        self._owed()
 
     @property
     def over(self) -> bool:
@@ -191,8 +201,13 @@ class _Match:
         new.b = self.b.fork() if seed is None else self.b.fork(seed=seed)
         new.retries = list(self.retries)
         new.planned = {}
+        new.need = list(self.need)
+        new.tag = f"{self.tag}-fork{next(_FORKS)}"
         new.feeders = []
         for s, f in enumerate(self.feeders):
+            if f is None:
+                new.feeders.append(None)
+                continue
             # everything is copied but what is not battle state: the player and the logger
             g = copy.deepcopy(f, {id(f.player): new.agents[s].player, id(f.logger): f.logger})
             g.battle_tag = f"{f.battle_tag}-fork{next(_FORKS)}"
@@ -203,6 +218,8 @@ class _Match:
     def _update(self, first: bool = False) -> None:
         n = self.b.event_count
         for s in (0, 1):
+            if self.feeders[s] is None:
+                continue
             lines = self.b.log(ROLES[s], self.start)
             if first:
                 lines = self.b.header() + lines
@@ -211,7 +228,51 @@ class _Match:
 
     def _requests(self) -> None:
         for s in (0, 1):
-            self.feeders[s].receive_request(self.b.request_json(s))
+            if self.feeders[s] is not None:
+                self.feeders[s].receive_request(self.b.request_json(s))
+
+    def _owed(self) -> None:
+        for s in (0, 1):
+            if self.fast[s]:
+                self.need[s] = not self.b.over and self.b.request_kind(s) != "wait"
+
+    def step_tag(self, s: int) -> str:
+        return f"{self.tag}-{s}"
+
+    def record(self, s: int, step: dict) -> None:
+        player = self.agents[s].player
+        if getattr(player, "record", False):
+            player._steps.setdefault(self.step_tag(s), []).append(step)
+
+    def submit_fast(self, s: int, choice: str) -> None:
+        """A fast seat's choice. The engine refusing it (which the parity tests say it
+        shouldn't) costs the recorded step and plays `default` instead."""
+        self.need[s] = False
+        try:
+            self.resolved |= bool(self.b.submit(s, choice))
+        except ValueError:
+            self.stats.rejected += 1
+            self.stats.fallbacks += 1
+            steps = getattr(self.agents[s].player, "_steps", {}).get(self.step_tag(s))
+            if steps:
+                steps.pop()
+            self.resolved |= bool(self.b.submit(s, "default"))
+
+    def finish_fast(self) -> None:
+        """A finished battle's episode for each recording fast seat, as NeuralPlayer's
+        _battle_finished_callback writes it."""
+        for s in (0, 1):
+            if not self.fast[s]:
+                continue
+            player = self.agents[s].player
+            steps = getattr(player, "_steps", {}).pop(self.step_tag(s), [])
+            if not getattr(player, "record", False) or not steps or self.error is not None:
+                continue
+            w = self.b.winner
+            reward = 0.5 if w not in (0, 1) else float(w == s)
+            fastobs.opponent_labels(self.b, s, steps)
+            final = fastobs.observe(self.b, s)
+            player.episodes.append({"steps": steps, "reward": reward, "final_phi": fastobs.potential(final), "opponent": ROLES[1 - s]})
 
     def advance(self) -> None:
         """After a round: show both sides what happened and their new requests."""
@@ -220,6 +281,7 @@ class _Match:
             self._update()
             if not self.b.over:
                 self._requests()
+            self._owed()
 
     def submit(self, s: int, message: str, neural: bool) -> None:
         choice = choice_text(message)
@@ -269,7 +331,7 @@ class _Match:
     def forget(self) -> None:
         """Drop what the players recorded of a battle that failed (no result to learn from)."""
         for s in (0, 1):
-            tag = self.feeders[s].battle.battle_tag
+            tag = self.step_tag(s) if self.feeders[s] is None else self.feeders[s].battle.battle_tag
             for store in ("_steps", "_pending"):
                 getattr(self.agents[s].player, store, {}).pop(tag, None)
 
@@ -288,6 +350,7 @@ def play(
     seed: int = 0,
     teams_b: list[str] | None = None,
     hook=None,
+    fast: bool | None = None,
 ) -> tuple[list[GameResult], SimStats]:
     """Plays every game, `concurrency` at a time, and returns their results in order.
 
@@ -300,6 +363,10 @@ def play(
     """
     rng = random.Random(seed)
     stats = SimStats()
+    # Network seats read the engine's own observation when pikapro has it (vgcbot.fast);
+    # not under a hook, whose search and branching read the poke-env battles.
+    if fast is None:
+        fast = hook is None and fastobs.available()
     results: list[GameResult | None] = [None] * len(games)
     queue = list(range(len(games)))[::-1]
     live: dict[int, _Match] = {}
@@ -317,7 +384,7 @@ def play(
         if a_side == 1:
             pair.reverse()
         try:
-            live[i] = _Match(games[i], a_side, pair, seed + i, stats)
+            live[i] = _Match(games[i], a_side, pair, seed + i, stats, fast=fast)
         except Exception as e:  # an engine or poke-env failure ends only this game
             stats.errors += 1
             results[i] = GameResult(games[i].label, a_side, None, 0, f"{type(e).__name__}: {e}")
@@ -337,6 +404,17 @@ def play(
         acted: set[int] = set()
         for i, m in live.items():
             for s in (0, 1):
+                if m.fast[s]:
+                    if m.need[s] and not m.over:
+                        acted.add(i)
+                        m.need[s] = False
+                        kind = "preview" if m.b.request_kind(s) == "team_preview" else "turn"
+                        ag = m.agents[s]
+                        try:
+                            pending[id(ag)][kind].append((m, s, ag, fastobs.observe(m.b, s)))
+                        except Exception as e:
+                            m.error = f"{type(e).__name__}: {e}"
+                    continue
                 f = m.feeders[s]
                 if f.pending is None or m.over:
                     continue
@@ -359,18 +437,30 @@ def play(
                 if not items:
                     continue
                 ag = items[0][2]
-                obs = [it[3] for it in items]
+                obs = [fastobs.strip(it[3]) if it[0].fast[it[1]] else it[3] for it in items]
                 if kind == "turn":
                     rows = ag.batcher.act_batch(obs)
-                    for (m, s, _, o), (a1, a2, logp, v) in zip(items, rows):
+                    for (m, s, _, o), x, (a1, a2, logp, v) in zip(items, obs, rows):
                         if m.over:
+                            continue
+                        if m.fast[s]:
+                            m.record(s, {
+                                "kind": "turn", "obs": x, "a1": a1, "a2": a2, "logp": logp, "value": v,
+                                "phi": fastobs.potential(x), "turn": m.b.turn,
+                                "force": m.b.request_kind(s) == "force_switch",
+                            })
+                            m.submit_fast(s, fastobs.choice(o, a1, a2))
                             continue
                         order = ag.player.order_for(m.feeders[s].battle, o, a1, a2, logp, v)
                         m.submit(s, order.message, neural=True)
                 else:
                     rows = ag.batcher.preview_batch(obs)
-                    for (m, s, _, o), (picks, logp, v) in zip(items, rows):
+                    for (m, s, _, o), x, (picks, logp, v) in zip(items, obs, rows):
                         if m.over:
+                            continue
+                        if m.fast[s]:
+                            m.record(s, {"kind": "preview", "obs": x, "picks": picks, "logp": logp, "value": v, "phi": fastobs.potential(x)})
+                            m.submit_fast(s, fastobs.preview_choice(picks))
                             continue
                         m.submit(s, ag.player.preview_message(m.feeders[s].battle, o, picks, logp, v), neural=True)
         # 2. resolve, then retire finished battles
@@ -385,10 +475,14 @@ def play(
                 if m.error is not None:
                     stats.errors += 1
                     m.forget()
+                else:
+                    m.finish_fast()
                 results[i] = m.result()
                 stats.games += 1
                 stats.turns += m.b.turn
                 for f in m.feeders:
+                    if f is None:
+                        continue
                     for k, v in f.quirks.items():
                         stats.quirks[k] = stats.quirks.get(k, 0) + v
                 del live[i]

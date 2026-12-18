@@ -37,3 +37,64 @@ class PoolTeambuilder(Teambuilder):
 
     def yield_team(self) -> str:
         return self.rng.choice(self.teams)
+
+
+# Abilities ------------------------------------------------------------------
+# Showdown's validator lets a Mega Stone holder carry its Mega's ability (Drought
+# on a Charizard with Charizardite Y), and the engine plays it so: sun before it
+# Mega Evolves. Usage statistics list the Mega's ability under the Mega form, so
+# pools built from them had it on the base form. In the game a Pokémon has one of
+# its own abilities; these put that back.
+
+
+def _id(text: str) -> str:
+    return "".join(c for c in text.lower() if c.isalnum())
+
+
+def legal_abilities(species: str) -> list[str]:
+    """The abilities `species` can have (ids, in dex order); [] if unknown."""
+    from poke_env.data import GenData
+
+    entry = GenData.from_gen(9).pokedex.get(_id(species), {})
+    return [_id(a) for a in entry.get("abilities", {}).values()]
+
+
+def ability_usage(paths=None) -> dict[str, dict[str, int]]:
+    """How often each legal ability appears per species in pools (for choosing a replacement)."""
+    counts: dict[str, dict[str, int]] = {}
+    for path in paths or [DATA_DIR / "teams_tournament.packed", DATA_DIR / "teams_regmd.packed"]:
+        for team in load_pool(path):
+            for mon in team.split("]"):
+                f = mon.split("|")
+                if len(f) < 4:
+                    continue
+                sp, ab = _id(f[1] or f[0]), _id(f[3])
+                if ab in legal_abilities(sp):
+                    counts.setdefault(sp, {})[ab] = counts.setdefault(sp, {}).get(ab, 0) + 1
+    return counts
+
+
+def own_ability(species: str, ability: str, usage: dict[str, dict[str, int]] | None = None) -> str:
+    """`ability` if `species` can have it, else its most used legal one (else its first)."""
+    legal = legal_abilities(species)
+    if not legal or _id(ability) in legal:
+        return ability
+    from poke_env.data import GenData
+
+    names = {_id(a): a for a in GenData.from_gen(9).pokedex[_id(species)]["abilities"].values()}
+    seen = (usage or {}).get(_id(species), {})
+    best = max(legal, key=lambda a: (seen.get(a, 0), -legal.index(a)))
+    return names[best]
+
+
+def fix_team(team: str, usage: dict[str, dict[str, int]] | None = None) -> str:
+    """A packed team with every Pokémon's ability one of its own."""
+    mons = []
+    for mon in team.split("]"):
+        f = mon.split("|")
+        if len(f) >= 4:
+            fixed = own_ability(f[1] or f[0], f[3], usage)
+            if _id(fixed) != _id(f[3]):
+                f[3] = fixed
+        mons.append("|".join(f))
+    return "]".join(mons)

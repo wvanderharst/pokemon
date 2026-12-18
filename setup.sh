@@ -49,6 +49,16 @@ elif [ -n "${TORCH_CUDA:-}" ]; then
 fi
 .venv/bin/pip install -r requirements.txt
 
+# pikapro with the bot's observation in Rust (much less CPU per decision), when Rust is
+# installed; without it the Python encoder does the same job, slower. NO_FAST=1 skips it.
+if [ "${NO_FAST:-0}" != "1" ]; then
+  if command -v cargo >/dev/null; then
+    bash scripts/build_pikapro.sh || echo "pikapro build failed: using the Python encoder"
+  else
+    echo "No Rust (https://rustup.rs): using the Python encoder. Later: bash scripts/build_pikapro.sh"
+  fi
+fi
+
 # Team pool and vocabularies are committed; regenerate them for another format:
 #   node scripts/gen_teams.js pokemon-showdown gen9championsvgc2026regmd \
 #        gen9championsrandomdoublesbattle 300 1 packed > data/teams_regmd.packed
@@ -58,7 +68,8 @@ fi
 import pikapro, torch
 from vgcbot.amp import cuda_bf16
 from vgcbot.arena import cuda_unsupported
-print("pikapro", pikapro.__version__, "| torch", torch.__version__, "| CUDA available:", torch.cuda.is_available(),
+from vgcbot import fast
+print("pikapro", pikapro.__version__, "(Rust observation)" if fast.available() else "(Python encoder)", "| torch", torch.__version__, "| CUDA available:", torch.cuda.is_available(),
       "|", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU only")
 if torch.cuda.is_available():
     why = cuda_unsupported()

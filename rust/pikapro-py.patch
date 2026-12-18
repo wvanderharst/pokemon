@@ -1,0 +1,94 @@
+diff --git a/crates/pikapro-py/src/lib.rs b/crates/pikapro-py/src/lib.rs
+index cc77b87..f1d72e8 100644
+--- a/crates/pikapro-py/src/lib.rs
++++ b/crates/pikapro-py/src/lib.rs
+@@ -34,3 +34,5 @@ mod rl;
+ mod session;
+ #[cfg(feature = "python")]
+ mod view;
++#[cfg(feature = "python")]
++mod vgcbot_obs;
+diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
+index 7e75729..672f004 100644
+--- a/crates/pikapro-py/src/python.rs
++++ b/crates/pikapro-py/src/python.rs
+@@ -1261,6 +1261,21 @@ impl PyBattle {
+         self.game.with_view(side, |view| crate::view::view_dict(py, view, format)).map_err(err)?
+     }
+ 
++    /// vgcbot's observation of `side` (`vgcbot.encoder.encode_battle`'s
++    /// dict), from the player's view; `sheets`: open team sheets.
++    #[pyo3(signature = (side, tables, sheets = true))]
++    fn vgc_obs<'py>(
++        &self,
++        py: Python<'py>,
++        side: &Bound<'py, PyAny>,
++        tables: &Bound<'py, crate::vgcbot_obs::VgcTables>,
++        sheets: bool,
++    ) -> PyResult<Bound<'py, PyDict>> {
++        let side = side_arg(side)?;
++        let o = self.vgc_observe(side, tables.get(), sheets).map_err(err)?;
++        crate::vgcbot_obs::obs_dict(py, &o)
++    }
++
+     /// Parses a Showdown choice string against the current request.
+     fn parse_choice(&self, side: &Bound<'_, PyAny>, choice: &str) -> PyResult<PyChoice> {
+         let side = side_arg(side)?;
+@@ -2234,6 +2249,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add_class::<PyChoice>()?;
+     m.add_class::<PyActionSpace>()?;
+     m.add_class::<PyBattle>()?;
++    m.add_class::<crate::vgcbot_obs::VgcTables>()?;
+     m.add_class::<PyRandomPolicy>()?;
+     m.add_class::<PyBattlePool>()?;
+     m.add_class::<PyRandomTeams>()?;
+diff --git a/crates/pikapro-view/src/apply.rs b/crates/pikapro-view/src/apply.rs
+index 4695f12..fb69509 100644
+--- a/crates/pikapro-view/src/apply.rs
++++ b/crates/pikapro-view/src/apply.rs
+@@ -557,6 +557,12 @@ impl PublicTracker {
+ 
+             // HP and status.
+             E::Damage { target, hp, max_hp, status, source } => {
++                // An item it used up before taking damage (a Focus Sash) is not
++                // the one a later `-item` gave it and it used at once (a stolen
++                // White Herb, whose `-enditem` comes right before the `-item`).
++                if self.ctx.item_ended.is_some_and(|(a, _)| same_mon(a, target)) {
++                    self.ctx.item_ended = None;
++                }
+                 if hp == 0 {
+                     // The weather's residual runs an `Update` right after
+                     // its damage (`eachEvent('Weather')`).
+@@ -1318,7 +1324,11 @@ impl PublicTracker {
+         flags.set(MonFlags::FORME_HIDDEN, wild.is_some());
+         let shown = wild.unwrap_or(species);
+         let mut mon = MonView { species: shown, details_species: shown, level, gender, flags, ..MonView::default() };
++        // An Open Team Sheet names the ability (fill_from_sheet below): it can be
++        // one the species alone would not have, as a Mega Stone holder's Mega ability.
++        let sheet_entry = self.ots[side.index()].and_then(|sheet| sheet.mons.get(row as usize).copied());
+         if wild.is_none()
++            && sheet_entry.is_none()
+             && let Some(a) = single_ability(dex, shown)
+         {
+             mon.ability = AbilityState::Known(a);
+@@ -1692,11 +1702,19 @@ impl PublicTracker {
+             list_revealed(&mut side.reveal_order, row);
+         }
+         mon.flags.set(MonFlags::FORME_HIDDEN, false);
++        let sheet_ability = self.ots[si]
++            .and_then(|sheet| sheet.mons.get(row as usize).copied())
++            .filter(|e| e.species == species)
++            .map(|e| e.ability);
++        let side = &mut self.sides[si];
++        let mon = &mut side.mons[row as usize];
+         mon.species = species;
+         mon.details_species = species;
+         mon.level = level;
+         mon.gender = gender;
+-        if let Some(a) = single_ability(dex, species) {
++        // The sheet's ability, when it names this Pokémon's (Showdown lets a Mega
++        // Stone holder have its Mega's); else the one the species must have.
++        if let Some(a) = sheet_ability.or_else(|| single_ability(dex, species)) {
+             mon.base_ability = AbilityState::Known(a);
+             mon.ability = AbilityState::Known(a);
+         }
