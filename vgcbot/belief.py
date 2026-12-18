@@ -20,10 +20,13 @@ calculator is an estimate, not the engine).
 the Rust and the Python observation (it reads only the observation and the log):
 
 * est_x [12, EST_F]: each Pokémon's stats, lowest possible, middle and highest
-  possible (all three exact for ours);
+  possible (all three exact for ours), then the turns it has tried to act asleep
+  and the turns of toxic damage it has taken (of 3 and 8);
 * dmg_x [12, 4, DMG_F]: for the active Pokémon's moves, against each of the two in
   front: least and most damage still possible (share of the target's max HP) and the
-  chance to knock it out from its current HP.
+  chance to knock it out from its current HP; and, for every Pokémon's moves, whether
+  it is the last move that Pokémon used since it came in (a Choice item's lock, what
+  Encore or Disable would hold).
 
 The network gets the ranges, not a guess, and learns itself how to play around them.
 
@@ -67,8 +70,9 @@ NATURE_OF = {v: k for k, v in NATURE_NAMES.items()}
 _NATURES = [(None, None)] + list(NATURE_NAMES)
 _NAT_EFFECT = np.array([[1 if up is None else 2 if c == up else 0 if c == down else 1 for c in range(1, 6)]
                         for up, down in _NATURES])  # [21, 5]
-EST_F = 18  # per stat: lowest possible, middle, highest possible
-DMG_F = 6  # per target in front: least, most damage, KO chance
+EST_F = 20  # per stat: lowest possible, middle, highest possible; then sleep turns, toxic turns
+DMG_F = 7  # per target in front: least, most damage, KO chance; then "the user's last move"
+SLEEP_CAP, TOXIC_CAP = 3, 8
 
 
 @lru_cache(maxsize=4096)
@@ -286,6 +290,11 @@ class Tracker:
         self.evidence = 0  # observations used
         self.void = 0  # observations nothing possible fits (the calculator or the log reading is off): ignored
         self.kinds = {"damage": [0, 0], "speed": [0, 0]}  # [used, void] per kind
+        # per (side, base species): the last move it used since it came in, the turns it
+        # has tried to act asleep, the turns of toxic damage taken since it came in
+        self.last_move: dict[tuple[str, str], str] = {}
+        self.sleep_turns: dict[tuple[str, str], int] = {}
+        self.toxic_turns: dict[tuple[str, str], int] = {}
 
     def copy(self) -> "Tracker":
         return copy.deepcopy(self)
@@ -329,6 +338,10 @@ class Tracker:
         side, _, name = ident.partition(": ")
         return side[:2], name.strip()
 
+    def _sb(self, ident: str) -> tuple[str, str]:
+        """(side, base species) of a Pokémon in the log."""
+        return ident[:2], base_species(self.mons[self._key(ident)].species)
+
     def _mon(self, ident: str) -> _Mon | None:
         return self.mons.get(self._key(ident))
 
@@ -345,6 +358,9 @@ class Tracker:
                 m = self.mons[key] = _Mon(species)
             m.species = species
             m.boosts = {}
+            sb = (key[0], base_species(species))
+            self.last_move.pop(sb, None)  # a Pokémon coming in has used no move yet
+            self.toxic_turns.pop(sb, None)  # and its toxic count starts over
             hp = _hp(p[4]) if len(p) > 4 else None
             if hp:
                 m.hp, m.max_hp = hp
@@ -395,10 +411,18 @@ class Tracker:
             m = self._mon(p[2])
             if m is not None:
                 m.status = p[3]
+                sb = self._sb(p[2])
+                if p[3] == "slp":
+                    self.sleep_turns[sb] = 0
+                elif p[3] == "tox":
+                    self.toxic_turns[sb] = 0
         elif t == "-curestatus":
             m = self._mon(p[2])
             if m is not None:
                 m.status = ""
+                sb = self._sb(p[2])
+                self.sleep_turns.pop(sb, None)
+                self.toxic_turns.pop(sb, None)
         elif t == "-weather":
             w = D.to_id(p[2])
             self.weather = "" if w == "none" else {"snow": "snowscape"}.get(w, w)
@@ -444,7 +468,9 @@ class Tracker:
             if m is not None:
                 m.ability = D.to_id(p[3])
         elif t == "cant":
-            pass
+            if len(p) > 3 and p[3] == "slp" and self._mon(p[2]) is not None:
+                sb = self._sb(p[2])
+                self.sleep_turns[sb] = self.sleep_turns.get(sb, 0) + 1
 
     # -- fighters at the moment of a hit
     def _fighter(self, key: tuple[str, str]) -> tuple[D.Fighter, str] | None:
@@ -472,6 +498,8 @@ class Tracker:
     def _move(self, p: list[str]) -> None:
         line = "|".join(p)
         self._block = None
+        if "[from]" not in line and len(p) >= 4 and self._mon(p[2]) is not None:
+            self.last_move[self._sb(p[2])] = D.to_id(p[3])
         if "[from]" in line or "[still]" in line or len(p) < 4:
             return  # called by another move or ability, or a charging turn
         src = self._key(p[2])
@@ -494,6 +522,9 @@ class Tracker:
         before = m.hp
         m.hp = hp[0]
         if len(p) > 4 and p[4].startswith("[from]"):
+            if "psn" in p[4] and m.status == "tox":
+                sb = (tgt[0], base_species(m.species))
+                self.toxic_turns[sb] = self.toxic_turns.get(sb, 0) + 1
             return
         if self._block is None:
             return
@@ -770,7 +801,16 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
             continue
         fighters[k] = fw
         f, w = fw
-        est[k] = _est_row(f)
+        est[k, :18] = _est_row(f)
+        if tracker is not None:
+            sb = (tracker.me if k < 6 else tracker.foe, base_species(f.species))
+            est[k, 18] = min(tracker.sleep_turns.get(sb, 0), SLEEP_CAP) / SLEEP_CAP
+            est[k, 19] = min(tracker.toxic_turns.get(sb, 0), TOXIC_CAP) / TOXIC_CAP
+            last = tracker.last_move.get(sb)
+            if last:
+                for slot in range(N_MOVE_SLOTS):
+                    if move_name(int(obs["moves"][k, slot])) == last:
+                        dmg[k, slot, 6] = 1.0
     fx = obs["field_x"]
     wi = int(np.argmax(fx[: len(WEATHERS) + 1]))
     weather = D.to_id(WEATHERS[wi - 1].name) if wi > 0 else ""

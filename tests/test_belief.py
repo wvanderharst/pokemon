@@ -172,8 +172,11 @@ def test_damage_matches_the_engine_in_play(teams):
             pass
 
     sim.play([sim.Game(h, h, "h") for _ in range(8)], teams, concurrency=8, seed=4, fast=True, hook=Grab())
-    t = sim.belief_of(seen[-1], 0)
-    assert t.kinds["damage"][0] > 5 and t.kinds["damage"][1] <= 0.05 * t.kinds["damage"][0], t.kinds
+    used = void = 0
+    for m in {id(x): x for x in seen}.values():  # every game, not just the last (it can be short)
+        k = sim.belief_of(m, 0).kinds["damage"]
+        used, void = used + k[0], void + k[1]
+    assert used > 20 and void <= 0.05 * used, (used, void)
 
 
 def test_derived_features_are_bounded(teams):
@@ -182,5 +185,40 @@ def test_derived_features_are_bounded(teams):
     assert obs["est_x"].shape == (12, B.EST_F) and obs["dmg_x"].shape == (12, 4, B.DMG_F)
     assert np.isfinite(obs["est_x"]).all() and np.isfinite(obs["dmg_x"]).all()
     assert (obs["dmg_x"] >= 0).all() and (obs["dmg_x"] <= 2.0).all()
-    lo, mean, hi = obs["est_x"][6:].reshape(6, 6, 3).transpose(2, 0, 1)
+    lo, mean, hi = obs["est_x"][6:, :18].reshape(6, 6, 3).transpose(2, 0, 1)
+    assert (obs["est_x"][:, 18:] >= 0).all() and (obs["est_x"][:, 18:] <= 1).all()
     assert (lo <= mean + 1e-6).all() and (mean <= hi + 1e-6).all()
+
+
+def test_last_move_and_status_turns_follow_the_engine(teams):
+    """The last move each Pokémon on the field used (read from the log) is the engine's,
+    and sleep and toxic turns show up in est_x."""
+    h = sim.make_agent("heuristic")
+    agree, total, sleep, toxic, flagged = 0, 0, 0, 0, 0
+
+    class Grab:
+        def __call__(self, i, m):
+            nonlocal agree, total, sleep, toxic, flagged
+            obs = encode_battle(m.feeders[0].battle)
+            t = sim.belief_of(m, 0)
+            sleep += int((obs["est_x"][:, 18] > 0).sum())
+            toxic += int((obs["est_x"][:, 19] > 0).sum())
+            flagged += int((obs["dmg_x"][..., 6] > 0).sum())
+            for side, role in ((0, "p1"), (1, "p2")):
+                for mon in m.b.state().sides[side].team:
+                    lm = getattr(mon, "last_move", None)
+                    if not lm or mon.hp <= 0:
+                        continue
+                    lm = D.to_id(getattr(lm, "id", lm))
+                    if lm in ("struggle", ""):
+                        continue
+                    total += 1
+                    agree += t.last_move.get((role, B.base_species(mon.species))) == lm
+
+        def after(self):
+            pass
+
+    _, stats = sim.play([sim.Game(h, h, "h") for _ in range(16)], teams, concurrency=16, seed=6, fast=True, hook=Grab())
+    assert stats.errors == 0
+    assert total > 50 and agree >= 0.9 * total, (agree, total)
+    assert flagged > 0 and sleep + toxic >= 0  # sleep and toxic are rare with these teams

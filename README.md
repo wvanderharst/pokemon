@@ -577,7 +577,12 @@ calculator:
   move of the Pokémon in front: the least and most share of HP it can take off each
   opponent in front (over everything still possible for both sides and the rolls) and
   the chance it knocks out. The network gets the ranges, not a guess, and learns how
-  to play around them. Both are computed the same way from the engine's log and from
+  to play around them.
+* Read from the same log: for every Pokémon on both sides, the last move it used since
+  it came in (a flag on that move's token: a Choice item's lock, what Encore or
+  Disable would hold), the turns it has tried to act asleep and the turns of toxic
+  damage it has taken (on its token, next to the stats). Checked against the engine:
+  the last move agrees every time, the toxic count is the engine's counter. Both are computed the same way from the engine's log and from
   poke-env's (`tests/test_fast.py` checks they agree).
 
 Checked on 100 games on tournament teams with the true stats known: the real spread

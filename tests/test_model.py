@@ -137,6 +137,32 @@ def test_checkpoint_without_damage_features_plays_as_before(tmp_path):
     assert torch.allclose(a, b)
 
 
+def test_checkpoint_before_last_move_and_status_turns_plays_as_before():
+    """A checkpoint saved with 6 damage and 18 stat features (before the last-move flag
+    and the sleep and toxic turns) loads with zero weights on the new ones."""
+    from vgcbot.model import upgrade_state_dict
+
+    model = small_model()
+    cfg = model.cfg
+    sd = {k: v.clone() for k, v in model.state_dict().items()}
+    w = sd["move_net.0.weight"]
+    cut = cfg.d_move + MOVE_F + 6
+    sd["move_net.0.weight"] = torch.cat([w[:, :cut], w[:, cut + DMG_F - 6 :]], 1)
+    w = sd["mon_net.0.weight"]
+    cut = cfg.d_species + cfg.d_item + cfg.d_ability + MON_F + 18
+    sd["mon_net.0.weight"] = torch.cat([w[:, :cut], w[:, cut + EST_F - 18 :]], 1)
+    feats = {"move_f": MOVE_F, "mon_f": MON_F, "dmg_f": 6, "est_f": 18}
+    model.load_state_dict(upgrade_state_dict(sd, cfg, feats))
+    model.eval()
+    obs = fake_batch()
+    est, dmg = obs["est_x"].clone(), obs["dmg_x"].clone()
+    est[..., 18:] = 0
+    dmg[..., 6:] = 0
+    with torch.no_grad():
+        a, b = model.encode(obs)[0], model.encode(dict(obs, est_x=est, dmg_x=dmg))[0]
+    assert torch.allclose(a, b)
+
+
 def test_old_checkpoints_are_refused(tmp_path):
     path = tmp_path / "old.pt"
     torch.save({"config": ModelConfig.small().to_dict(), "vocab_sizes": {}, "state_dict": {}}, path)
