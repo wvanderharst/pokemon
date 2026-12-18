@@ -30,7 +30,7 @@ from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .encoder import collate
 from .model import ModelConfig, atomic_save, build_model, save_checkpoint
-from .policy import evaluate, opp_loss, to_torch
+from .policy import evaluate, opp_loss, split_pair, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .teams import load_pool, split_pool
 
@@ -168,8 +168,9 @@ def accuracy(model, batch, idx, bs) -> dict[str, float]:
     for s in range(0, len(idx), bs):
         obs, a1, a2, z, opp = batch(idx[s : s + bs])
         out = evaluate(model, obs, a1, a2)
-        p1 = out.l1.argmax(-1) == a1
-        p2 = out.l2.argmax(-1) == a2
+        b1, b2 = split_pair(out.joint.argmax(-1))  # the best pair
+        p1 = b1 == a1
+        p2 = b2 == a2
         hits1 += p1.sum().item()
         hits2 += p2.sum().item()
         joint += (p1 & p2).sum().item()

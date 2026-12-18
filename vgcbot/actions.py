@@ -8,10 +8,11 @@
 Champions VGC only has Mega Evolution, so g is 0 or 1 in practice; keeping
 poke-env's layout lets us reuse its legality masks and order conversion.
 
-The two slots choose jointly: slot 2 is sampled after slot 1 and knows its
-choice. The joint rules below remove what Showdown would refuse: both slots
-switching to the same Pokémon, both using the gimmick, or both passing when a
-replacement has to come in (both actives fainted, one Pokémon left).
+The two slots choose at once: the network scores every legal pair of actions
+(pair_mask) and one pair is drawn from a single softmax over them. The joint
+rules remove what Showdown would refuse: both slots switching to the same
+Pokémon, both using the gimmick, or both passing when a replacement has to come
+in (both actives fainted, one Pokémon left).
 """
 
 from __future__ import annotations
@@ -67,6 +68,26 @@ def joint_mask_np(mask2: np.ndarray, a1: int) -> np.ndarray:
     if not m.any():
         m[PASS] = True
     return m
+
+
+def pair_mask(mask1: torch.Tensor, mask2: torch.Tensor) -> torch.Tensor:
+    """[B, 107, 107]: legal (slot 1, slot 2) pairs, from the slots' masks [B, 107].
+    Row a1 is joint_mask_np(mask2, a1) where slot 1 may play a1, empty elsewhere.
+    Elementwise only."""
+    n = mask1.shape[1]
+    dev = mask1.device
+    rows = torch.arange(n, device=dev)[None, :, None]
+    cols = torch.arange(n, device=dev)[None, None, :]
+    m = mask2[:, None, :].expand(-1, n, -1)
+    row_switch = (rows >= SWITCH_START) & (rows < SWITCH_END)
+    m = m & ~(row_switch & (cols == rows))
+    m = m & ~((rows >= GIMMICK_START) & (cols >= GIMMICK_START))
+    # after rule one, a pass row still sees all of slot 2's switches (a pass is no switch)
+    any_switch = mask2[:, SWITCH_START:SWITCH_END].any(dim=1)[:, None, None]
+    m = m & ~((rows == PASS) & (cols == PASS) & any_switch)
+    empty = ~m.any(dim=2, keepdim=True)
+    m = m | (empty & (cols == PASS))
+    return m & mask1[:, :, None]
 
 
 def joint_mask_torch(mask2: torch.Tensor, a1: torch.Tensor) -> torch.Tensor:

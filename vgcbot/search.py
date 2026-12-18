@@ -44,18 +44,17 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .actions import joint_mask_torch
 from .batcher import InferenceBatcher
 from .branch import Option, Point, _forced_message, legal_turn, run_points
 from .encoder import collate, encode_battle
-from .policy import _masked, to_torch
+from .policy import joint_logits, split_pair, to_torch
 from .sim import Agent, _Match, make_agent
 
 
 def expand(batcher: InferenceBatcher, obs_list: list[dict], k: int):
-    """For each observation: its k most likely joint actions (the greedy one first; exact:
-    slot 1's top k, then for each slot 2's top k given it), their priors (the policy's
-    probabilities, renormalised over them) and the win probability. One encoder pass."""
+    """For each observation: its k most likely pairs of actions (the best first), their
+    priors (the policy's probabilities, renormalised over them) and the win probability.
+    One encoder pass."""
     if not obs_list:
         return []
     model = batcher.model
@@ -64,28 +63,16 @@ def expand(batcher: InferenceBatcher, obs_list: list[dict], k: int):
         obs = to_torch(collate(obs_list), batcher.device)
         h, mv = model.encode(obs)
         v = model.value(h).float()
-        lp1 = F.log_softmax(_masked(model.slot_logits(h, mv, obs, 0), obs["mask"][:, 0]), -1)
-        k1 = min(k, lp1.shape[1])
-        t1v, t1i = lp1.topk(k1, -1)
-        joint_lp, joint_a1, joint_a2 = [], [], []
-        for j in range(k1):
-            a1 = t1i[:, j]
-            m2 = joint_mask_torch(obs["mask"][:, 1], a1)
-            lp2 = F.log_softmax(_masked(model.slot_logits(h, mv, obs, 1, prev_action=a1), m2), -1)
-            t2v, t2i = lp2.topk(k1, -1)
-            joint_lp.append(t1v[:, j : j + 1] + t2v)
-            joint_a1.append(a1.unsqueeze(1).expand(-1, k1))
-            joint_a2.append(t2i)
-        jl = torch.cat(joint_lp, 1).float().tolist()
-        ja1 = torch.cat(joint_a1, 1).tolist()
-        ja2 = torch.cat(joint_a2, 1).tolist()
+        lj, _ = joint_logits(model, h, mv, obs)
+        tv, ti = F.log_softmax(lj, -1).topk(k, -1)
+        a1, a2 = split_pair(ti)
+        jl, ja1, ja2 = tv.float().tolist(), a1.tolist(), a2.tolist()
     v = v.tolist()
     out = []
     for i in range(n):
-        greedy = (ja1[i][0], ja2[i][0])  # slot 1's best, then slot 2's best given it
-        ranked = sorted(zip(jl[i], ja1[i], ja2[i]), key=lambda t: -t[0])
+        greedy = (ja1[i][0], ja2[i][0])  # the best pair
         seen, cands, lps = set(), [], []
-        for lp, x, y in [(jl[i][0], *greedy)] + ranked:
+        for lp, x, y in zip(jl[i], ja1[i], ja2[i]):
             if (x, y) in seen or lp < -1e8 or not legal_turn(obs_list[i], x, y):
                 continue
             seen.add((x, y))

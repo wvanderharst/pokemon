@@ -19,7 +19,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .actions import N_PICKS, joint_mask_torch
+from .actions import N_ACTIONS, N_PICKS, pair_mask
 from .encoder import N_OPP_CLASSES
 from .model import NEG, VGCTransformer
 
@@ -92,13 +92,12 @@ def opp_loss(opp_logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tens
 @dataclass
 class TurnEval:
     logp: torch.Tensor  # [B] joint log-prob of the stored actions
-    entropy: torch.Tensor  # [B] slot 1 + slot 2
+    entropy: torch.Tensor  # [B] of the distribution over pairs
     value: torch.Tensor  # [B] win probability
     value_logit: torch.Tensor  # [B]
-    zero_avoid: torch.Tensor  # [B] KL from uniform, slot 1 + slot 2
+    zero_avoid: torch.Tensor  # [B] KL from uniform over the legal pairs
     opp_logits: torch.Tensor  # [B, 2, 5]
-    l1: torch.Tensor  # [B, 107] masked logits of slot 1
-    l2: torch.Tensor  # [B, 107] masked logits of slot 2 given a1
+    joint: torch.Tensor  # [B, 107 * 107] masked logits of the pairs (a1 * 107 + a2)
 
 
 @dataclass
@@ -110,36 +109,40 @@ class PreviewEval:
     zero_avoid: torch.Tensor
 
 
+def joint_logits(model: VGCTransformer, h, mv, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
+    """(masked logits [B, 107 * 107] over pairs a1 * 107 + a2, the pair mask flattened)."""
+    m = pair_mask(obs["mask"][:, 0], obs["mask"][:, 1]).flatten(1)
+    return _masked(model.pair_logits(h, mv, obs).flatten(1), m), m
+
+
+def split_pair(idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    return idx // N_ACTIONS, idx % N_ACTIONS
+
+
 @torch.no_grad()
 def act(model: VGCTransformer, obs: dict[str, torch.Tensor], greedy: bool = False, temperature: float = 1.0):
-    """(a1, a2, joint log-prob, win probability) for a batch of turns."""
+    """(a1, a2, joint log-prob, win probability) for a batch of turns: both actions at
+    once, one draw (or the best pair) from a single softmax over the legal pairs."""
     h, mv = model.encode(obs)
-    l1 = _masked(model.slot_logits(h, mv, obs, 0), obs["mask"][:, 0])
-    a1 = _sample(l1, greedy, temperature)
-    m2 = joint_mask_torch(obs["mask"][:, 1], a1)
-    l2 = _masked(model.slot_logits(h, mv, obs, 1, prev_action=a1), m2)
-    a2 = _sample(l2, greedy, temperature)
-    logp = _logp(l1, a1) + _logp(l2, a2)
-    return a1, a2, logp, model.value(h)
+    lj, _ = joint_logits(model, h, mv, obs)
+    idx = _sample(lj, greedy, temperature)
+    a1, a2 = split_pair(idx)
+    return a1, a2, _logp(lj, idx), model.value(h)
 
 
 def evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], a1: torch.Tensor, a2: torch.Tensor) -> TurnEval:
     """Everything training needs about stored turn decisions (with gradients)."""
     h, mv = model.encode(obs)
-    m1 = obs["mask"][:, 0]
-    l1 = _masked(model.slot_logits(h, mv, obs, 0), m1)
-    m2 = joint_mask_torch(obs["mask"][:, 1], a1)
-    l2 = _masked(model.slot_logits(h, mv, obs, 1, prev_action=a1), m2)
+    lj, m = joint_logits(model, h, mv, obs)
     vl = model.value_logit(h)
     return TurnEval(
-        logp=_logp(l1, a1) + _logp(l2, a2),
-        entropy=_entropy(l1) + _entropy(l2),
+        logp=_logp(lj, a1 * N_ACTIONS + a2),
+        entropy=_entropy(lj),
         value=torch.sigmoid(vl),
         value_logit=vl,
-        zero_avoid=kl_from_uniform(l1, m1) + kl_from_uniform(l2, m2),
+        zero_avoid=kl_from_uniform(lj, m),
         opp_logits=model.opp_action_logits(h, mv, obs),
-        l1=l1,
-        l2=l2,
+        joint=lj,
     )
 
 

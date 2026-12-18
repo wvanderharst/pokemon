@@ -43,8 +43,9 @@ import torch.nn.functional as F
 from .actions import N_ACTIONS, N_GIMMICKS, N_MOVES, N_PICKS, N_TARGETS, move_logit_index
 from .encoder import FIELD_F, MON_F, MOVE_F, N_OPP_CLASSES, N_TOKENS_MON
 
-ARCH = 2  # bump when checkpoints stop being compatible
+ARCH = 3  # bump when checkpoints stop being compatible (3: one score per pair of actions)
 
+PAIR_DIM = 64  # size of the action embeddings whose products score pairs of actions
 N_QUERY = 4  # actor0, actor1, critic, preview
 Q_ACTOR0, Q_ACTOR1, Q_CRITIC, Q_PREVIEW = range(N_QUERY)
 MON0 = N_QUERY
@@ -160,8 +161,7 @@ class VGCTransformer(nn.Module):
         side = torch.cat([torch.zeros(6, dtype=torch.long), torch.ones(6, dtype=torch.long)])
         self.register_buffer("side", side, persistent=False)
 
-        # Slot policy heads.
-        self.prev_action_emb = nn.Embedding(N_ACTIONS + 1, d)
+        # Slot policy heads: each slot's own score for each of its actions ...
         self.pass_head = mlp(d, d, 1)
         self.switch_q = nn.Linear(d, d)
         self.switch_k = nn.Linear(d, d)
@@ -169,6 +169,18 @@ class VGCTransformer(nn.Module):
         self.move_head = mlp(2 * d, d, N_GIMMICKS * N_TARGETS)
         self.target_q = nn.Linear(2 * d, d)
         self.target_k = nn.Linear(d, d)
+        # ... and how well two actions go together: an embedding of every action of a
+        # slot, the pair's score their scaled dot product (pair_logits)
+        r = PAIR_DIM
+        self.pair_q = nn.ModuleList(nn.Linear(d, r) for _ in range(2))
+        self.pair_pass = nn.Parameter(torch.zeros(2, r))
+        self.pair_switch = nn.Linear(d, r)
+        self.pair_move = nn.Linear(d, r)
+        self.pair_target = nn.Linear(d, r)
+        self.pair_gimmick = nn.Parameter(torch.zeros(N_GIMMICKS, r))
+        self.pair_out = nn.ModuleList(nn.Linear(r, r) for _ in range(2))
+        nn.init.zeros_(self.pair_out[1].weight)  # pairs start out as the sum of the slots' scores
+        nn.init.zeros_(self.pair_out[1].bias)
 
         # Value (win probability) and opponent-action heads.
         self.value_head = mlp(d, d, 1)
@@ -236,14 +248,11 @@ class VGCTransformer(nn.Module):
         move_vec: torch.Tensor,
         obs: dict[str, torch.Tensor],
         slot: int,
-        prev_action: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Unmasked logits [B, 107] for one active slot."""
+        """Unmasked logits [B, 107]: one active slot's own score for each action."""
         h = h.float()
         B, d = h.shape[0], h.shape[-1]
         q = h[:, Q_ACTOR0 + slot]
-        if prev_action is not None:
-            q = q + self.prev_action_emb(prev_action)
         mons = h[:, MON0:MOVE0]  # [B, 12, D]
 
         logits = torch.full((B, N_ACTIONS), NEG, device=h.device, dtype=torch.float32)
@@ -262,6 +271,35 @@ class VGCTransformer(nn.Module):
         move_logits = base + tgt.unsqueeze(2)
         # .float(): under autocast the heads' Linear layers return bf16 (scatter needs one dtype)
         return logits.scatter(1, self.move_index.view(1, -1).expand(B, -1), move_logits.reshape(B, -1).float())
+
+    def action_embed(self, h: torch.Tensor, obs: dict[str, torch.Tensor], slot: int) -> torch.Tensor:
+        """[B, 107, PAIR_DIM]: each action of a slot, from what it involves (the Pokémon
+        switched in; the move, its target and the gimmick) and the slot's query."""
+        h = h.float()
+        B = h.shape[0]
+        mons = h[:, MON0:MOVE0]
+        # .float(): under autocast the Linear layers return bf16 (scatter needs one dtype)
+        q = self.pair_q[slot](h[:, Q_ACTOR0 + slot]).float()               # [B, r]
+        r = q.shape[-1]
+        e = q.new_zeros(B, N_ACTIONS, r)
+        e[:, 0] = self.pair_pass[slot].float()
+        e[:, 1:7] = self.pair_switch(mons[:, :6]).float()
+        moves = self.pair_move(h[:, MOVE0 + N_MOVES * slot : MOVE0 + N_MOVES * (slot + 1)]).float()  # [B, 4, r]
+        targets = self.pair_target(_gather_tokens(mons, obs["target_idx"])).float()                 # [B, 5, r]
+        mv = moves[:, :, None, None] + self.pair_gimmick.float()[None, None, :, None] + targets[:, None, None]
+        e = e.scatter(1, self.move_index.view(1, -1, 1).expand(B, -1, r), mv.reshape(B, -1, r))
+        return F.gelu(e + q[:, None])
+
+    def pair_logits(self, h: torch.Tensor, move_vec: torch.Tensor, obs: dict[str, torch.Tensor]) -> torch.Tensor:
+        """[B, 107, 107] unmasked: the score of each pair (slot 1's action, slot 2's).
+        Each slot's own score plus how well the two go together; both are chosen at once,
+        from one softmax over the legal pairs (policy.act)."""
+        u1 = self.slot_logits(h, move_vec, obs, 0)
+        u2 = self.slot_logits(h, move_vec, obs, 1)
+        e1 = self.pair_out[0](self.action_embed(h, obs, 0))
+        e2 = self.pair_out[1](self.action_embed(h, obs, 1))
+        inter = torch.bmm(e1.float(), e2.float().transpose(1, 2)) / math.sqrt(e1.shape[-1])
+        return u1[:, :, None] + u2[:, None, :] + inter.float()
 
     def opp_action_logits(
         self, h: torch.Tensor, move_vec: torch.Tensor, obs: dict[str, torch.Tensor]
@@ -333,13 +371,22 @@ def save_checkpoint(path, model: VGCTransformer, **extra) -> None:
 def load_checkpoint(path, device: str | torch.device = "cpu") -> tuple[VGCTransformer, dict]:
     ck = torch.load(path, map_location=device, weights_only=False)
     arch = ck.get("arch", 1)
-    if arch != ARCH:
+    if arch not in (2, ARCH):
         raise ValueError(
             f"{path} holds a version {arch} model; this code builds version {ARCH}. "
             "Train a new one (train_bc / train_ppo)."
         )
     model = VGCTransformer(ModelConfig(**ck["config"]), ck["vocab_sizes"])
-    model.load_state_dict(upgrade_state_dict(ck["state_dict"], model.cfg, ck.get("features")))
+    sd = upgrade_state_dict(ck["state_dict"], model.cfg, ck.get("features"))
+    if arch == 2:
+        # Version 2 chose slot 2 after slot 1 (prev_action_emb). Everything else carries
+        # over (encoder, each slot's own scores, value, preview, opponent heads); the
+        # pair embeddings start fresh, adding nothing until training moves them.
+        sd = {k: v for k, v in sd.items() if not k.startswith("prev_action_emb")}
+        missing, unexpected = model.load_state_dict(sd, strict=False)
+        assert not unexpected and all(k.startswith("pair_") for k in missing), (missing, unexpected)
+    else:
+        model.load_state_dict(sd)
     return model.to(device), ck
 
 

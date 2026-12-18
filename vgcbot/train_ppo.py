@@ -430,6 +430,10 @@ def main(argv=None):
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.01)
+    ap.add_argument("--ent-coef-start", type=float, default=None,
+                    help="entropy bonus at iteration 1, going linearly to --ent-coef over --ent-decay-iters "
+                         "(a fresh network explores longer)")
+    ap.add_argument("--ent-decay-iters", type=int, default=300)
     # Jaxcalibur's zero-avoiding term. At 0.005 it flattened our policy (turn entropy
     # 0.5 -> 1.0 in 40 iterations, and no gain over the BC start), so it is kept small.
     ap.add_argument("--za-coef", type=float, default=0.0005, help="zero-avoiding KL-from-uniform weight")
@@ -540,7 +544,11 @@ def main(argv=None):
         procs = start_local_servers(args.showdown_dir, args.ports, log_dir=out)
     log = open(out / "log.jsonl", "a")
     try:
+        ent_end = args.ent_coef
         for it in range(start, args.iters + 1):
+            if args.ent_coef_start is not None:
+                f = min(1.0, (it - 1) / max(args.ent_decay_iters, 1))
+                args.ent_coef = args.ent_coef_start + f * (ent_end - args.ent_coef_start)
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
             extra, mean_batch, n_games = {}, None, None
@@ -596,6 +604,7 @@ def main(argv=None):
                 "win_rate": {k: round(w / max(n, 1), 3) for k, (w, n) in results.items()},
                 **extra,
                 **{k: round(v, 4) for k, v in stats.items()},
+                "ent_coef": round(args.ent_coef, 5),
                 "za_coef": round(za_used, 6),
                 "za_preview_coef": round(zap_used, 6),
                 "support": support,
