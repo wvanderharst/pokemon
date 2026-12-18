@@ -3,7 +3,9 @@
 # A fresh network plays close to at random, so it tries everything; the entropy bonus
 # starts high (ENT_START) and comes down to 0.01 over ENT_DECAY iterations, so it keeps
 # exploring for a while before it settles. The heuristic is one of its opponents, never
-# its teacher. Both slots choose at once (one softmax over the legal pairs of actions).
+# its teacher, and once it wins half its games against it (DROP_HEUR, over 5 iterations)
+# it trains against itself and its past selves only, with a check match against the
+# heuristic every 10 iterations. Both slots choose at once (one softmax over the legal pairs of actions).
 # Safe to stop and run again (--resume); BRANCH>0 on a later run turns on branching.
 #
 #   ITERS=1000 bash scripts/train_scratch.sh [runs/scratch]
@@ -20,8 +22,9 @@ ENT_DECAY=${ENT_DECAY:-300}
 ZA=${ZA:-0.0015}
 ZA_MAX_ENT=${ZA_MAX_ENT:-1.4}
 BRANCH=${BRANCH:-0}
+DROP_HEUR=${DROP_HEUR:-0.5}
 mkdir -p "$OUT"
 python -m vgcbot.train_ppo --resume --model "$MODEL" --teams "$TEAMS" --ent-coef-start "$ENT_START" \
     --ent-decay-iters "$ENT_DECAY" --za-coef "$ZA" --za-adapt --za-max-entropy "$ZA_MAX_ENT" --workers "$WORKERS" \
-    --branch-frac "$BRANCH" --battles-per-iter 512 --iters "$ITERS" --minibatch "$MINIBATCH" \
+    --branch-frac "$BRANCH" --drop-heuristic-at "$DROP_HEUR" --battles-per-iter 512 --iters "$ITERS" --minibatch "$MINIBATCH" \
     --out "$OUT/ppo" 2>&1 | tee -a "$OUT/ppo.log"

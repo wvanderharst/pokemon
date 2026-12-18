@@ -121,6 +121,26 @@ def build_batches(episodes: list[dict], gamma: float, lam: float, shaping: float
     return finish(turns), finish(previews)
 
 
+def recent_rows(path: Path, n: int) -> list[dict]:
+    """The last `n` rows of a log.jsonl."""
+    if not path.exists():
+        return []
+    return [json.loads(r) for r in path.read_text().splitlines()[-n:] if r]
+
+
+def heuristic_check(model, teams: list[str], n: int, it: int) -> dict:
+    """A check match against the heuristic, not trained on: the policy as it plays in
+    training (sampled), `n` games."""
+    from . import sim
+
+    b = InferenceBatcher(copy.deepcopy(model).eval(), max_batch=512)
+    me, heur = sim.make_agent("neural", b, name="check"), sim.make_agent("heuristic")
+    results, _ = sim.play([sim.Game(me, heur, "heuristic") for _ in range(n)], teams, concurrency=64,
+                          seed=10_000 + it)
+    ok = [r for r in results if r.error is None]
+    return {"games": len(ok), "win_rate": round(sum(r.score for r in ok) / max(len(ok), 1), 3)}
+
+
 # ------------------------------------------------------------------ update
 def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
     model.train()
@@ -422,6 +442,12 @@ def main(argv=None):
     ap.add_argument("--battles-per-iter", type=int, default=256)
     ap.add_argument("--iters", type=int, default=100)
     ap.add_argument("--mix", default="self:0.6,past:0.25,heuristic:0.15")
+    ap.add_argument("--drop-heuristic-at", type=float, default=None,
+                    help="once the win rate against the heuristic, averaged over 5 iterations, reaches this, "
+                         "train only against itself and its past selves (pikapro only); a check match against "
+                         "the heuristic every --heuristic-check-every iterations keeps measuring it")
+    ap.add_argument("--heuristic-check-every", type=int, default=10)
+    ap.add_argument("--heuristic-check-games", type=int, default=100)
     ap.add_argument("--league-size", type=int, default=8)
     ap.add_argument("--snapshot-every", type=int, default=10)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -512,6 +538,8 @@ def main(argv=None):
             za = ZeroAvoid(**{**st["za"], "max_entropy": args.za_max_entropy})
         if "za_preview" in st:
             za_preview = ZeroAvoid(**st["za_preview"])
+        if st.get("mix"):
+            args.mix = st["mix"]  # the heuristic may have been dropped (--drop-heuristic-at)
         log_path = out / "log.jsonl"
         if log_path.exists():  # drop rows of iterations after the saved state
             rows = [r for r in log_path.read_text().splitlines() if r and json.loads(r)["iter"] < start]
@@ -611,13 +639,32 @@ def main(argv=None):
             }
             if args.branch_frac > 0:
                 row["branch"] = branch_log(recs, bstats)
+            if args.drop_heuristic_at is not None and args.engine == "pikapro":
+                heur = "heuristic" in parse_mix(args.mix)
+                if heur:
+                    recent = [r["win_rate"]["heuristic"] for r in recent_rows(out / "log.jsonl", 4)
+                              if "heuristic" in r.get("win_rate", {})]
+                    recent.append(row["win_rate"].get("heuristic", 0.0))
+                    if len(recent) >= 5 and sum(recent) / len(recent) >= args.drop_heuristic_at:
+                        args.mix = ",".join(f"{k}:{v}" for k, v in parse_mix(args.mix).items() if k != "heuristic")
+                        row["dropped_heuristic"] = {"mean_win_rate_5": round(sum(recent) / len(recent), 3), "mix": args.mix}
+                        print(f"win rate against the heuristic {sum(recent) / len(recent):.3f} over 5 iterations: "
+                              f"training against itself only from now on ({args.mix})", flush=True)
+                        if workers is not None:
+                            workers.close()
+                            workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
+                                                     concurrency=args.concurrency,
+                                                     device=str(pick_device(args.worker_device)),
+                                                     max_batch=args.max_batch, branch=branch_settings(args))
+                elif it % args.heuristic_check_every == 0:
+                    row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it)
             save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
             if it % args.snapshot_every == 0:
                 snap = out / f"iter_{it:05d}.pt"
                 save_checkpoint(snap, model, stage="ppo", iter=it, format=args.format)
                 league.add(f"iter_{it}", model, snap)
             atomic_save({"iter": it, "model": model.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
-                         "za": za.state(), "za_preview": za_preview.state(),
+                         "za": za.state(), "za_preview": za_preview.state(), "mix": args.mix,
                          "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
                                  "torch": torch.get_rng_state()}}, state_path)
             print(json.dumps(row), flush=True)
