@@ -236,8 +236,10 @@ class Counted:
     """Scores positions by counting chance (see the module docstring)."""
 
     def __init__(self, batcher: InferenceBatcher, *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
-                 candidates2: int = 3, opponent_options2: int = 3, uncertain: int = 2, seed: int = 0):
+                 candidates2: int = 3, opponent_options2: int = 3, uncertain: int = 2, min_weight: float = 0.02,
+                 seed: int = 0):
         self.batcher = batcher
+        self.min_weight = min_weight  # opponent replies and outcomes less likely than this are not played
         self.k, self.o, self.depth = candidates, opponent_options, depth
         self.k2, self.o2, self.uncertain = candidates2, opponent_options2, uncertain
         self.rng = random.Random(seed)
@@ -254,10 +256,13 @@ class Counted:
             return
         k, o = (self.k, self.o) if level == 1 else (self.k2, self.o2)
         mine = expand(self.batcher, [n.obs for n in nodes], k)
-        theirs = expand(self.batcher, [encode_battle(n.m.feeders[1 - n.side].battle) for n in nodes], o)
+        theirs = expand(self.batcher, [encode_battle(n.m.feeders[1 - n.side].battle) for n in nodes], o, absolute=True)
         for i, n in enumerate(nodes):
             n.cands = cands[i] if cands is not None else mine[i][0]
-            n.opp = list(zip(theirs[i][0], theirs[i][1]))
+            opp = [(c, float(p)) for c, p in zip(theirs[i][0], theirs[i][1])]
+            kept = [x for x in opp if x[1] >= self.min_weight] or opp[:1]  # only replies with weight
+            tot = sum(p for _, p in kept) or 1.0
+            n.opp = [(c, p / tot) for c, p in kept]
         # 2. every pairing once under a neutral fate
         probes = []  # (node, cand index, opp index, job)
         for n in nodes:
@@ -361,7 +366,8 @@ class Counted:
                     s, i = ids[key]
                     fate[s][i] = v
             out.append((w, fate))
-        return out
+        kept = [x for x in out if x[0] >= self.min_weight]  # only outcomes with weight
+        return kept or [max(out, key=lambda x: x[0])]
 
     def _values(self, jobs: list[_Job], level: int) -> list[float | None]:
         out: list[float | None] = [None] * len(jobs)
@@ -397,10 +403,12 @@ class CountedLookahead:
     """sim.play hook, like vgcbot.search.Lookahead, with Counted's search."""
 
     def __init__(self, agents: list[Agent], *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
-                 candidates2: int = 3, opponent_options2: int = 3, margin: float = 0.0, seed: int = 0, **_):
+                 candidates2: int = 3, opponent_options2: int = 3, min_weight: float = 0.02, margin: float = 0.0,
+                 seed: int = 0, **_):
         self.seats = {id(a): a for a in agents}
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth,
-                         candidates2=candidates2, opponent_options2=opponent_options2)
+                         candidates2=candidates2, opponent_options2=opponent_options2,
+                         min_weight=min_weight)
         self.margin = margin
         self.rng = random.Random(seed)
         self._models: dict[int, Agent] = {}

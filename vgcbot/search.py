@@ -51,10 +51,10 @@ from .policy import joint_logits, split_pair, to_torch
 from .sim import Agent, _Match, make_agent
 
 
-def expand(batcher: InferenceBatcher, obs_list: list[dict], k: int):
+def expand(batcher: InferenceBatcher, obs_list: list[dict], k: int, absolute: bool = False):
     """For each observation: its k most likely pairs of actions (the best first), their
-    priors (the policy's probabilities, renormalised over them) and the win probability.
-    One encoder pass."""
+    priors (the policy's probabilities, renormalised over them; with `absolute`, as the
+    policy gives them) and the win probability. One encoder pass."""
     if not obs_list:
         return []
     model = batcher.model
@@ -82,6 +82,9 @@ def expand(batcher: InferenceBatcher, obs_list: list[dict], k: int):
                 break
         if not cands:
             cands, lps = [greedy], [0.0]
+        if absolute:
+            out.append((cands, np.exp(np.array(lps)), v[i]))
+            continue
         prior = np.exp(np.array(lps) - max(lps))
         out.append((cands, prior / prior.sum(), v[i]))
     return out
@@ -432,6 +435,8 @@ def main(argv=None):
     ap.add_argument("--depth", type=int, default=1, help="counted: turns searched (1 or 2)")
     ap.add_argument("--candidates2", type=int, default=3, help="counted, depth 2: our pairs on the second turn")
     ap.add_argument("--opponent-options2", type=int, default=3, help="counted, depth 2: theirs on the second turn")
+    ap.add_argument("--min-weight", type=float, default=0.02,
+                    help="counted: opponent replies and outcomes less likely than this are not played")
     ap.add_argument("--simulations", type=int, default=32, help="mcts: simulations per decision")
     ap.add_argument("--c-puct", type=float, default=1.0, help="mcts: exploration weight")
     ap.add_argument("--candidates", type=int, default=4)
@@ -457,7 +462,8 @@ def main(argv=None):
 
         look = CountedLookahead([a], candidates=args.candidates, opponent_options=args.opponent_options,
                                 depth=args.depth, candidates2=args.candidates2,
-                                opponent_options2=args.opponent_options2, margin=args.margin, seed=args.seed)
+                                opponent_options2=args.opponent_options2, min_weight=args.min_weight,
+                                margin=args.margin, seed=args.seed)
     elif args.mode == "mcts":
         look = MCTS([a], simulations=args.simulations, candidates=args.candidates, c_puct=args.c_puct, seed=args.seed)
     else:
@@ -472,7 +478,8 @@ def main(argv=None):
         extra = {"simulations": args.simulations, "search_errors": look.errors,
                  "mean_depth": round(float(np.mean(look.depths)), 2) if look.depths else None}
     elif args.mode == "counted":
-        extra = {"depth": args.depth, "opponent_options": args.opponent_options, "copies": look.copies,
+        extra = {"depth": args.depth, "opponent_options": args.opponent_options, "min_weight": args.min_weight,
+                 "copies": look.copies,
                  "copies_per_decision": round(look.copies / max(look.decisions, 1), 1)}
     else:
         extra = {"horizon": args.horizon, "playouts": args.playouts}
