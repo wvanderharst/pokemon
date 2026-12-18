@@ -215,7 +215,7 @@ class RolloutWorkers:
         setup = WorkerSetup(model.cfg.to_dict(), dict(model.vocab_sizes), list(teams), dict(mix), concurrency,
                             device, threads, max_batch, dict(branch) if branch else None, remote)
         self.remote = remote
-        self.gather_ms = 20.0  # how long the inference server waits for the other workers' requests
+        self.gather_ms = 4.0  # how long the inference server waits for the other workers' requests
         self.served = {"requests": 0, "passes": 0, "rows": 0, "seconds": 0.0}
         ctx = mp.get_context("spawn")
         self.conns, self.procs = [], []
