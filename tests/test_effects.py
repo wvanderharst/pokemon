@@ -6,6 +6,7 @@ import torch
 from poke_env.battle import Move
 
 from vgcbot import encoder as enc
+from vgcbot.belief import DMG_F, EST_F
 from vgcbot.model import ModelConfig, build_model, upgrade_state_dict
 from vgcbot.support import preview_table, preview_usage, support_table
 from vgcbot.vocab import Vocab
@@ -70,12 +71,13 @@ def test_old_checkpoint_upgrade_changes_nothing():
     old_move = 67
     sd = {k: v.clone() for k, v in model.state_dict().items()}
     w = sd["move_net.0.weight"]
-    sd["move_net.0.weight"] = w[:, : w.shape[1] - enc.MOVE_EXTRA_F]  # as saved before move_extra
-    new = upgrade_state_dict(sd, cfg, {"move_f": old_move, "mon_f": enc.MON_F})
+    cut = cfg.d_move + enc.MOVE_F
+    sd["move_net.0.weight"] = torch.cat([w[:, : cut - enc.MOVE_EXTRA_F], w[:, cut:]], 1)  # as saved before move_extra
+    new = upgrade_state_dict(sd, cfg, {"move_f": old_move, "mon_f": enc.MON_F, "dmg_f": DMG_F, "est_f": EST_F})
     model.load_state_dict(new)
-    x = torch.randn(3, 12, 4, enc.MOVE_F)
+    x = torch.randn(3, 12, 4, enc.MOVE_F + DMG_F)
     x0 = x.clone()
-    x0[..., -enc.MOVE_EXTRA_F:] = 0
+    x0[..., enc.MOVE_F - enc.MOVE_EXTRA_F : enc.MOVE_F] = 0
     mv = torch.zeros(3, 12, 4, dtype=torch.long)
     emb = model.move_emb(mv)
     a = model.move_net(torch.cat([emb, x], -1))

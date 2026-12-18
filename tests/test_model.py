@@ -3,6 +3,7 @@ import pytest
 import torch
 
 from vgcbot.actions import N_ACTIONS, N_PICKS, joint_mask_torch
+from vgcbot.belief import DMG_F, EST_F
 from vgcbot.encoder import FIELD_F, MON_F, MOVE_F, N_OPP_CLASSES
 from vgcbot.model import ModelConfig, build_model, load_checkpoint, save_checkpoint
 from vgcbot.policy import act, evaluate, kl_from_uniform, opp_loss, preview_act, preview_evaluate, to_torch
@@ -24,6 +25,8 @@ def fake_batch(B=8, seed=0):
         "mon_x": rng.random((B, 12, MON_F), dtype=np.float32),
         "move_x": rng.random((B, 12, 4, MOVE_F), dtype=np.float32),
         "field_x": rng.random((B, FIELD_F), dtype=np.float32),
+        "est_x": rng.random((B, 12, EST_F), dtype=np.float32),
+        "dmg_x": rng.random((B, 12, 4, DMG_F), dtype=np.float32),
         "present": present,
         "own_active_idx": np.tile([0, 1], (B, 1)),
         "target_idx": np.tile([1, 0, -1, 6, 7], (B, 1)),
@@ -109,6 +112,29 @@ def test_checkpoint_round_trip(tmp_path):
     b = act(loaded.eval(), obs, greedy=True)
     assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1])
     assert meta["stage"] == "test"
+
+
+def test_checkpoint_without_damage_features_plays_as_before(tmp_path):
+    """A checkpoint saved before est_x / dmg_x loads with zero weights on them: it plays
+    as it did, whatever those inputs hold."""
+    from vgcbot.model import upgrade_state_dict
+
+    model = small_model()
+    cfg = model.cfg
+    sd = {k: v.clone() for k, v in model.state_dict().items()}
+    w = sd["move_net.0.weight"]
+    cut = cfg.d_move + MOVE_F
+    sd["move_net.0.weight"] = torch.cat([w[:, :cut], w[:, cut + DMG_F :]], 1)
+    w = sd["mon_net.0.weight"]
+    cut = cfg.d_species + cfg.d_item + cfg.d_ability + MON_F
+    sd["mon_net.0.weight"] = torch.cat([w[:, :cut], w[:, cut + EST_F :]], 1)
+    model.load_state_dict(upgrade_state_dict(sd, cfg, {"move_f": MOVE_F, "mon_f": MON_F}))
+    model.eval()
+    obs = fake_batch()
+    zero = dict(obs, est_x=torch.zeros_like(obs["est_x"]), dmg_x=torch.zeros_like(obs["dmg_x"]))
+    with torch.no_grad():
+        a, b = model.encode(obs)[0], model.encode(zero)[0]
+    assert torch.allclose(a, b)
 
 
 def test_old_checkpoints_are_refused(tmp_path):

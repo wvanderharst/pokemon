@@ -9,7 +9,7 @@ index cc77b87..f1d72e8 100644
 +#[cfg(feature = "python")]
 +mod vgcbot_obs;
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
-index 7e75729..672f004 100644
+index 7e75729..c6d9f8c 100644
 --- a/crates/pikapro-py/src/python.rs
 +++ b/crates/pikapro-py/src/python.rs
 @@ -1261,6 +1261,21 @@ impl PyBattle {
@@ -34,7 +34,25 @@ index 7e75729..672f004 100644
      /// Parses a Showdown choice string against the current request.
      fn parse_choice(&self, side: &Bound<'_, PyAny>, choice: &str) -> PyResult<PyChoice> {
          let side = side_arg(side)?;
-@@ -2234,6 +2249,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -1302,6 +1317,17 @@ impl PyBattle {
+         PyBattle { game: self.game.clone() }
+     }
+ 
++    /// Gives Pokémon `id` (its index in the registered team) of `side` the stat
++    /// points `points` (HP, Atk, Def, SpA, SpD, Spe; Champions points, 0 to 32)
++    /// and `nature`, keeping its HP fraction. For a search's copy of a battle.
++    fn respec(&mut self, side: &Bound<'_, PyAny>, id: u8, points: [u8; 6], nature: &str) -> PyResult<bool> {
++        let side = side_arg(side)?;
++        let nature = pikapro_data::Nature::from_name(nature)
++            .ok_or_else(|| PyValueError::new_err(format!("unknown nature {nature}")))?;
++        let evs = pikapro_data::Stats(points.map(pikapro::stats::stat_points_to_evs));
++        Ok(self.game.battle.respec(side, id, evs, nature))
++    }
++
+     fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyBattle {
+         self.__copy__()
+     }
+@@ -2234,6 +2260,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_class::<PyChoice>()?;
      m.add_class::<PyActionSpace>()?;
      m.add_class::<PyBattle>()?;
@@ -92,3 +110,48 @@ index 4695f12..fb69509 100644
              mon.base_ability = AbilityState::Known(a);
              mon.ability = AbilityState::Known(a);
          }
+diff --git a/crates/pikapro/src/battle.rs b/crates/pikapro/src/battle.rs
+index ee52c2c..a1047ac 100644
+--- a/crates/pikapro/src/battle.rs
++++ b/crates/pikapro/src/battle.rs
+@@ -269,6 +269,40 @@ impl Battle {
+         &self.state
+     }
+ 
++    /// Gives the Pokémon with stable id `id` on `side` other EVs and nature, as if
++    /// built that way: its stats are recomputed for its current species, its HP
++    /// keeps the same fraction. For a search's copy of a battle, so that the
++    /// opponent's hidden spreads come from a belief, not from the real battle.
++    /// Returns false (changing nothing) when there is no such Pokémon.
++    pub fn respec(&mut self, side: SideId, id: u8, evs: Stats<u8>, nature: pikapro_data::Nature) -> bool {
++        let dex = &self.format.dex;
++        let Some(mon) = self.state.side_mut(side).team.iter_mut().find(|m| m.id == id) else {
++            return false;
++        };
++        let data = dex.species(mon.species);
++        mon.evs = evs;
++        mon.nature = nature;
++        let old_max = mon.max_hp().max(1) as u32;
++        let new_max = match data.max_hp {
++            Some(hp) => hp,
++            None => calc_stat(Stat::Hp, data.base_stats[Stat::Hp], mon.ivs[Stat::Hp], evs[Stat::Hp], mon.level, nature),
++        };
++        if mon.hp > 0 {
++            mon.hp = ((mon.hp as u32 * new_max as u32 + old_max / 2) / old_max).clamp(1, new_max as u32) as u16;
++        }
++        mon.stats[Stat::Hp] = new_max;
++        mon.set_stats[Stat::Hp] = new_max;
++        if !mon.volatiles.has(crate::state::Volatiles::TRANSFORMED) {
++            for stat in [Stat::Atk, Stat::Def, Stat::SpA, Stat::SpD, Stat::Spe] {
++                let v = calc_stat(stat, data.base_stats[stat], mon.ivs[stat], evs[stat], mon.level, nature);
++                mon.stats[stat] = v;
++                mon.set_stats[stat] = v;
++            }
++            mon.speed = mon.stats[Stat::Spe] as i32;
++        }
++        true
++    }
++
+     /// The seed of the battle's current random stream: the one it was
+     /// created with ([`BattleOptions::seed`]) or, for a [`Battle::fork`],
+     /// the fork's. Replaying a battle takes its format, teams, choices and

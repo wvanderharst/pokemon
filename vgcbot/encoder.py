@@ -557,7 +557,19 @@ def opponent_action_labels(
     return labels
 
 
-def encode_battle(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.ndarray]:
+def encode_battle(battle: DoubleBattle, vocab: Vocab | None = None, derived: bool = True) -> dict[str, np.ndarray]:
+    """The network's input for `battle`. With `derived` (the default) also est_x and dmg_x
+    (vgcbot.belief): the opponents' estimated stats, read from the battle's log by a
+    tracker kept on the battle (so copies of the battle carry it), and damage matchups."""
+    obs = _encode(battle, vocab)
+    if derived:
+        from .belief import derive, tracker_for
+
+        obs = derive(obs, tracker_for(battle))
+    return obs
+
+
+def _encode(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.ndarray]:
     vocab = vocab or default_vocab()
     own = own_team(battle)
     opp = opponent_team(battle)

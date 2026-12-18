@@ -42,8 +42,9 @@ class Compare:
             if m.b.request_kind(s) == "wait":
                 continue
             battle = m.feeders[s].battle
-            py, rs = enc.encode_battle(battle), fast.observe(m.b, s)
+            py, rs = enc.encode_battle(battle), sim.fast_obs(m, s)
             self.states += 1
+            assert py.keys() <= rs.keys() and {"est_x", "dmg_x"} <= py.keys()
             for k in py:
                 if not np.allclose(py[k], rs[k], atol=1e-4):
                     self.diff[k] = self.diff.get(k, 0) + 1

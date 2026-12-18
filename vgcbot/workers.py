@@ -28,7 +28,7 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 
-HALF_KEYS = ("mon_x", "move_x", "field_x")
+HALF_KEYS = ("mon_x", "move_x", "field_x", "est_x", "dmg_x")
 
 _W: dict = {}  # this worker's state
 

@@ -57,7 +57,7 @@ from .support import ZeroAvoid, preview_table, preview_usage, support_table, sup
 from .teams import load_pool, split_pool
 from .vocab import Vocab
 
-HALF_KEYS = {"mon_x", "move_x", "field_x"}
+HALF_KEYS = {"mon_x", "move_x", "field_x", "est_x", "dmg_x"}
 
 
 def parse_mix(spec: str) -> dict[str, float]:

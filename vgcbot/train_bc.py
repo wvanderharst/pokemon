@@ -34,7 +34,7 @@ from .policy import evaluate, opp_loss, split_pair, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .teams import load_pool, split_pool
 
-HALF_KEYS = {"mon_x", "move_x", "field_x"}
+HALF_KEYS = {"mon_x", "move_x", "field_x", "est_x", "dmg_x"}
 LABEL_KEYS = ("a1", "a2", "z", "opp")
 
 

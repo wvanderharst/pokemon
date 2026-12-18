@@ -28,6 +28,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+import numpy as np
 import pikapro
 from pikapro.compat.poke_env import Feeder, choice_text
 from pikapro.compat.poke_env.feeder import Decision
@@ -165,6 +166,7 @@ class _Match:
         # Rust) and keeps no poke-env battle; the others are poke-env players fed by a Feeder.
         self.fast = [fast and self.agents[s].batcher is not None for s in (0, 1)]
         self.need = [False, False]  # fast seats: a choice is owed
+        self.trackers: dict = {}  # fast seats: vgcbot.belief trackers reading the engine's log
         self.tag = f"{SHOWDOWN_FORMAT}-fast{next(_FORKS)}"
         self.feeders = [
             None if self.fast[s] else Feeder(FORMAT, s, player=self.agents[s].player, username=ROLES[s]) for s in (0, 1)
@@ -187,10 +189,15 @@ class _Match:
     def over(self) -> bool:
         return self.error is not None or self.b.over
 
-    def fork(self, agents: list[Agent] | None = None, seed: int | None = None, stats: SimStats | None = None) -> "_Match":
+    def fork(self, agents: list[Agent] | None = None, seed: int | None = None, stats: SimStats | None = None,
+             respec_for: int | None = None) -> "_Match":
         """A copy of this battle that goes on separately: the engine forked (with `seed`,
         its own future randomness; without, the same future) and both clients' poke-env
         battles copied. `agents` (per side) play the copy; by default the same ones.
+
+        respec_for: the side searching in the copy. Its opponent's stat spreads (which
+        it cannot see) are drawn from its belief (vgcbot.belief) instead of kept, so a
+        search scores its options without knowing them (see respec_opponents).
 
         Fork between rounds (no choice submitted yet this round) so every side that has
         to decide still can."""
@@ -202,7 +209,10 @@ class _Match:
         new.retries = list(self.retries)
         new.planned = {}
         new.need = list(self.need)
+        new.trackers = {k: t.copy() for k, t in self.trackers.items()}
         new.tag = f"{self.tag}-fork{next(_FORKS)}"
+        if respec_for is not None:
+            respec_opponents(new, respec_for, seed)
         new.feeders = []
         for s, f in enumerate(self.feeders):
             if f is None:
@@ -342,6 +352,38 @@ class _Match:
         return GameResult(self.game.label, self.a_side, winner, self.b.turn, self.error)
 
 
+def belief_of(m: "_Match", side: int):
+    """`side`'s belief tracker in `m` (vgcbot.belief.Tracker), up to date."""
+    from .belief import engine_tracker, tracker_for
+
+    f = m.feeders[side]
+    return engine_tracker(m.trackers, m.b, side) if f is None else tracker_for(f.battle)
+
+
+def respec_opponents(m: "_Match", side: int, seed: int | None = None) -> None:
+    """Gives every Pokémon of `side`'s opponent in `m` (a copy) a stat spread and nature
+    drawn from `side`'s belief about it. The engine keeps HP fractions, so all `side`
+    sees stays the same; what it cannot see is now a guess, as in the real battle."""
+    from .belief import HYPS, N_H, base_species
+
+    if not hasattr(m.b, "respec"):
+        return  # an engine built before respec: the copy keeps the real spreads
+    belief = belief_of(m, side)
+    rng = np.random.default_rng(seed)
+    opp = 1 - side
+    for mon in m.b.state().sides[opp].team:
+        w = belief.weights(base_species(mon.species))
+        sp, nature = HYPS[int(rng.choice(N_H, p=w))]
+        m.b.respec(opp, mon.id, list(sp), nature)
+
+
+def fast_obs(m: "_Match", s: int) -> dict:
+    """A fast seat's observation: the engine's (vgcbot.fast) with est_x and dmg_x from its log."""
+    from .belief import derive, engine_tracker
+
+    return derive(fastobs.observe(m.b, s), engine_tracker(m.trackers, m.b, s))
+
+
 def play(
     games: list[Game],
     teams: list[str],
@@ -411,7 +453,7 @@ def play(
                         kind = "preview" if m.b.request_kind(s) == "team_preview" else "turn"
                         ag = m.agents[s]
                         try:
-                            pending[id(ag)][kind].append((m, s, ag, fastobs.observe(m.b, s)))
+                            pending[id(ag)][kind].append((m, s, ag, fast_obs(m, s)))
                         except Exception as e:
                             m.error = f"{type(e).__name__}: {e}"
                     continue

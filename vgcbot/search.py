@@ -376,7 +376,7 @@ class MCTS:
                 if roots[r].sides[s] is None or len(roots[r].sides[s].cands) < 2:
                     continue
                 try:
-                    active.append(_Sim(r, snap.fork(seed=self.rng.randrange(2**31)), roots[r]))
+                    active.append(_Sim(r, snap.fork(seed=self.rng.randrange(2**31), respec_for=todo[r][1]), roots[r]))
                 except Exception:
                     self.errors += 1
             while active:

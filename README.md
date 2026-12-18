@@ -552,6 +552,41 @@ Team preview gets its own zero-avoiding weight (`--za-preview-coef`); with `--za
 it rises while the bot brings fewer than 40% of its Pokémon that have a support move
 (protections aside), and falls over 60%.
 
+### Damage matchups and what the opponent's stats could be
+
+The opponent's stat points and nature are hidden. The bot now keeps a belief about
+them and reads damage matchups from it, as players do with a damage calculator:
+
+* `vgcbot/damage.py` is a damage calculator (Showdown's formula: types and immunities,
+  STAB, weather and terrain, screens, spread moves, crits, burn, the common items and
+  abilities, boosts; the 16 random rolls).
+* `vgcbot/belief.py` reads the battle log as it comes and keeps, for each opponent
+  Pokémon, a weight on 157 spread-and-nature hypotheses (12 common spreads × 13 natures,
+  plus 11 points in each stat). Each hit it sees (the damage dealt, or taken: HP
+  percentages on one side, exact HP on ours) and each turn order (with Trick Room,
+  Tailwind, Choice Scarf, paralysis and speed abilities in mind) moves the weights; a
+  hypothesis the evidence contradicts keeps 3% of its weight, so one odd reading does
+  not rule out the truth.
+* Two inputs per decision come from it: `est_x`, each Pokémon's six stats (10th
+  percentile, mean, 90th percentile; ours exact) on its token, and `dmg_x`, for each
+  move of the Pokémon in front: the least and most share of HP it takes off each
+  opponent in front (10th/90th percentile over both sides' beliefs and the rolls) and
+  the chance it knocks out. Both are computed the same way from the engine's log and
+  from poke-env's (`tests/test_fast.py` checks they agree).
+
+Checked on 30 tournament games with the true stats, the calculator brackets 99% of the
+hits it reads and the turn-order rules 97% of the turns. Over 40 games the belief halves
+the error of the likeliest stat line (HP 13 → 8 points, Attack 20 → 15, Speed 19 → 13).
+
+Search no longer peeks either: every copy of a battle a search plays out (one-turn
+search, branching, MCTS) first gives the opponent's Pokémon a spread and nature drawn
+from the searching side's belief (pikapro's `Battle.respec`, added by
+`rust/pikapro-py.patch`), keeping their HP fractions. What the opponent's Pokémon,
+moves and items are, the copy still knows.
+
+A checkpoint saved before these inputs loads with zero weights on them and plays as it
+did. Computing them costs about 2.5 ms a decision on one core.
+
 ## What to build next
 
 In order of expected gain:
@@ -597,6 +632,8 @@ In order of expected gain:
   space/                    Docker image that runs the bot (written for a Hugging Face Space)
   vgcbot/
     encoder.py   battle -> tokens + legal-action masks
+    damage.py    damage calculator
+    belief.py    opponent stat belief from the log; damage-matchup inputs
     actions.py   per-slot action space and joint rules
     model.py     the transformer and its heads
     policy.py    sampling and log-probs (play, PPO, BC)

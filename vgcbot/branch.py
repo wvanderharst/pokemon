@@ -358,7 +358,7 @@ def run_points(points: list[Point], *, playouts: int = 2, horizon: int | None = 
             pi, oi, until = queue.popleft()
             p = points[pi]
             try:
-                m = p.match.fork(seed=rng.randrange(2**31), stats=stats)
+                m = p.match.fork(seed=rng.randrange(2**31), stats=stats, respec_for=p.side)
             except Exception:
                 stats.errors += 1
                 continue

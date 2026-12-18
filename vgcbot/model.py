@@ -41,6 +41,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .actions import N_ACTIONS, N_GIMMICKS, N_MOVES, N_PICKS, N_TARGETS, move_logit_index
+from .belief import DMG_F, EST_F
 from .encoder import FIELD_F, MON_F, MOVE_F, N_OPP_CLASSES, N_TOKENS_MON
 
 ARCH = 3  # bump when checkpoints stop being compatible (3: one score per pair of actions)
@@ -139,8 +140,8 @@ class VGCTransformer(nn.Module):
         self.ability_emb = nn.Embedding(vocab_sizes["abilities"], cfg.d_ability, padding_idx=0)
         self.move_emb = nn.Embedding(vocab_sizes["moves"], cfg.d_move, padding_idx=0)
 
-        self.move_net = mlp(cfg.d_move + MOVE_F, cfg.d_move_vec, cfg.d_move_vec)
-        mon_in = cfg.d_species + cfg.d_item + cfg.d_ability + MON_F + N_MOVES * cfg.d_move_vec
+        self.move_net = mlp(cfg.d_move + MOVE_F + DMG_F, cfg.d_move_vec, cfg.d_move_vec)
+        mon_in = cfg.d_species + cfg.d_item + cfg.d_ability + MON_F + EST_F + N_MOVES * cfg.d_move_vec
         self.mon_net = mlp(mon_in, d, d)
         self.move_tok_net = mlp(cfg.d_move_vec, d, d)
         self.move_pos = nn.Embedding(N_MOVE_TOKENS, d)  # which active slot, which move slot
@@ -198,7 +199,7 @@ class VGCTransformer(nn.Module):
     def encode(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (hidden [B, 25, D], move vectors [B, 12, 4, Dm])."""
         B = obs["species"].shape[0]
-        mv = torch.cat([self.move_emb(obs["moves"]), obs["move_x"]], dim=-1)
+        mv = torch.cat([self.move_emb(obs["moves"]), obs["move_x"], obs["dmg_x"]], dim=-1)
         move_vec = self.move_net(mv)  # [B, 12, 4, Dm]
         mon = torch.cat(
             [
@@ -206,6 +207,7 @@ class VGCTransformer(nn.Module):
                 self.item_emb(obs["items"]),
                 self.ability_emb(obs["abilities"]),
                 obs["mon_x"],
+                obs["est_x"],
                 move_vec.flatten(2),
             ],
             dim=-1,
@@ -361,7 +363,7 @@ def save_checkpoint(path, model: VGCTransformer, **extra) -> None:
             "config": model.cfg.to_dict(),
             "vocab_sizes": model.vocab_sizes,
             "state_dict": model.state_dict(),
-            "features": {"move_f": MOVE_F, "mon_f": MON_F},
+            "features": {"move_f": MOVE_F, "mon_f": MON_F, "dmg_f": DMG_F, "est_f": EST_F},
             **extra,
         },
         path,
@@ -398,17 +400,27 @@ def upgrade_state_dict(sd: dict, cfg: ModelConfig, features: dict | None) -> dic
     """A state dict saved with fewer input features (`features`, None for the
     first version), widened to this code's: the new inputs get zero weights,
     so the network computes exactly what it did until training moves them.
-    New features are only ever appended to move_x and mon_x."""
-    features = features or OLD_FEATURES
-    old_move, old_mon = features["move_f"], features["mon_f"]
-    if (old_move, old_mon) == (MOVE_F, MON_F):
+    New move features are appended after move_x (move_f, then dmg_f) and new
+    Pokémon features after mon_x (mon_f, then est_f)."""
+    features = {"dmg_f": 0, "est_f": 0, **(features or OLD_FEATURES)}
+    old = [features[k] for k in ("move_f", "dmg_f", "mon_f", "est_f")]
+    new = [MOVE_F, DMG_F, MON_F, EST_F]
+    if old == new:
         return sd
-    if old_move > MOVE_F or old_mon > MON_F:
+    if any(o > n for o, n in zip(old, new)):
         raise ValueError(f"checkpoint has more input features ({features}) than this code")
+
+    def widen(w, start, parts):
+        # parts: (old, new) widths of consecutive column blocks starting at `start`
+        cols, at = [w[:, :start]], start
+        for o, n in parts:
+            cols += [w[:, at : at + o], w.new_zeros(w.shape[0], n - o)]
+            at += o
+        cols.append(w[:, at:])
+        return torch.cat(cols, dim=1)
+
     sd = dict(sd)
-    w = sd["move_net.0.weight"]  # [hidden, d_move + move_f]
-    sd["move_net.0.weight"] = torch.cat([w, w.new_zeros(w.shape[0], MOVE_F - old_move)], dim=1)
-    w = sd["mon_net.0.weight"]  # [hidden, species + item + ability + mon_f + 4 move vectors]
-    cut = cfg.d_species + cfg.d_item + cfg.d_ability + old_mon
-    sd["mon_net.0.weight"] = torch.cat([w[:, :cut], w.new_zeros(w.shape[0], MON_F - old_mon), w[:, cut:]], dim=1)
+    sd["move_net.0.weight"] = widen(sd["move_net.0.weight"], cfg.d_move, [(old[0], new[0]), (old[1], new[1])])
+    base = cfg.d_species + cfg.d_item + cfg.d_ability
+    sd["mon_net.0.weight"] = widen(sd["mon_net.0.weight"], base, [(old[2], new[2]), (old[3], new[3])])
     return sd
