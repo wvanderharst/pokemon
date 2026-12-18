@@ -1,7 +1,10 @@
 """Teams that placed well in real tournaments, from Limitless (play.limitlesstcg.com).
 
     python scripts/tournament_teams.py gen9championsvgc2026regmc-1760.json data/teams_tournament.packed \\
-        --since 2026-11-01 --cache runs/limitless
+        --since 2026-09-01 --cache runs/limitless
+
+Since 2026-09-01 covers Reg M-C (September to November) and Reg M-D (from December);
+M-C teams that are not legal in M-D are dropped by the validator.
 
 Limitless runs most online VGC tournaments and publishes every player's team list
 (Pokémon, item, ability, moves, nature) with the standings. This takes the VGC
@@ -136,7 +139,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("stats", help="Smogon chaos JSON, for the stat points")
     ap.add_argument("out", help="packed teams, one per line (and OUT with .json: where each comes from)")
-    ap.add_argument("--since", default="2026-11-01", help="first tournament date (YYYY-MM-DD)")
+    ap.add_argument("--since", default="2026-09-01", help="first tournament date (YYYY-MM-DD)")
     ap.add_argument("--min-players", type=int, default=16)
     ap.add_argument("--top", type=float, default=0.125, help="share of each tournament's players to keep (at least 4)")
     ap.add_argument("--format", default="gen9championsvgc2026regmd", help="validate for this format")
