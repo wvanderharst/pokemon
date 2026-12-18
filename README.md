@@ -554,38 +554,44 @@ it rises while the bot brings fewer than 40% of its Pokémon that have a support
 
 ### Damage matchups and what the opponent's stats could be
 
-The opponent's stat points and nature are hidden. The bot now keeps a belief about
-them and reads damage matchups from it, as players do with a damage calculator:
+The opponent's stat points and nature are hidden. The bot keeps track of what they
+could still be and reads damage matchups from that, as players do with a damage
+calculator:
 
 * `vgcbot/damage.py` is a damage calculator (Showdown's formula: types and immunities,
   STAB, weather and terrain, screens, spread moves, crits, burn, the common items and
   abilities, boosts; the 16 random rolls).
-* `vgcbot/belief.py` reads the battle log as it comes and keeps, for each opponent
-  Pokémon, a weight on 157 spread-and-nature hypotheses (12 common spreads × 13 natures,
-  plus 11 points in each stat). Each hit it sees (the damage dealt, or taken: HP
-  percentages on one side, exact HP on ours) and each turn order (with Trick Room,
-  Tailwind, Choice Scarf, paralysis and speed abilities in mind) moves the weights; a
-  hypothesis the evidence contradicts keeps 3% of its weight, so one odd reading does
-  not rule out the truth.
-* Two inputs per decision come from it: `est_x`, each Pokémon's six stats (10th
-  percentile, mean, 90th percentile; ours exact) on its token, and `dmg_x`, for each
-  move of the Pokémon in front: the least and most share of HP it takes off each
-  opponent in front (10th/90th percentile over both sides' beliefs and the rolls) and
-  the chance it knocks out. Both are computed the same way from the engine's log and
-  from poke-env's (`tests/test_fast.py` checks they agree).
+* `vgcbot/belief.py` assumes nothing about which spreads people use. For each opponent
+  Pokémon every legal option counts as possible (each stat 0-32 points, 66 in all, and
+  a nature: about 210 million spreads), kept per stat as 33 point values × the nature's
+  effect on it. Each hit it sees (the damage dealt, or taken: HP percentages on one
+  side, exact HP on ours) is checked for every option of the stats it depends on, and
+  each turn order (with Trick Room, Tailwind, Choice Scarf, paralysis and speed
+  abilities in mind) for every Speed option. An option goes once two separate
+  observations contradict it; the 66-point and one-nature rules then remove what no
+  legal spread allows any more. Hits the calculator does not model (Helping Hand,
+  Protosynthesis and Quark Drive, the Ruin abilities, Rage Fist and other moves whose
+  power changes, multi-hit moves after their first hit) rule nothing out.
+* Two inputs per decision come from it: `est_x`, each Pokémon's six stats (lowest
+  possible, middle, highest possible; ours exact) on its token, and `dmg_x`, for each
+  move of the Pokémon in front: the least and most share of HP it can take off each
+  opponent in front (over everything still possible for both sides and the rolls) and
+  the chance it knocks out. The network gets the ranges, not a guess, and learns how
+  to play around them. Both are computed the same way from the engine's log and from
+  poke-env's (`tests/test_fast.py` checks they agree).
 
-Checked on 30 tournament games with the true stats, the calculator brackets 99% of the
-hits it reads and the turn-order rules 97% of the turns. Over 40 games the belief halves
-the error of the likeliest stat line (HP 13 → 8 points, Attack 20 → 15, Speed 19 → 13).
+Checked on 100 games on tournament teams with the true stats known: the real spread
+stayed possible for 99.5% of the opponent's Pokémon (`tests/test_belief.py`), and when
+a stat narrows, about a third of its options are gone.
 
 Search no longer peeks either: every copy of a battle a search plays out (one-turn
 search, branching, MCTS) first gives the opponent's Pokémon a spread and nature drawn
-from the searching side's belief (pikapro's `Battle.respec`, added by
+from what the searching side still thinks possible (pikapro's `Battle.respec`, added by
 `rust/pikapro-py.patch`), keeping their HP fractions. What the opponent's Pokémon,
 moves and items are, the copy still knows.
 
 A checkpoint saved before these inputs loads with zero weights on them and plays as it
-did. Computing them costs about 2.5 ms a decision on one core.
+did. Computing them costs a few milliseconds a decision on one core.
 
 ## What to build next
 

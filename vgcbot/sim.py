@@ -362,9 +362,9 @@ def belief_of(m: "_Match", side: int):
 
 def respec_opponents(m: "_Match", side: int, seed: int | None = None) -> None:
     """Gives every Pokémon of `side`'s opponent in `m` (a copy) a stat spread and nature
-    drawn from `side`'s belief about it. The engine keeps HP fractions, so all `side`
+    drawn from what `side` still thinks possible for it. The engine keeps HP fractions, so all `side`
     sees stays the same; what it cannot see is now a guess, as in the real battle."""
-    from .belief import HYPS, N_H, base_species
+    from .belief import base_species
 
     if not hasattr(m.b, "respec"):
         return  # an engine built before respec: the copy keeps the real spreads
@@ -372,9 +372,8 @@ def respec_opponents(m: "_Match", side: int, seed: int | None = None) -> None:
     rng = np.random.default_rng(seed)
     opp = 1 - side
     for mon in m.b.state().sides[opp].team:
-        w = belief.weights(base_species(mon.species))
-        sp, nature = HYPS[int(rng.choice(N_H, p=w))]
-        m.b.respec(opp, mon.id, list(sp), nature)
+        sp, nature = belief.sample(base_species(mon.species), rng)
+        m.b.respec(opp, mon.id, sp, nature)
 
 
 def fast_obs(m: "_Match", s: int) -> dict:

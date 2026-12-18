@@ -1,26 +1,31 @@
-"""What the opponent's hidden spreads probably are, and what the moves on the field do.
+"""What the opponent's hidden stats could still be, and what the moves on the field do.
 
 Open team sheets show the opponent's species, items, abilities and moves, not their
-stat points or natures. For every opponent Pokémon this keeps a weight per
-hypothesis (a stat point spread and a nature, HYPS) and reads the battle log as it
-grows:
+stat points or natures. Nothing is assumed about those: for every opponent Pokémon
+every legal option of every stat (0-32 points, the nature's effect on it; 66 points
+in all, one nature) counts as possible until the battle log rules it out:
 
 * every hit we land on it (its HP shows as a percentage) and every hit it lands on
-  us (our HP is exact) is checked against vgcbot.damage for each hypothesis;
+  us (our HP is exact), checked against vgcbot.damage for every option of the stats
+  the hit depends on;
 * every turn where one of ours and one of theirs used moves of the same priority
   tells which was faster (Trick Room, Tailwind, Choice Scarf, paralysis counted).
 
-A hypothesis the evidence contradicts keeps a small part of its weight (the
-calculator is an estimate, not the engine), so the weights narrow down over the
-game instead of collapsing on one mistake.
+An option is removed only when no damage roll (with a small tolerance) or speed
+order fits it, and the 66-point and one-nature rules then remove what no legal
+spread allows any more. An observation that nothing possible fits is ignored (the
+calculator is an estimate, not the engine).
 
 `derive(obs, tracker)` turns this into the network's extra inputs, the same for
 the Rust and the Python observation (it reads only the observation and the log):
 
-* est_x [12, EST_F]: each Pokémon's stats, low, likely and high (exact for ours);
+* est_x [12, EST_F]: each Pokémon's stats, lowest possible, middle and highest
+  possible (all three exact for ours);
 * dmg_x [12, 4, DMG_F]: for the active Pokémon's moves, against each of the two in
-  front: least and most damage (share of the target's max HP) and the chance to
-  knock it out from its current HP.
+  front: least and most damage still possible (share of the target's max HP) and the
+  chance to knock it out from its current HP.
+
+The network gets the ranges, not a guess, and learns itself how to play around them.
 
 The log comes from the engine (`Battle.log`, fast seats) or poke-env's record of the
 same messages (`lines_from_battle`), so both paths read identical lines.
@@ -39,54 +44,166 @@ from . import damage as D
 from .encoder import (BOOST_KEYS, FIELDS, N_MOVE_SLOTS, N_TOKENS_MON, SIDE_CONDITIONS, STATUSES, TIMED_SIDE_CONDITIONS,
                       TYPES, WEATHERS, EFFECTS)
 
-# ------------------------------------------------------------ hypotheses
-NATURES = {  # name: (plus, minus)
-    "serious": (None, None), "adamant": ("atk", "spa"), "modest": ("spa", "atk"), "jolly": ("spe", "spa"),
-    "timid": ("spe", "atk"), "impish": ("def", "spa"), "careful": ("spd", "spa"), "bold": ("def", "atk"),
-    "calm": ("spd", "atk"), "brave": ("atk", "spe"), "quiet": ("spa", "spe"), "relaxed": ("def", "spe"),
-    "sassy": ("spd", "spe"),
+# ------------------------------------------------------------ what is still possible
+# Champions: 0-32 stat points per stat, 66 in all, and a nature (one stat x1.1, another
+# x0.9, or neutral). Nothing is assumed about which spreads people use: every legal
+# (points, nature effect) of every stat counts as possible until the battle rules it out.
+# A stat's options: o = 3 * points + effect, effect 0 (x0.9), 1 (neutral), 2 (x1.1).
+N_OPT = 99
+OPT_P = np.arange(N_OPT) // 3
+OPT_N = np.arange(N_OPT) % 3
+MID = 3 * 16 + 1  # 16 points, neutral: the value of a stat that does not matter
+MAX_POINTS, MAX_PER_STAT = 66, 32
+EFFECT = (0.9, 1.0, 1.1)
+NATURE_NAMES = {  # (raised, lowered) -> name; stats 1-5 (atk, def, spa, spd, spe)
+    (1, 2): "lonely", (1, 5): "brave", (1, 3): "adamant", (1, 4): "naughty",
+    (2, 1): "bold", (2, 5): "relaxed", (2, 3): "impish", (2, 4): "lax",
+    (5, 1): "timid", (5, 2): "hasty", (5, 3): "jolly", (5, 4): "naive",
+    (3, 1): "modest", (3, 2): "mild", (3, 5): "quiet", (3, 4): "rash",
+    (4, 1): "calm", (4, 2): "gentle", (4, 5): "sassy", (4, 3): "careful",
 }
-SPREADS = [  # stat points hp, atk, def, spa, spd, spe (Champions: 0-32 each, 66 in all)
-    (2, 32, 0, 0, 0, 32), (2, 0, 0, 32, 0, 32), (32, 32, 0, 0, 2, 0), (32, 0, 0, 32, 2, 0),
-    (32, 0, 32, 0, 2, 0), (32, 0, 2, 0, 32, 0), (32, 2, 0, 0, 0, 32), (32, 0, 16, 0, 16, 2),
-    (2, 0, 0, 0, 32, 32), (2, 0, 32, 0, 0, 32), (16, 32, 0, 0, 2, 16), (16, 0, 0, 32, 2, 16),
-]
-HYPS = [(sp, nat) for sp in SPREADS for nat in NATURES] + [((11, 11, 11, 11, 11, 11), "serious")]
-N_H = len(HYPS)
-MISS = 0.03  # weight kept by a hypothesis the evidence contradicts
-EST_F = 18  # per stat: low, likely, high
-DMG_F = 6  # per target in front: min, max, KO chance
-
-
-def _mult(nature: str) -> tuple[float, ...]:
-    plus, minus = NATURES[nature]
-    return tuple(1.0 if s == "hp" else 1.1 if s == plus else 0.9 if s == minus else 1.0 for s in D.STATS)
+NATURE_OF = {v: k for k, v in NATURE_NAMES.items()}
+# every nature as the effect it gives stats 1-5; the neutral ones all alike
+_NATURES = [(None, None)] + list(NATURE_NAMES)
+_NAT_EFFECT = np.array([[1 if up is None else 2 if c == up else 0 if c == down else 1 for c in range(1, 6)]
+                        for up, down in _NATURES])  # [21, 5]
+EST_F = 18  # per stat: lowest possible, middle, highest possible
+DMG_F = 6  # per target in front: least, most damage, KO chance
 
 
 @lru_cache(maxsize=4096)
-def hyp_stats(species: str, level: int = 50) -> np.ndarray:
-    """[N_H, 6] the stats each hypothesis gives `species`."""
+def option_stats(species: str, level: int = 50) -> np.ndarray:
+    """[6, N_OPT] the stat each option gives `species` (HP: the effect does not apply)."""
     base = D.species_entry(species).get("baseStats") or {s: 80 for s in D.STATS}
-    return np.stack([D.calc_stats(base, sp, _mult(n), level) for sp, n in HYPS])
-
-
-@lru_cache(maxsize=4096)
-def prior(species: str) -> np.ndarray:
-    """log-prior: spreads that invest in the stronger attacking stat (and natures that
-    favour it) are likelier; neither is ruled out."""
-    base = D.species_entry(species).get("baseStats") or {}
-    phys = base.get("atk", 80) >= base.get("spa", 80)
-    out = np.zeros(N_H)
-    for i, (sp, n) in enumerate(HYPS):
-        a, s = sp[1], sp[3]
-        if (a > s) == phys and a != s:
-            out[i] += 0.7
-        elif a != s:
-            out[i] -= 0.7
-        plus, minus = NATURES[n]
-        if plus in ("atk", "spa"):
-            out[i] += 0.3 if (plus == "atk") == phys else -0.5
+    out = np.zeros((6, N_OPT))
+    for i, s in enumerate(D.STATS):
+        b = base.get(s, 0)
+        for o in range(N_OPT):
+            sp = int(OPT_P[o])
+            core = (2 * b + 31 + (2 * sp - 1 if sp > 0 else 0)) * level // 100
+            out[i, o] = core + level + 10 if i == 0 else math.floor((core + 5) * EFFECT[OPT_N[o]])
     return out
+
+
+def all_possible() -> np.ndarray:
+    """[6, N_OPT] alive mask before any evidence: every legal option."""
+    a = np.ones((6, N_OPT), bool)
+    a[0] = OPT_N == 1  # HP has no nature effect
+    return a
+
+
+def propagate(a: np.ndarray) -> np.ndarray | None:
+    """Removes options no legal spread allows given the others (66 points in all, one
+    nature): sound, it never removes one a legal spread could have. None if a stat
+    has no option left."""
+    a = a.copy()
+    for _ in range(20):
+        if not a.any(1).all():
+            return None
+        before = a.sum()
+        minp = np.array([OPT_P[r].min() for r in a])
+        cap = MAX_POINTS - (minp.sum() - minp)  # most points each stat can have
+        a &= OPT_P[None, :] <= cap[:, None]
+        if not a.any(1).all():
+            return None
+        has = np.stack([[a[c][OPT_N == n].any() for n in range(3)] for c in range(1, 6)])  # [5, 3]
+        ok_nat = has[np.arange(5)[None, :], _NAT_EFFECT].all(1)  # [21]
+        if not ok_nat.any():
+            return None
+        allowed = np.zeros((5, 3), bool)
+        for k in np.flatnonzero(ok_nat):
+            allowed[np.arange(5), _NAT_EFFECT[k]] = True
+        a[1:] &= allowed[:, OPT_N]
+        if a.sum() == before:
+            break
+    return a if a.any(1).all() else None
+
+
+def sample_spread(a: np.ndarray, rng) -> tuple[list[int], str]:
+    """A legal (stat points, nature) the alive mask `a` allows, drawn at random."""
+    ok_nat = []
+    for k, eff in enumerate(_NAT_EFFECT):
+        if all(a[c + 1][OPT_N == eff[c]].any() for c in range(5)):
+            ok_nat.append(k)
+    for k in rng.permutation(ok_nat) if ok_nat else []:
+        eff = (1,) + tuple(_NAT_EFFECT[k])
+        opts = [np.unique(OPT_P[a[c] & (OPT_N == eff[c])]) for c in range(6)]
+        if any(len(o) == 0 for o in opts):
+            continue
+        mins = np.array([o.min() for o in opts])
+        if mins.sum() > MAX_POINTS:
+            continue
+        pts, used, rest = [0] * 6, 0, int(mins.sum())
+        for c in rng.permutation(6):
+            rest -= int(mins[c])
+            choice = opts[c][opts[c] <= MAX_POINTS - used - rest]
+            pts[c] = int(rng.choice(choice))
+            used += pts[c]
+        up, down = _NATURES[k]
+        return pts, "serious" if up is None else NATURE_NAMES[(up, down)]
+    return [11] * 6, "serious"
+
+
+def spread_option(points: list[int], nature: str) -> list[int]:
+    """The option index of each stat for a spread (for tests and the true-spread check)."""
+    up, down = NATURE_OF.get(nature.lower(), (None, None))
+    return [3 * p + (1 if c == 0 or up is None else 2 if c == up else 0 if c == down else 1)
+            for c, p in enumerate(points)]
+
+
+def quantile_rows(vals: np.ndarray, a: np.ndarray, qs=(0.0, 0.25, 0.5, 0.75, 1.0)) -> np.ndarray:
+    """[len(qs), 6] stat lines: each stat at the same quantile of its possible values
+    (row 0 every stat at its lowest, the last at its highest)."""
+    out = np.empty((len(qs), 6))
+    for c in range(6):
+        v = np.sort(vals[c][a[c]])
+        out[:, c] = v[np.minimum((np.array(qs) * (len(v) - 1)).round().astype(int), len(v) - 1)]
+    return out
+
+
+_ALL = all_possible()
+STRIKES = 2  # an option goes once this many separate observations contradict it
+
+# What the calculator does not model: a hit with these involved says nothing reliable.
+UNMODELED_MOVES = frozenset((
+    "ragefist", "lastrespects", "boltbeak", "fishiousrend", "payback", "avalanche", "revenge", "assurance",
+    "storedpower", "powertrip", "electroball", "gyroball", "hardpress", "crushgrip", "wringout", "temperflare",
+    "lashout", "beatup", "punishment", "reversal", "flail", "present", "retaliate", "round", "echoedvoice",
+    "furycutter", "rollout", "iceball", "stompingtantrum", "venoshock", "brine", "collisioncourse",
+    "electrodrift", "expandingforce", "risingvoltage", "mistyexplosion", "solarbeam", "solarblade",
+    "tripleaxel", "triplekick", "barbbarrage", "smellingsalts", "wakeupslap", "terablast", "pursuit",
+    "futuresight", "doomdesire", "spitup", "naturalgift", "trumpcard", "fling", "ficklebeam", "psyblade",
+    "grassyglide", "poltergeist", "uproar", "ragingbull", "dragondarts", "bittermalice", "infernalparade",
+    "terastarstorm", "photongeyser", "shellsidearm"))
+SELF_UNMODELED = frozenset((  # of the attacker or the defender itself
+    "protosynthesis", "quarkdrive", "supremeoverlord", "stakeout", "analytic", "rivalry", "neuroforce",
+    "flareboost", "toxicboost", "parentalbond", "skilllink", "normalize", "slowstart", "defeatist", "costar",
+    "electromorphosis", "windpower", "battlebond", "commander"))
+FIELD_UNMODELED = frozenset((  # of any Pokémon on the field
+    "swordofruin", "beadsofruin", "tabletsofruin", "vesselofruin", "battery", "powerspot", "friendguard",
+    "flowergift", "fairyaura", "darkaura", "aurabreak"))
+SPEED_UNMODELED = frozenset(("protosynthesis", "quarkdrive", "surgesurfer", "slowstart", "quickfeet", "stall",
+                             "costar"))
+
+
+def _relevant(unknown: D.Fighter, known: D.Fighter, mid: str, fld: D.Field, crit: bool, role: str) -> list[int]:
+    """Which of `unknown`'s stats (1-5) change the damage of this hit; role "att" or "dfn"
+    (its HP, as the defender, always matters)."""
+    vals = option_stats(unknown.species)
+    cols = []
+    for c in range(1, 6):
+        rows = np.tile(vals[:, MID], (2, 1))
+        rows[0, c], rows[1, c] = vals[c, 0], vals[c, N_OPT - 1]
+        f = copy.copy(unknown)
+        f.stats = rows
+        out = D.damage(f, known, mid, fld, crit=crit) if role == "att" else D.damage(known, f, mid, fld, crit=crit)
+        if out is None:
+            return []
+        d = out[0] if role == "att" else np.swapaxes(out[0], 0, 1)  # [2, 1, 16] either way
+        d = np.broadcast_to(d, (2,) + d.shape[1:])
+        if not np.array_equal(d[0], d[1]):
+            cols.append(c)
+    return cols
 
 
 def base_species(name: str) -> str:
@@ -151,7 +268,7 @@ class Tracker:
         self.me = me  # "p1" or "p2"
         self.foe = "p2" if me == "p1" else "p1"
         self.n = 0  # lines read
-        self.logw: dict[str, np.ndarray] = {}  # opponent base species -> log-weights
+        self.alive: dict[str, np.ndarray] = {}  # opponent base species -> [6, N_OPT] options still possible
         self.mons: dict[tuple[str, str], _Mon] = {}  # (side, nickname) -> state
         self.active: dict[str, tuple[str, str]] = {}  # "p1a" -> mon key
         self.weather = ""
@@ -162,9 +279,12 @@ class Tracker:
         self._block = None  # the move being resolved: (src key, move id, spread, crits)
         self._order: list = []  # this turn's moves: (side, key, priority)
         self._skip_turn = False
+        self._helped: set = set()  # Helping Hand this turn
+        self._hit: set = set()  # (attacker, target) pairs of the current move already read
+        self.strikes: dict[str, np.ndarray] = {}  # opponent base species -> [6, N_OPT] contradictions
         self._weaken: dict = {}  # resist berries eaten for the coming hit
         self.evidence = 0  # observations used
-        self.void = 0  # observations no hypothesis fits (the calculator or the log reading is off)
+        self.void = 0  # observations nothing possible fits (the calculator or the log reading is off): ignored
         self.kinds = {"damage": [0, 0], "speed": [0, 0]}  # [used, void] per kind
 
     def copy(self) -> "Tracker":
@@ -187,17 +307,14 @@ class Tracker:
                 d["stats"] = np.round(obs["mon_x"][k, STATS_OFF : STATS_OFF + 6] * 250.0)
                 d["species"] = name
 
-    def weights(self, base: str) -> np.ndarray:
-        lw = self.logw.get(base)
-        if lw is None:
-            lw = prior(base)
-        w = np.exp(lw - lw.max())
-        return w / w.sum()
+    def possible(self, base: str) -> np.ndarray:
+        """[6, N_OPT] the options of each stat still possible for this opponent Pokémon."""
+        a = self.alive.get(base)
+        return a if a is not None else _ALL
 
-    def _lw(self, base: str) -> np.ndarray:
-        if base not in self.logw:
-            self.logw[base] = prior(base).copy()
-        return self.logw[base]
+    def sample(self, base: str, rng) -> tuple[list[int], str]:
+        """A spread and nature this opponent Pokémon could have, at random."""
+        return sample_spread(self.possible(base), rng)
 
     # -- the log
     def update(self, lines: list[str]) -> None:
@@ -239,6 +356,7 @@ class Tracker:
                 m.species = p[3].split(",")[0].strip()
         elif t == "turn":
             self._order, self._skip_turn, self._block = [], False, None
+            self._helped = set()
         elif t in ("", "upkeep"):
             self._block = None
         elif t == "move":
@@ -314,6 +432,8 @@ class Tracker:
             m = self._mon(p[2])
             if m is not None:
                 m.item = D.to_id(p[3])
+        elif t == "-singleturn" and len(p) > 3 and "Helping Hand" in p[3]:
+            self._helped.add(self._key(p[2]))
         elif t == "-activate":
             if any(x in line for x in ("Quick Claw", "Quick Draw", "After You", "Quash", "Custap")):
                 self._skip_turn = True
@@ -345,7 +465,7 @@ class Tracker:
                 st = _reform(st, info.get("species", m.species), m.species)
             stats = st[None, :]
         else:
-            stats = hyp_stats(m.species)
+            stats = option_stats(m.species).T  # [N_OPT, 6]: row o, option o of every stat
         frac = m.hp / m.max_hp if m.max_hp else 1.0
         return D.Fighter(m.species, types, stats, 50, item or "", ability or "", dict(m.boosts), m.status, frac), b
 
@@ -358,6 +478,7 @@ class Tracker:
         mid = D.to_id(p[3])
         # Showdown tags a move that had more than one target [spread] (even when some missed)
         self._block = (src, mid, "[spread]" in line, set())
+        self._hit = set()
         self._speed(src, mid)
 
     def _damage(self, p: list[str]) -> None:
@@ -384,37 +505,92 @@ class Tracker:
         if a is None or d is None:
             return
         (att, ab), (dfn, db) = a, d
+        if mid in UNMODELED_MOVES or src in self._helped or {att.ability, dfn.ability} & SELF_UNMODELED:
+            return
+        if (src, tgt) in self._hit:  # a multi-hit move: only its first hit on each target counts
+            return
+        self._hit.add((src, tgt))
+        if self._field_abilities() & FIELD_UNMODELED:
+            return
         if tgt in self._weaken:
             dfn.item = self._weaken.pop(tgt)
         dfn.hp_frac = before / m.max_hp if m.max_hp else 1.0
         fld = D.Field(self.weather, self.terrain, frozenset(self.side_cond[tgt[0]]), spread)
-        out = D.damage(att, dfn, mid, fld, crit=tgt in crits)
-        if out is None:
-            return
-        dmg, maxhp = out  # [Ha, Hd, 16], [1, Hd, 1]
-        lo, hi = dmg.min(-1), dmg.max(-1)  # [Ha, Hd]
+        crit = tgt in crits
         dealt = before - hp[0]
         fainted = hp[0] <= 0
-        if tgt[0] == self.me:  # they hit us: exact HP, their attacking stat unknown (Ha = N_H)
-            lo, hi = lo[:, 0], hi[:, 0]
+        if tgt[0] == self.me:  # they hit us: exact HP; which of their stats decides it?
+            cols = _relevant(att, dfn, mid, fld, crit, "att")
+            if len(cols) != 1:
+                return  # none (fixed damage) or more than one: nothing clean to learn
+            c = cols[0]
+            out = D.damage(att, dfn, mid, fld, crit=crit)  # att.stats: N_OPT rows
+            if out is None:
+                return
+            dmg, _ = out
+            lo, hi = dmg.min(-1)[:, 0], dmg.max(-1)[:, 0]
             tol = 1.0 + 0.02 * m.max_hp
             ok = (hi >= dealt - tol) if fainted else (lo - tol <= dealt) & (dealt <= hi + tol)
-            base = ab
-        else:  # we hit them: percent, their HP and defence unknown (Hd = N_H)
+            self._evidence("damage", ab, {c: ok})
+        else:  # we hit them: a percentage, so their HP and one defensive stat together
+            cols = _relevant(dfn, att, mid, fld, crit, "dfn")
+            if len(cols) > 1:
+                return
+            a = self.possible(db)
+            vals = option_stats(dfn.species)
+            hp_i = np.flatnonzero(a[0])
+            c_i = np.flatnonzero(a[cols[0]]) if cols else np.array([MID])
+            rows = np.tile(vals[:, MID], (len(hp_i) * len(c_i), 1))
+            rows[:, 0] = np.repeat(vals[0, hp_i], len(c_i))
+            if cols:
+                rows[:, cols[0]] = np.tile(vals[cols[0], c_i], len(hp_i))
+            dfn.stats = rows
+            out = D.damage(att, dfn, mid, fld, crit=crit)
+            if out is None:
+                return
+            dmg, maxhp = out
             mh = maxhp[0, :, 0]
-            lo, hi = lo[0] / mh * 100.0, hi[0] / mh * 100.0
-            ok = (hi >= dealt - 1.5) if fainted else (lo - 1.5 <= dealt) & (dealt <= hi + 1.5)
-            base = db
-        self._evidence("damage", base, ok)
+            lo, hi = dmg.min(-1)[0] / mh * 100.0, dmg.max(-1)[0] / mh * 100.0
+            ok = ((hi >= dealt - 1.5) if fainted else (lo - 1.5 <= dealt) & (dealt <= hi + 1.5))
+            ok = ok.reshape(len(hp_i), len(c_i))
+            masks = {0: np.zeros(N_OPT, bool)}
+            masks[0][hp_i] = ok.any(1)
+            if cols:
+                masks[cols[0]] = np.zeros(N_OPT, bool)
+                masks[cols[0]][c_i] = ok.any(0)
+            self._evidence("damage", db, masks)
 
-    def _evidence(self, kind: str, base: str, ok: np.ndarray) -> None:
-        if ok.any():
-            self._lw(base)[:] += np.where(ok, 0.0, math.log(MISS))
-            self.evidence += 1
-            self.kinds[kind][0] += 1
-        else:
+    def _ability_of(self, key) -> str:
+        m = self.mons.get(key)
+        if m is None:
+            return ""
+        if m.ability is not None:
+            return m.ability
+        return self.info.get(base_species(m.species), {}).get("ability", "")
+
+    def _field_abilities(self) -> set:
+        return {self._ability_of(k) for k in self.active.values()}
+
+    def _evidence(self, kind: str, base: str, masks: dict) -> None:
+        """Rules out the options the observation contradicts (masks: stat -> [N_OPT] still
+        fits). An observation nothing possible fits is ignored: the calculator or the
+        log reading is off, not the rules."""
+        alive = self.possible(base)
+        a = alive.copy()
+        for c, ok in masks.items():
+            a[c] &= ok
+        if propagate(a) is None:
             self.void += 1
             self.kinds[kind][1] += 1
+            return
+        st = self.strikes.setdefault(base, np.zeros((6, N_OPT), np.int8))
+        for c, ok in masks.items():
+            st[c] += alive[c] & ~ok
+        a = propagate(alive & (st < STRIKES))
+        if a is not None:
+            self.alive[base] = a
+        self.evidence += 1
+        self.kinds[kind][0] += 1
 
     def _speed(self, src: tuple[str, str], mid: str) -> None:
         e = D.move_entry(mid)
@@ -422,6 +598,9 @@ class Tracker:
         if f is None or not e:
             return
         att, base = f
+        if att.ability in SPEED_UNMODELED or att.item in ("laggingtail", "fullincense", "ironball", "quickclaw"):
+            self._order.append((src[0], base, None, None))  # its speed says nothing clean
+            return
         pr = int(e.get("priority") or 0)
         if att.ability == "prankster" and e.get("category") == "Status":
             pr += 1
@@ -447,7 +626,7 @@ class Tracker:
             spe = spe * 2
         if not self._skip_turn:
             for side, other_base, other_pr, other_spe in self._order:
-                if side == src[0] or other_pr != pr:
+                if side == src[0] or other_pr is None or other_pr != pr:
                     continue
                 # `other` moved before this one: other >= this (<= under Trick Room)
                 if src[0] == self.me:  # we moved second: their speed >= ours (one stat line each side)
@@ -456,7 +635,7 @@ class Tracker:
                 else:  # they moved second
                     ok = spe <= other_spe[0] if not self.trick_room else spe >= other_spe[0]
                     b = base
-                self._evidence("speed", b, np.atleast_1d(ok))
+                self._evidence("speed", b, {D.SI["spe"]: np.atleast_1d(ok)})
         self._order.append((src[0], base, pr, spe))
 
 
@@ -518,7 +697,9 @@ _STATUS = {i: s.name.lower() for i, s in enumerate(STATUSES)}
 
 
 def _obs_fighter(obs: dict, k: int, tracker: Tracker | None) -> tuple[D.Fighter, np.ndarray] | None:
-    """The Pokémon of token k as a Fighter, and its hypothesis weights (one row, weight 1, for ours)."""
+    """The Pokémon of token k as a Fighter, and a weight per stat line: ours, its one
+    true line; theirs, lines from every stat at its lowest possible to every stat at its
+    highest (vgcbot.belief.quantile_rows), equally weighted."""
     if not obs["present"][k]:
         return None
     x = obs["mon_x"][k]
@@ -532,60 +713,39 @@ def _obs_fighter(obs: dict, k: int, tracker: Tracker | None) -> tuple[D.Fighter,
     level = int(round(float(x[9]) * 100)) or 50
     if x[STATS_KNOWN] > 0.5:
         stats = np.round(x[STATS_OFF : STATS_OFF + 6] * 250.0)[None, :]
-        w = np.ones(1)
     else:
-        stats = hyp_stats(name, level)
-        w = tracker.weights(base_species(name)) if tracker is not None else _w_prior(base_species(name))
+        a = tracker.possible(base_species(name)) if tracker is not None else _ALL
+        stats = _rows(name, level, a.tobytes())
+    w = np.full(len(stats), 1.0 / len(stats))
     f = D.Fighter(name, types, stats, level, item_name(int(obs["items"][k])), ability_name(int(obs["abilities"][k])),
                   boosts, status, float(x[6]))
     return f, w
 
 
-def _w_prior(base: str) -> np.ndarray:
-    lw = prior(base)
-    w = np.exp(lw - lw.max())
-    return w / w.sum()
+_ROWS: dict = {}
 
 
-def _wq(values: np.ndarray, w: np.ndarray, q: float) -> float:
-    """Weighted quantile."""
-    o = np.argsort(values, kind="stable")
-    c = np.cumsum(w[o])
-    return float(values[o][min(int(np.searchsorted(c, q * c[-1])), len(o) - 1)])
-
-
-def _wq_cols(values: np.ndarray, w: np.ndarray, qs: tuple[float, ...]) -> np.ndarray:
-    """Weighted quantiles of every column of values [H, C]: [len(qs), C]."""
-    o = np.argsort(values, axis=0, kind="stable")
-    c = np.cumsum(w[o], axis=0)
-    out = np.empty((len(qs), values.shape[1]))
-    for i, q in enumerate(qs):
-        idx = np.minimum((c < q * c[-1:]).sum(0), values.shape[0] - 1)
-        out[i] = np.take_along_axis(values, np.take_along_axis(o, idx[None], 0), 0)[0]
-    return out
-
-
-_EST_CACHE: dict = {}
-
-
-def _est_row(f: D.Fighter, w: np.ndarray) -> np.ndarray:
-    if f.stats.shape[0] == 1:
-        return np.repeat(f.stats[0] / 250.0, 3)
-    key = (f.species, w.tobytes())
-    hit = _EST_CACHE.get(key)
+def _rows(name: str, level: int, key: bytes) -> np.ndarray:
+    hit = _ROWS.get((name, level, key))
     if hit is None:
-        q = _wq_cols(f.stats, w, (0.1, 0.9))
-        mean = w @ f.stats
-        hit = np.stack([q[0], mean, q[1]], 1).ravel() / 250.0
-        if len(_EST_CACHE) > 20000:
-            _EST_CACHE.clear()
-        _EST_CACHE[key] = hit
+        a = np.frombuffer(key, bool).reshape(6, N_OPT)
+        hit = quantile_rows(option_stats(name, level), a)
+        if len(_ROWS) > 20000:
+            _ROWS.clear()
+        _ROWS[(name, level, key)] = hit
     return hit
 
 
+def _est_row(f: D.Fighter) -> np.ndarray:
+    """Per stat: lowest possible, middle, highest possible (the same for ours: exact)."""
+    lo, mid, hi = f.stats[0], f.stats[len(f.stats) // 2], f.stats[-1]
+    return np.stack([lo, mid, hi], 1).ravel() / 250.0
+
+
 def _matchup(att: D.Fighter, wa: np.ndarray, dfn: D.Fighter, wd: np.ndarray, mid: str, fld: D.Field) -> tuple:
-    """(10th percentile min share, 90th percentile max share, KO chance) of `mid`, over both
-    sides' stat beliefs; (0, 0, 0) when it does no damage."""
+    """(least, most damage as a share of the target's max HP, over everything still
+    possible for both sides and every roll; KO chance over the lines and rolls);
+    (0, 0, 0) when it does no damage."""
     out = D.damage(att, dfn, mid, fld)
     if out is None:
         return (0.0, 0.0, 0.0)
@@ -593,10 +753,8 @@ def _matchup(att: D.Fighter, wa: np.ndarray, dfn: D.Fighter, wd: np.ndarray, mid
     # [Ha, Hd, 16]; a move whose damage ignores the stats (fixed damage) comes back unbroadcast
     share = np.broadcast_to(d * D.hits(mid) / mh, (len(wa), len(wd), d.shape[-1]))
     w2 = (wa[:, None] * wd[None, :]).ravel()
-    lo = share.min(-1).ravel()
-    hi = share.max(-1).ravel()
     ko = (share >= dfn.hp_frac - 1e-9).mean(-1).ravel()
-    return (min(_wq(lo, w2, 0.1), 2.0), min(_wq(hi, w2, 0.9), 2.0), float(ko @ w2 / w2.sum()))
+    return (min(float(share.min()), 2.0), min(float(share.max()), 2.0), float(ko @ w2 / w2.sum()))
 
 
 def derive(obs: dict, tracker: Tracker | None) -> dict:
@@ -612,7 +770,7 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
             continue
         fighters[k] = fw
         f, w = fw
-        est[k] = _est_row(f, w)
+        est[k] = _est_row(f)
     fx = obs["field_x"]
     wi = int(np.argmax(fx[: len(WEATHERS) + 1]))
     weather = D.to_id(WEATHERS[wi - 1].name) if wi > 0 else ""

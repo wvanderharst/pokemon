@@ -33,19 +33,52 @@ def _team(b, side):
     return list(b.state().sides[side].team)
 
 
+def _random_spread(rng):
+    return B.sample_spread(B.all_possible(), rng)
+
+
 def test_stat_formula_matches_the_engine(teams):
-    """calc_stats (which the belief's hypotheses use) gives the engine's stats for any spread."""
+    """option_stats (what the belief compares against) gives the engine's stats for any spread."""
     m = _match(teams)
     rng = np.random.default_rng(0)
-    for _ in range(10):
-        sp, nature = B.HYPS[int(rng.integers(B.N_H))]
+    for _ in range(20):
+        sp, nature = _random_spread(rng)
         f = m.b.fork()
         mon = _team(f, 1)[int(rng.integers(6))]
         assert f.respec(1, mon.id, list(sp), nature)
         mon = next(x for x in _team(f, 1) if x.id == mon.id)
-        base = D.species_entry(mon.species)["baseStats"]
-        ours = D.calc_stats(base, sp, B._mult(nature), mon.level)
+        vals = B.option_stats(mon.species, mon.level)
+        ours = [vals[c, o] for c, o in enumerate(B.spread_option(sp, nature))]
         assert tuple(np.asarray(ours, int).tolist()) == _six(mon.stats), (mon.species, sp, nature)
+
+
+def test_random_spreads_are_legal():
+    rng = np.random.default_rng(1)
+    seen = set()
+    for _ in range(500):
+        sp, nature = _random_spread(rng)
+        assert len(sp) == 6 and all(0 <= p <= 32 for p in sp) and sum(sp) <= 66, sp
+        seen.add(nature)
+    assert len(seen) > 15  # every nature can come up
+
+
+def test_propagate_keeps_every_legal_spread():
+    """The 66-point and one-nature rules remove options, never one a legal spread uses."""
+    rng = np.random.default_rng(2)
+    for _ in range(200):
+        sp, nature = _random_spread(rng)
+        truth = B.spread_option(sp, nature)
+        a = B.all_possible()
+        for c in rng.choice(6, size=3, replace=False):  # narrow three stats down to the truth
+            a[c] = False
+            a[c, truth[c]] = True
+        a = B.propagate(a)
+        assert a is not None and all(a[c, o] for c, o in enumerate(truth))
+    a = B.all_possible()
+    a[1] = B.OPT_P == 32
+    a[3] = B.OPT_P == 32
+    a = B.propagate(a)
+    assert a is not None and B.OPT_P[a[5]].max() == 2  # 32 + 32 leaves 2 for the rest
 
 
 def test_respec_changes_only_the_copy_and_keeps_hp_fractions(teams):
@@ -60,16 +93,16 @@ def test_respec_changes_only_the_copy_and_keeps_hp_fractions(teams):
     assert [_six(x.evs) for x in _team(copy.b, 0)] == [_six(x.evs) for x in _team(m.b, 0)]  # our own: untouched
 
 
-def test_respec_draws_from_the_belief(teams):
-    """With a belief sure of one spread, every copy gets that spread."""
+def test_respec_draws_from_what_is_possible(teams):
+    """With one spread left possible, every copy gets that spread."""
     m = _match(teams)
     t = sim.belief_of(m, 0)
-    k = 5
-    sp, nature = B.HYPS[k]
+    sp, nature = [2, 32, 0, 0, 0, 32], "adamant"
+    truth = B.spread_option(sp, nature)
     for x in _team(m.b, 1):
-        lw = np.full(B.N_H, -50.0)
-        lw[k] = 0.0
-        t.logw[B.base_species(x.species)] = lw
+        a = np.zeros((6, B.N_OPT), bool)
+        a[np.arange(6), truth] = True
+        t.alive[B.base_species(x.species)] = a
     for seed in range(3):
         copy = m.fork(seed=seed, respec_for=0)
         for x in _team(copy.b, 1):
@@ -80,32 +113,48 @@ def pikapro_evs(sp):
     return 0 if sp == 0 else min(252, 4 + 8 * (sp - 1))
 
 
-def test_belief_finds_the_true_spread():
-    """Over heuristic games on the 11-in-everything pool, the true hypothesis (the last)
-    gains weight on the opponents' Pokémon."""
-    teams = sim.usable_teams(load_pool("data/teams_regmd.packed"))
+def _points(ev):
+    return 0 if ev == 0 else (ev - 4) // 8 + 1
+
+
+def test_the_true_spread_stays_possible():
+    """Over games on tournament teams, what the log rules out is never the real spread,
+    and the options do narrow down."""
+    teams = sim.usable_teams(load_pool("data/teams_tournament.packed")[:300])
     h = sim.make_agent("heuristic")
-    trackers = []
+    seen = []
 
     class Grab:  # the features, computed as a network player would; the trackers read along
         def __call__(self, i, m):
             for s in (0, 1):
                 encode_battle(m.feeders[s].battle)
-                trackers.append(sim.belief_of(m, s))
+            seen.append(m)
 
         def after(self):
             pass
 
-    _, stats = sim.play([sim.Game(h, h, "h") for _ in range(8)], teams, concurrency=8, seed=2, fast=True, hook=Grab())
+    _, stats = sim.play([sim.Game(h, h, "h") for _ in range(24)], teams, concurrency=24, seed=2, fast=True, hook=Grab())
     assert stats.errors == 0
-    true = B.N_H - 1
-    gains = []
-    for t in trackers[-40:]:
-        for base, lw in t.logw.items():
-            w = t.weights(base)
-            p = B._w_prior(base)
-            gains.append(w[true] / p[true])
-    assert gains and np.mean(gains) > 1.5, np.mean(gains)
+    checked, lost, narrowed, used = 0, [], [], 0
+    for m in {id(x): x for x in seen}.values():
+        for s in (0, 1):
+            t = sim.belief_of(m, s)
+            used += t.evidence
+            for mon in m.b.state().sides[1 - s].team:
+                base = B.base_species(mon.species)
+                if base not in t.alive:
+                    continue
+                truth = B.spread_option([_points(e) for e in _six(mon.evs)], mon.nature)
+                a = t.possible(base)
+                checked += 1
+                if not all(a[c, o] for c, o in enumerate(truth)):
+                    lost.append((mon.species, [_points(e) for e in _six(mon.evs)], mon.nature))
+                f = a.sum(1) / B.all_possible().sum(1)
+                narrowed.append(f[f < 1].mean() if (f < 1).any() else None)
+    assert checked > 50 and used > 100, (checked, used)
+    assert len(lost) <= 0.02 * checked, (len(lost), checked, lost[:5])
+    some = [x for x in narrowed if x is not None]
+    assert len(some) > 0.2 * len(narrowed) and np.mean(some) < 0.85, (len(some), len(narrowed), np.mean(some))
 
 
 def test_damage_matches_the_engine_in_play(teams):
