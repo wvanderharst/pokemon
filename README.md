@@ -543,6 +543,20 @@ still use poke-env.
   add up (perish 2 keeps perish 3), Protect and Follow Me last until the next `|turn|`,
   Helping Hand and Endure until the Pokémon leaves, a foe keeps the species its team sheet
   names (Greninja-Bond) and Aegislash its last forme's stats.
+
+The opponent-stat belief and its damage calculator (`vgcbot/belief.py`,
+`vgcbot/damage.py`) are in Rust too: `rust/vgcbot_belief.rs`, built into the same module.
+It reads the engine's log without passing it through Python and computes `est_x` and
+`dmg_x` itself. The Python tracker stays the reference and the fallback (Showdown play,
+or `VGC_PY_BELIEF=1`).
+
+- **Speed:** an observation with its belief features takes 0.77 ms against 3.1 ms (4
+  times faster); in 64 network games the whole game loop took half the time.
+- **Same as Python, exactly** (`tests/test_belief_fast.py`): over 2,188 decisions of
+  128 games (tournament and meta teams), every feature, every ruled-out stat option and
+  every piece of evidence is identical. Getting there fixed one thing in Python: our own
+  stats were float32 there, which put a damage estimate one HP off now and then; both
+  now compute in float64, where the formula is exact.
 - Where poke-env or pikapro were wrong, they were fixed rather than copied:
   - `vgcbot/pokeenv_fixes.py`, loaded with the encoder: Mega Z and X/Y formes (poke-env
     turned Absol-Mega-Z back into Absol-Mega); Champions' move changes (62 moves:
@@ -670,7 +684,7 @@ In order of expected gain:
   scripts/gen_vocab.js      writes the vocabularies
   scripts/train_small.sh    BC, PPO and evaluation on pikapro, as in the results
   scripts/train_base.sh     the same for the 9.6M base model (resumable, like train_small.sh)
-  scripts/build_pikapro.sh  builds pikapro with the Rust observation (rust/)
+  scripts/build_pikapro.sh  builds pikapro with the Rust observation and belief (rust/)
   data/champions_moves.json Champions' changes to moves, from Showdown's Champions mod
   checkpoints/base.pt       the trained 9.6M bot, stored in float16 (vgcbot/export.py); python -m vgcbot.play plays it
   checkpoints/small.pt      the trained 1.6M bot

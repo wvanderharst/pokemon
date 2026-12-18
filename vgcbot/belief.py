@@ -243,13 +243,177 @@ def tracker_for(battle) -> "Tracker":
     return t
 
 
-def engine_tracker(trackers: dict, battle, side: int) -> "Tracker":
-    """The tracker for `side` of a pikapro battle (kept in `trackers`), up to date with its log."""
+def engine_tracker(trackers: dict, battle, side: int) -> "Tracker | FastTracker":
+    """The tracker for `side` of a pikapro battle (kept in `trackers`), up to date with its log:
+    the Rust one (FastTracker) when the engine has it, else the Python one."""
     t = trackers.get(side)
+    role = "p1" if side == 0 else "p2"
     if t is None:
-        t = trackers[side] = Tracker("p1" if side == 0 else "p2")
-    t.update(battle.log("p1" if side == 0 else "p2", 0))
+        t = trackers[side] = FastTracker(role) if fast_available() else Tracker(role)
+    if isinstance(t, FastTracker):
+        t.inner.update_battle(battle)
+    else:
+        t.update(battle.log(role, 0))
     return t
+
+
+# ------------------------------------------------------------ the Rust tracker
+def fast_available() -> bool:
+    """Whether pikapro was built with the belief in Rust (rust/vgcbot_belief.rs), and it is
+    not switched off (VGC_PY_BELIEF=1 keeps the Python tracker)."""
+    import os
+
+    if os.environ.get("VGC_PY_BELIEF") == "1":
+        return False
+    try:
+        from pikapro import _pikapro
+    except ImportError:
+        return False
+    return hasattr(_pikapro, "VgcBelief")
+
+
+@lru_cache(maxsize=None)
+def fast_tables():
+    """The data the Rust tracker computes from, from poke-env's (the same as damage.py's)."""
+    from pikapro import _pikapro
+
+    from .vocab import default_vocab
+
+    data = D._data()
+    species = []
+    for k, e in data.pokedex.items():
+        bs = e.get("baseStats")
+        base = [int(bs.get(s, 0)) for s in D.STATS] if bs else None
+        species.append((k, base, [str(t).upper() for t in e.get("types") or []], float(e.get("weightkg", 50)),
+                        bool(e.get("evos")), D.to_id(e.get("baseSpecies") or k)))
+    flag_bits = {"contact": 1, "sound": 2, "bite": 4, "punch": 8, "pulse": 16, "slicing": 32, "wind": 64, "bullet": 128}
+    moves = []
+    for k, e in data.moves.items():
+        if not e:
+            continue
+        cat = {"Physical": 0, "Status": 2}.get(e.get("category"), 1)
+        flags = sum(b for f, b in flag_bits.items() if (e.get("flags") or {}).get(f))
+        dmg = e.get("damage")
+        fixed = -2 if dmg == "level" else dmg if isinstance(dmg, int) and not isinstance(dmg, bool) else -1
+        bits = (1 * bool(e.get("secondary")) + 2 * bool(e.get("recoil") or e.get("hasCrashDamage"))
+                + 4 * (e.get("overrideDefensiveStat") == "def") + 8 * (e.get("target") in D.SPREAD_TARGETS)
+                + 16 * bool(e.get("heal") or e.get("drain")))
+        moves.append((k, cat, str(e.get("type", "")).upper(), float(e.get("basePower") or 0), flags, int(fixed),
+                      int(e.get("priority") or 0), float(D.hits(k)), bits))
+    names = [t.name for t in TYPES]
+    chart = D.type_chart()
+    eff = [[float(chart.get(d, {}).get(a, 1.0)) for d in names] for a in names]
+    v = default_vocab()
+
+    def by_id(table, f):
+        out = [""] * (max(table.values(), default=0) + 1)
+        for n, i in table.items():
+            out[i] = f(n)
+        return out
+
+    weathers = [""] + [{"snow": "snowscape", "hail": "snowscape"}.get(D.to_id(w.name), D.to_id(w.name))
+                       for w in WEATHERS]
+    return _pikapro.VgcBeliefTables({
+        "species": species, "moves": moves, "chart": eff, "type_names": names,
+        "boost_keys": list(BOOST_KEYS),
+        "vocab_species": by_id(v.species, D.to_id), "vocab_items": by_id(v.items, D.to_id),
+        "vocab_abilities": by_id(v.abilities, D.to_id), "vocab_moves": by_id(v.moves, D.to_id),
+        "status_off": STATUS_OFF, "boost_off": BOOST_OFF, "types_off": TYPES_OFF, "stats_off": STATS_OFF,
+        "stats_known": STATS_KNOWN, "f_off": _F_OFF, "own_side": _OWN_SIDE, "opp_side": _OPP_SIDE,
+        "weather_names": weathers,
+        "field_terrain": [D.to_id(f.name) if f.name.endswith("TERRAIN") else "" for f in FIELDS],
+        "side_screen": [n if n in ("reflect", "lightscreen", "auroraveil") else ""
+                        for n in (D.to_id(c.name) for c in SIDE_CONDITIONS)],
+        "statuses": [st.name.lower() for st in STATUSES],
+    })
+
+
+class _Alive:
+    """FastTracker.alive: base species -> [6, N_OPT], like Tracker.alive."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def __contains__(self, base):
+        return base in self.inner.bases()
+
+    def __getitem__(self, base):
+        if base not in self:
+            raise KeyError(base)
+        return self.inner.possible(base)
+
+    def __setitem__(self, base, a):
+        self.inner.set_possible(base, np.ascontiguousarray(a, bool))
+
+    def get(self, base, default=None):
+        return self[base] if base in self else default
+
+    def keys(self):
+        return self.inner.bases()
+
+    def __iter__(self):
+        return iter(self.keys())
+
+    def __len__(self):
+        return len(self.keys())
+
+
+class FastTracker:
+    """Tracker in Rust (rust/vgcbot_belief.rs): the same reading of the log and the same
+    features, about a hundred times faster. Python's Tracker stays the reference
+    (tests/test_belief_fast.py)."""
+
+    def __init__(self, me: str, inner=None):
+        from pikapro import _pikapro
+
+        self.me = me
+        self.foe = "p2" if me == "p1" else "p1"
+        self.inner = inner if inner is not None else _pikapro.VgcBelief(fast_tables(), me)
+
+    def copy(self) -> "FastTracker":
+        return FastTracker(self.me, self.inner.copy())
+
+    def update(self, lines) -> None:
+        self.inner.update([ln if isinstance(ln, str) else "|".join(ln) for ln in lines])
+
+    def possible(self, base: str) -> np.ndarray:
+        return self.inner.possible(base)
+
+    def sample(self, base: str, rng) -> tuple[list[int], str]:
+        return sample_spread(self.possible(base), rng)
+
+    @property
+    def alive(self):
+        return _Alive(self.inner)
+
+    @property
+    def n(self) -> int:
+        return self.inner.n
+
+    @property
+    def evidence(self) -> int:
+        return self.inner.evidence
+
+    @property
+    def void(self) -> int:
+        return self.inner.void
+
+    @property
+    def kinds(self) -> dict:
+        d, s = self.inner.kinds
+        return {"damage": list(d), "speed": list(s)}
+
+    @property
+    def last_move(self) -> dict:
+        return self.inner.last_move
+
+    @property
+    def sleep_turns(self) -> dict:
+        return self.inner.sleep_turns
+
+    @property
+    def toxic_turns(self) -> dict:
+        return self.inner.toxic_turns
 
 
 class _Mon:
@@ -313,7 +477,7 @@ class Tracker:
                 d["item0"] = item_name(int(obs["items"][k]))
                 d["ability"] = ability_name(int(obs["abilities"][k]))
             if k < 6 and obs["mon_x"][k, STATS_KNOWN] > 0.5:
-                d["stats"] = np.round(obs["mon_x"][k, STATS_OFF : STATS_OFF + 6] * 250.0)
+                d["stats"] = np.round(obs["mon_x"][k, STATS_OFF : STATS_OFF + 6] * np.float32(250.0)).astype(np.float64)
                 d["species"] = name
 
     def possible(self, base: str) -> np.ndarray:
@@ -743,7 +907,7 @@ def _obs_fighter(obs: dict, k: int, tracker: Tracker | None) -> tuple[D.Fighter,
     boosts = {kk: int(round(float(x[BOOST_OFF + i]) * 6)) for i, kk in enumerate(BOOST_KEYS)}
     level = int(round(float(x[9]) * 100)) or 50
     if x[STATS_KNOWN] > 0.5:
-        stats = np.round(x[STATS_OFF : STATS_OFF + 6] * 250.0)[None, :]
+        stats = np.round(x[STATS_OFF : STATS_OFF + 6] * np.float32(250.0)).astype(np.float64)[None, :]  # exact in float64
     else:
         a = tracker.possible(base_species(name)) if tracker is not None else _ALL
         stats = _rows(name, level, a.tobytes())
@@ -805,6 +969,9 @@ def field_of(obs: dict) -> tuple[str, str, list[frozenset]]:
 
 def derive(obs: dict, tracker: Tracker | None) -> dict:
     """The observation with est_x and dmg_x added (see the module docstring)."""
+    if isinstance(tracker, FastTracker):
+        est, dmg = tracker.inner.derive(obs)
+        return {**obs, "est_x": est, "dmg_x": dmg}
     if tracker is not None:
         tracker.note_obs(obs)
     est = np.zeros((N_TOKENS_MON, EST_F), np.float32)

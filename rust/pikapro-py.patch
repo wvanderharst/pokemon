@@ -1,15 +1,17 @@
 diff --git a/crates/pikapro-py/src/lib.rs b/crates/pikapro-py/src/lib.rs
-index cc77b87..f1d72e8 100644
+index cc77b87..0ee6fe8 100644
 --- a/crates/pikapro-py/src/lib.rs
 +++ b/crates/pikapro-py/src/lib.rs
-@@ -34,3 +34,5 @@ mod rl;
+@@ -34,3 +34,7 @@ mod rl;
  mod session;
  #[cfg(feature = "python")]
  mod view;
 +#[cfg(feature = "python")]
 +mod vgcbot_obs;
++#[cfg(feature = "python")]
++mod vgcbot_belief;
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
-index 7e75729..2ab3dc6 100644
+index 7e75729..9c3afa5 100644
 --- a/crates/pikapro-py/src/python.rs
 +++ b/crates/pikapro-py/src/python.rs
 @@ -1261,6 +1261,21 @@ impl PyBattle {
@@ -80,11 +82,13 @@ index 7e75729..2ab3dc6 100644
      fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyBattle {
          self.__copy__()
      }
-@@ -2234,6 +2288,7 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -2234,6 +2288,9 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_class::<PyChoice>()?;
      m.add_class::<PyActionSpace>()?;
      m.add_class::<PyBattle>()?;
 +    m.add_class::<crate::vgcbot_obs::VgcTables>()?;
++    m.add_class::<crate::vgcbot_belief::VgcBeliefTables>()?;
++    m.add_class::<crate::vgcbot_belief::VgcBelief>()?;
      m.add_class::<PyRandomPolicy>()?;
      m.add_class::<PyBattlePool>()?;
      m.add_class::<PyRandomTeams>()?;
