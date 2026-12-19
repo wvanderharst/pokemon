@@ -40,3 +40,34 @@ def test_a_fresh_pool_every_seed():
     assert a != b
     orig = sum(t in set(teams) for t in a) / len(a)
     assert 0.25 < orig < 0.7
+
+
+def test_population_keeps_originals_and_breeds_winners(tmp_path):
+    from types import SimpleNamespace
+
+    from vgcbot.team_population import TeamPopulation
+
+    teams = load_pool("data/teams_tournament.packed")[:60]
+    pop = TeamPopulation(teams, extra=1.0, family_cap=2, min_games=4, children=0.5, seed=1)
+    for it in range(1, 30):
+        pool = pop.pool()
+        # team 0's family always wins, everyone else is a coin flip
+        res = []
+        rng = random.Random(it)
+        for _ in range(200):
+            a, b = rng.choice(pool), rng.choice(pool)
+            fa, fb = pop.members[a].family, pop.members[b].family
+            w = 0 if fa == 0 and fb != 0 else 1 if fb == 0 and fa != 0 else rng.randrange(2)
+            res.append(SimpleNamespace(error=None, teams=(a, b), a_side=0, winner=w))
+        pop.decay()
+        pop.record(res)
+        pop.step(it)
+    assert all(t in pop.members for t in teams)  # the anchor stays
+    assert len(pop.members) <= pop.size
+    fam = [m.family for m in pop.members.values() if not m.original]
+    assert fam.count(0) <= 2  # the family cap holds variety
+    assert len(set(fam)) > 20
+    pop.save(tmp_path / "p.json")
+    again = TeamPopulation(teams, extra=1.0, family_cap=2, seed=1)
+    again.load(tmp_path / "p.json")
+    assert set(again.members) == set(pop.members)

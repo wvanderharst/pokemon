@@ -242,7 +242,7 @@ def _serve(conn, setup: WorkerSetup) -> None:
         if job is None:
             break
         try:
-            seed, n_battles, state, members, new_states = job
+            seed, n_battles, state, members, new_states, job_pool = job
             model.load_state_dict(state)
             for name in list(league):
                 if name not in members:
@@ -255,7 +255,7 @@ def _serve(conn, setup: WorkerSetup) -> None:
             torch.manual_seed(seed)
             games = sim.mixed_games(setup.mix, n_battles, learner, lambda: league[random.choice(names)] if names else None, builtin)
             grab = BeliefGrab(setup.belief_frac, seed) if setup.belief_log and setup.belief_frac > 0 else None
-            pool = evolver.pool(seed) if evolver is not None else teams
+            pool = job_pool if job_pool else evolver.pool(seed) if evolver is not None else teams
             results, stats, recs, bstats = branched_play(games, pool, concurrency=setup.concurrency, seed=seed,
                                                          learner=learner, branch=setup.branch, grab=grab)
             if grab is not None:
@@ -305,8 +305,9 @@ class RolloutWorkers:
         return len(self.conns)
 
     def run(self, state_dict, league_members: list[tuple[str, object]], n_battles: int, seeds: list[int],
-            serve: dict | None = None):
-        """Plays `n_battles` split over the workers (worker w with seed seeds[w]).
+            serve: dict | None = None, pool: list[str] | None = None):
+        """Plays `n_battles` split over the workers (worker w with seed seeds[w]), on `pool`
+        (the teams to draw from) when given, else the workers' own.
 
         `league_members`: (name, batcher) pairs; a worker is sent a member's
         weights once. With remote workers, `serve` ({"learner": batcher, name: batcher})
@@ -325,7 +326,7 @@ class RolloutWorkers:
                 if name not in self.sent[w]
             }
             self.sent[w] = set(names)
-            conn.send((seeds[w], share[w], state, set(names), new))
+            conn.send((seeds[w], share[w], state, set(names), new, pool))
         episodes, results, stats = [], [], []
         recs, bstats = [], []
         errors = []

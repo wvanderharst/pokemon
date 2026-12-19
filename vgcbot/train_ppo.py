@@ -539,6 +539,12 @@ def main(argv=None):
                     help="workers: a fresh pool every iteration, this share of it the teams as they are and the "
                          "rest each a small step from one (vgcbot.team_variants.evolve: one Pokemon's spread "
                          "changed or one Pokemon replaced, sometimes two or three changes)")
+    ap.add_argument("--team-population", action="store_true",
+                    help="workers: teams from an evolving population (vgcbot.team_population): the tournament "
+                         "teams always, plus variants bred from the teams that win, a few per family")
+    ap.add_argument("--pop-extra", type=float, default=0.5, help="variants per original team in a full population")
+    ap.add_argument("--pop-family-cap", type=int, default=4, help="variants at most per original team's family")
+    ap.add_argument("--pop-every", type=int, default=3, help="a generation every this many iterations")
     ap.add_argument("--belief-log-frac", type=float, default=0.0,
                     help="workers keep this share of the decisions of network-against-network games as "
                          "(observation, truth) rows for the belief model, in <out>/belief (0: off)")
@@ -663,10 +669,20 @@ def main(argv=None):
 
     teams, _ = split_pool(load_pool(args.teams), args.holdout_teams)
     procs, learner_agent, builtin, workers = [], None, {}, None
+    population = None
     if args.engine == "pikapro":
         from . import sim
 
         teams = sim.usable_teams(teams)
+        if args.team_population and args.workers > 0:
+            from .team_population import TeamPopulation
+
+            population = TeamPopulation(teams, extra=args.pop_extra, family_cap=args.pop_family_cap,
+                                        seed=args.seed, spread_teams=load_pool("data/teams_meta.packed"))
+            pop_path = out / "teams_population.json"
+            if args.resume and pop_path.exists():
+                population.load(pop_path)
+            print(f"team population: {population.summary()}", flush=True)
         if args.workers > 0:
             from .workers import RolloutWorkers
 
@@ -704,10 +720,11 @@ def main(argv=None):
         members = list(league.members)
         serve = {"learner": serve_learner, **dict(members)} if args.remote_inference else None
         seeds = [iteration_seed(args.seed, i, k) for k in range(w.n)]
+        pool = population.pool() if population is not None else None
 
         def job():
             served0 = dict(w.served)
-            out = w.run(state, members, args.battles_per_iter, seeds, serve=serve)
+            out = w.run(state, members, args.battles_per_iter, seeds, serve=serve, pool=pool)
             return out + ({k: w.served[k] - served0[k] for k in served0},)
 
         return executor.submit(job) if executor is not None else job()
@@ -740,6 +757,13 @@ def main(argv=None):
                 pending = None
                 extra_wait = round(time.time() - t_wait, 1)
                 results = {k: (rate * n, n) for k, (rate, n) in sim.win_rate(res).items()}
+                if population is not None:
+                    population.decay()
+                    population.record(res)
+                    if it % args.pop_every == 0:
+                        extra_pop = population.step(it)
+                    else:
+                        extra_pop = None
                 extra = {k: sum(getattr(st, a) for st in wstats) for k, a in
                          (("sim_errors", "errors"), ("sim_fallbacks", "fallbacks"), ("sim_rejected", "rejected"))}
                 mean_batch = sum(st.neural_decisions for st in wstats) / max(sum(st.forward_passes for st in wstats), 1)
@@ -750,6 +774,10 @@ def main(argv=None):
                     extra["inference"] = {"passes": d["passes"], "requests": d["requests"], "rows": d["rows"],
                                           "seconds": round(d["seconds"], 1)}
                 n_games = sum(st.games for st in wstats)
+                if population is not None:
+                    if extra_pop is not None:
+                        extra["teams"] = extra_pop
+                    population.save(out / "teams_population.json")
             elif args.engine == "pikapro":
                 episodes, results, wall, sstats, recs, bstats = sim_rollouts(args, learner_agent, league, teams, it, builtin)
                 extra = {"sim_errors": sstats.errors, "sim_fallbacks": sstats.fallbacks, "sim_rejected": sstats.rejected}

@@ -115,6 +115,7 @@ class GameResult:
     winner: int | None  # 0 = a won, 1 = b won, None = tie or no result
     turns: int
     error: str | None = None
+    teams: tuple[str, str] | None = None  # the p1 and p2 teams
 
     @property
     def score(self) -> float:
@@ -159,6 +160,7 @@ class _Match:
     def __init__(self, game: Game, a_side: int, teams: list[str], seed: int, stats: SimStats, fast: bool = False):
         self.game = game
         self.a_side = a_side
+        self.teams = list(teams)
         self.agents = [game.a, game.b] if a_side == 0 else [game.b, game.a]
         self.stats = stats
         self.b = pikapro.Battle(FORMAT, teams, seed=seed, players=list(ROLES))
@@ -351,7 +353,7 @@ class _Match:
         winner = None
         if self.error is None and self.b.over and self.b.winner in (0, 1):
             winner = 0 if self.b.winner == self.a_side else 1
-        return GameResult(self.game.label, self.a_side, winner, self.b.turn, self.error)
+        return GameResult(self.game.label, self.a_side, winner, self.b.turn, self.error, tuple(self.teams))
 
 
 def belief_of(m: "_Match", side: int):
