@@ -544,7 +544,9 @@ def main(argv=None):
                          "teams always, plus variants bred from the teams that win, a few per family")
     ap.add_argument("--pop-extra", type=float, default=0.5, help="variants per original team in a full population")
     ap.add_argument("--pop-family-cap", type=int, default=4, help="variants at most per original team's family")
-    ap.add_argument("--pop-every", type=int, default=3, help="a generation every this many iterations")
+    ap.add_argument("--pop-every", type=int, default=30,
+                    help="a generation every this many iterations (so every team has played enough to judge it)")
+    ap.add_argument("--pop-children", type=float, default=0.1, help="share of the population born every generation")
     ap.add_argument("--belief-log-frac", type=float, default=0.0,
                     help="workers keep this share of the decisions of network-against-network games as "
                          "(observation, truth) rows for the belief model, in <out>/belief (0: off)")
@@ -677,7 +679,7 @@ def main(argv=None):
         if args.team_population and args.workers > 0:
             from .team_population import TeamPopulation
 
-            population = TeamPopulation(teams, extra=args.pop_extra, family_cap=args.pop_family_cap,
+            population = TeamPopulation(teams, extra=args.pop_extra, family_cap=args.pop_family_cap, children=args.pop_children,
                                         seed=args.seed, spread_teams=load_pool("data/teams_meta.packed"))
             pop_path = out / "teams_population.json"
             if args.resume and pop_path.exists():
