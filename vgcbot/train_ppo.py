@@ -165,9 +165,10 @@ def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = Tru
 # ------------------------------------------------------------------ update
 def belief_log_args(args, out) -> dict:
     """RolloutWorkers' belief-model logging (vgcbot.belief_model): rows go to out/belief."""
+    d = {"evolve": args.evolve_teams} if args.evolve_teams is not None else {}
     if not args.belief_log_frac:
-        return {}
-    return {"belief_log": str(Path(out) / "belief"), "belief_frac": args.belief_log_frac}
+        return d
+    return {**d, "belief_log": str(Path(out) / "belief"), "belief_frac": args.belief_log_frac}
 
 
 def magnet_kl(out_joint: torch.Tensor, magnet, obs) -> torch.Tensor:
@@ -534,6 +535,10 @@ def main(argv=None):
     ap.add_argument("--magnet-power", type=float, default=0.3)
     ap.add_argument("--magnet-every", type=int, default=50,
                     help="the magnet becomes a copy of the current policy every this many iterations")
+    ap.add_argument("--evolve-teams", type=float, default=None, metavar="ORIGINAL",
+                    help="workers: a fresh pool every iteration, this share of it the teams as they are and the "
+                         "rest each a small step from one (vgcbot.team_variants.evolve: one Pokemon's spread "
+                         "changed or one Pokemon replaced, sometimes two or three changes)")
     ap.add_argument("--belief-log-frac", type=float, default=0.0,
                     help="workers keep this share of the decisions of network-against-network games as "
                          "(observation, truth) rows for the belief model, in <out>/belief (0: off)")

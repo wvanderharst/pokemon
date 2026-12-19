@@ -48,6 +48,7 @@ class WorkerSetup:
     remote: bool = False  # the network's games ask the learner's process (its GPU) for actions
     belief_log: str | None = None  # directory for the belief model's (observation, truth) rows
     belief_frac: float = 0.0  # share of the network-against-network decisions kept there
+    evolve: float | None = None  # fresh team variants every job: this share of the pool stays original
 
 
 def _build(setup: WorkerSetup, state):
@@ -231,6 +232,11 @@ def _serve(conn, setup: WorkerSetup) -> None:
     league: dict[str, sim.Agent] = {}
     builtin: dict[str, sim.Agent] = {}
     teams = sim.usable_teams(setup.teams)
+    evolver = None
+    if setup.evolve is not None:
+        from .team_variants import Evolver
+
+        evolver = Evolver(teams, original=setup.evolve)
     while True:
         job = conn.recv()
         if job is None:
@@ -249,7 +255,8 @@ def _serve(conn, setup: WorkerSetup) -> None:
             torch.manual_seed(seed)
             games = sim.mixed_games(setup.mix, n_battles, learner, lambda: league[random.choice(names)] if names else None, builtin)
             grab = BeliefGrab(setup.belief_frac, seed) if setup.belief_log and setup.belief_frac > 0 else None
-            results, stats, recs, bstats = branched_play(games, teams, concurrency=setup.concurrency, seed=seed,
+            pool = evolver.pool(seed) if evolver is not None else teams
+            results, stats, recs, bstats = branched_play(games, pool, concurrency=setup.concurrency, seed=seed,
                                                          learner=learner, branch=setup.branch, grab=grab)
             if grab is not None:
                 try:
@@ -269,7 +276,8 @@ def _serve(conn, setup: WorkerSetup) -> None:
 class RolloutWorkers:
     def __init__(self, n: int, model, teams: list[str], *, mix: dict[str, float], concurrency: int,
                  device: str = "cpu", threads: int | None = None, max_batch: int = 512, branch: dict | None = None,
-                 remote: bool = False, belief_log: str | None = None, belief_frac: float = 0.0):
+                 remote: bool = False, belief_log: str | None = None, belief_frac: float = 0.0,
+                 evolve: float | None = None):
         """remote: the workers' network games are played by the learner's process, on its
         device, batched across workers (pass `serve` to run()); the workers keep a local
         copy only for search."""
@@ -278,7 +286,7 @@ class RolloutWorkers:
         threads = threads or max(1, (os.cpu_count() or 1) // n)
         setup = WorkerSetup(model.cfg.to_dict(), dict(model.vocab_sizes), list(teams), dict(mix), concurrency,
                             device, threads, max_batch, dict(branch) if branch else None, remote,
-                            belief_log, belief_frac)
+                            belief_log, belief_frac, evolve)
         self.remote = remote
         self.gather_ms = 4.0  # how long the inference server waits for the other workers' requests
         self.served = {"requests": 0, "passes": 0, "rows": 0, "seconds": 0.0}

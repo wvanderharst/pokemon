@@ -94,6 +94,76 @@ def variant(team: str, pool: dict, rng: random.Random, p_swap: float = 0.7) -> s
     return "]".join(mons)
 
 
+def _item(f: list[str]) -> str:
+    return f[2].lower().replace(" ", "").replace("-", "") if len(f) > 2 else ""
+
+
+def mon_pool(teams: list[str]) -> list[str]:
+    """Every Pokemon set (one packed mon) in `teams`."""
+    return [m for t in teams for m in t.split("]") if len(m.split("|")) > EVS]
+
+
+def evolve(team: str, spreads: dict, mons: list[str], rng: random.Random, p_replace: float = 0.3,
+           p_more: float = 0.35, max_changes: int = 3) -> str:
+    """A small step from `team`: one change, sometimes two or three (each with chance p_more).
+    A change is one Pokemon's spread and nature redrawn or mutated, or (p_replace) one
+    Pokemon swapped for a set from another team, keeping species and items all different."""
+    fs = [m.split("|") for m in team.split("]")]
+    n = 1
+    while n < max_changes and rng.random() < p_more:
+        n += 1
+    for _ in range(n):
+        k = rng.randrange(len(fs))
+        if rng.random() < p_replace:
+            taken_sp = {_species(f) for j, f in enumerate(fs) if j != k}
+            taken_it = {_item(f) for j, f in enumerate(fs) if j != k}
+            for _try in range(20):
+                g = rng.choice(mons).split("|")
+                if _species(g) not in taken_sp and (_item(g) not in taken_it or not _item(g)):
+                    fs[k] = g
+                    break
+            continue
+        f = fs[k]
+        sp = _species(f)
+        nature, pts = f[NATURE], _points(f[EVS])
+        if spreads.get(sp) and rng.random() < 0.6:
+            nature, pts = rng.choice(spreads[sp])
+            pts = list(pts)
+        else:
+            pts, nature = mutate(pts, nature, rng)
+        if legal(pts):
+            f[NATURE], f[EVS] = nature, _field(pts)
+    return "]".join("|".join(f) for f in fs)
+
+
+class Evolver:
+    """A fresh pool every call: `original` of the teams as they are, the rest a small
+    step (evolve) from a random team. Teams the engine cannot load are dropped."""
+
+    def __init__(self, teams: list[str], extra: list[str] | None = None, original: float = 1 / 3):
+        self.teams = list(teams)
+        self.spreads = spread_pool(self.teams + (extra or []))
+        self.mons = mon_pool(self.teams)
+        self.original = original
+
+    def pool(self, seed: int, size: int | None = None) -> list[str]:
+        import pikapro
+
+        from .sim import FORMAT
+
+        rng = random.Random(seed)
+        size = size or len(self.teams)
+        out = [t for t in self.teams if rng.random() < self.original]
+        while len(out) < size:
+            v = evolve(rng.choice(self.teams), self.spreads, self.mons, rng)
+            try:
+                pikapro.Battle(FORMAT, [v, v], seed=0)
+            except Exception:
+                continue
+            out.append(v)
+        return out
+
+
 def variants(teams: list[str], per_team: int, seed: int = 0, extra_pool: list[str] | None = None) -> list[str]:
     rng = random.Random(seed)
     pool = spread_pool(teams + (extra_pool or []))
