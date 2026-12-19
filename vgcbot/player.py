@@ -41,8 +41,11 @@ def label_opponent_actions(battle: AbstractBattle, steps: list[dict]) -> None:
 
 
 class NeuralPlayer(Player):
-    def __init__(self, batcher: InferenceBatcher | None, *, record: bool = False, say_win_chance: bool = False, **kwargs):
+    def __init__(self, batcher: InferenceBatcher | None, *, record: bool = False, say_win_chance: bool = False,
+                 search=None, **kwargs):
         super().__init__(**kwargs)
+        self.search = search  # vgcbot.live_search.LiveSearch: search each turn (local server only)
+        self.search_errors = 0
         self.batcher = batcher
         self.record = record
         self.say_win_chance = say_win_chance  # post the network's win probability in the battle chat
@@ -81,7 +84,40 @@ class NeuralPlayer(Player):
         a1, a2, logp, value = await self.batcher.act(obs)
         if not any(battle.force_switch):  # once per turn
             await self._say(battle, value)
+            if self.search is not None:
+                found = await self._searched(battle)
+                if found is not None:
+                    a1, a2 = found
         return self.order_for(battle, obs, a1, a2, logp, value)
+
+    async def _searched(self, battle: DoubleBattle) -> tuple[int, int] | None:
+        """The counted search's pair of actions (vgcbot.live_search), or None. Asks the
+        local server for the battle's input log first (/vgcbotinputlog)."""
+        import asyncio
+        import os
+        import tempfile
+
+        path = os.path.join(tempfile.gettempdir(), f"vgcbot-{battle.battle_tag}-{battle.turn}.log")
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+            await self.ps_client.send_message("/vgcbotinputlog " + path.replace("\\", "/"), room=battle.battle_tag)
+            for _ in range(100):
+                await asyncio.sleep(0.05)
+                if os.path.exists(path) and os.path.getsize(path) > 0:
+                    break
+            else:
+                return None
+            await asyncio.sleep(0.05)  # the write is one call; let it finish
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+            os.remove(path)
+            loop = asyncio.get_running_loop()
+            return await loop.run_in_executor(None, self.search.choose, text, battle)
+        except Exception as e:  # the network's own choice is always there to fall back on
+            self.search_errors += 1
+            self.logger.warning("search failed: %s: %s", type(e).__name__, e)
+            return None
 
     async def _say(self, battle: AbstractBattle, value: float) -> None:
         """Both players' chances as the network sees them (they add up to 100%, ties aside)."""

@@ -47,8 +47,25 @@ exports.commands = Object.assign(exports.commands || {}, {
 """
 
 
+STATE_MARK = "// vgcbot: lets a local player save its battle's input log"
+STATE_COMMAND = STATE_MARK + """ (teams, seed and choices so far) to a
+// file, for vgcbot.live_search to rebuild the battle in its engine. Only for a player of
+// the battle connected from this machine; leaves no trace in the battle log.
+exports.commands = Object.assign(exports.commands || {}, {
+	vgcbotinputlog(target, room, user, connection) {
+		if (!room || !room.battle || !room.battle.playerTable[user.id]) return;
+		const ip = String(connection.ip || '');
+		if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(ip)) return;
+		const file = JSON.stringify(String(target));
+		void room.battle.stream.write('>eval (battle.log.pop(), battle.inputLog.pop(), ' +
+			'require("fs").writeFileSync(' + file + ', battle.inputLog.join("\\\\n")), new Promise(() => {}))');
+	},
+});
+"""
+
+
 def ensure_local_config(showdown_dir: str | Path) -> None:
-    """Adds the /vgcbotsay command to the local server's config/config.js (once)."""
+    """Adds the /vgcbotsay and /vgcbotinputlog commands to the local server's config/config.js (once)."""
     cfg = Path(showdown_dir) / "config" / "config.js"
     if not cfg.exists():
         example = cfg.with_name("config-example.js")
@@ -56,8 +73,10 @@ def ensure_local_config(showdown_dir: str | Path) -> None:
             return
         shutil.copy(example, cfg)
     text = cfg.read_text(encoding="utf-8")
-    if CHAT_MARK not in text:
-        cfg.write_text(text.rstrip("\n") + "\n\n" + CHAT_COMMAND, encoding="utf-8")
+    for mark, command in ((CHAT_MARK, CHAT_COMMAND), (STATE_MARK, STATE_COMMAND)):
+        if mark not in text:
+            text = text.rstrip("\n") + "\n\n" + command
+    cfg.write_text(text, encoding="utf-8")
 
 
 def start_local_servers(showdown_dir: str | Path, ports: list[int], log_dir: str | Path | None = None) -> list[subprocess.Popen]:

@@ -74,8 +74,13 @@ def make_bot(args, batcher: InferenceBatcher) -> NeuralPlayer:
     )
     if args.server == "local":
         account = AccountConfiguration(args.name, None)
+        search = None
+        if args.search:
+            from .live_search import LiveSearch
+
+            search = LiveSearch(batcher.model, depth=args.search_depth)
         return NeuralPlayer(batcher, account_configuration=account, server_configuration=local_server(args.port),
-                            say_win_chance=not args.quiet, **common)
+                            say_win_chance=not args.quiet, search=search, **common)
     if args.server == "showdown":
         account = AccountConfiguration(os.environ["PS_USERNAME"], os.environ["PS_PASSWORD"])
         return NeuralPlayer(batcher, account_configuration=account, server_configuration=SHOWDOWN, **common)
@@ -133,6 +138,10 @@ def main(argv=None):
                     help="local: do not post the win chances (the bot's and yours) in the battle chat each turn")
     ap.add_argument("--accept-ots", action=argparse.BooleanOptionalAction, default=None,
                     help="accept open team sheets (default: on for a local server)")
+    ap.add_argument("--search", action="store_true",
+                    help="local: search every turn (vgcbot.counted) in a copy of the battle; a few seconds a turn")
+    ap.add_argument("--search-depth", type=int, default=1, help="with --search: turns to look ahead (1 or 2)")
+    ap.add_argument("--belief-model", default=None, help="with --search: a belief model (vgcbot.belief_model) for its guesses")
     ap.add_argument("--sample", action="store_true", help="sample instead of playing the most likely action")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--log-level", type=int, default=25)
@@ -147,6 +156,12 @@ def main(argv=None):
 
     model, _ = load_checkpoint(args.ckpt, pick_device(args.device))
     batcher = InferenceBatcher(model, greedy=not args.sample, max_wait_ms=1.0)
+    if args.search and not local:
+        ap.error("--search needs the local server (it reads the battle's input log from it)")
+    if args.belief_model:
+        from .belief_model import BeliefSampler, load_belief, set_belief_model
+
+        set_belief_model(BeliefSampler(load_belief(args.belief_model, "cpu")))
     if args.server == "vgcbot":
         asyncio.run(arena_loop(args, batcher))
         return
