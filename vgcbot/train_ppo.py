@@ -51,7 +51,7 @@ from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
 from .model import ModelConfig, atomic_save, build_model, load_checkpoint, save_checkpoint
-from .policy import evaluate, opp_loss, preview_evaluate, to_torch
+from .policy import evaluate, joint_logits, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .support import ZeroAvoid, preview_table, preview_usage, support_table, support_usage, usage_rate
 from .teams import load_pool, split_pool
@@ -163,7 +163,34 @@ def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = Tru
 
 
 # ------------------------------------------------------------------ update
-def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
+def belief_log_args(args, out) -> dict:
+    """RolloutWorkers' belief-model logging (vgcbot.belief_model): rows go to out/belief."""
+    if not args.belief_log_frac:
+        return {}
+    return {"belief_log": str(Path(out) / "belief"), "belief_frac": args.belief_log_frac}
+
+
+def magnet_kl(out_joint: torch.Tensor, magnet, obs) -> torch.Tensor:
+    """KL(policy || magnet) per turn over the legal pairs: the pull toward a frozen,
+    earlier copy of the policy (R-NaD / Ataraxos style). Unlike the entropy bonus,
+    which pulls toward uniform, it only resists moving away from what the policy
+    already did, so it damps cycling without flattening the policy."""
+    with torch.no_grad():
+        h, mv = magnet.encode(obs)
+        lq, _ = joint_logits(magnet, h, mv, obs)
+        lq = F.log_softmax(lq.float(), -1)
+    lp = F.log_softmax(out_joint.float(), -1)
+    return (lp.exp() * (lp - lq)).sum(-1)
+
+
+def magnet_coef(args, it: int, since: int) -> float:
+    """--magnet-coef / k^--magnet-power, k counting iterations since the magnet was first used."""
+    if not args.magnet_coef:
+        return 0.0
+    return args.magnet_coef / max(1, it - since + 1) ** args.magnet_power
+
+
+def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.0) -> dict[str, float]:
     model.train()
     stats = defaultdict(list)
     for kind, data in batches:
@@ -191,6 +218,7 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                         picks = torch.as_tensor(data["picks"][idx], device=device)
                         out = preview_evaluate(model, obs, picks)
                 logp, ent = out.logp, out.entropy
+                mkl = None
                 ratio = torch.exp(logp - old_logp)
                 pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
                 vloss = F.binary_cross_entropy_with_logits(out.value_logit.float(), ret.clamp(0.0, 1.0))
@@ -201,6 +229,11 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                     labels = torch.as_tensor(data["opp"][idx], device=device)
                     oloss, ohits, on = opp_loss(out.opp_logits, labels)
                     loss = loss + args.opp_coef * oloss
+                    if magnet is not None and mcoef > 0:
+                        with amp.autocast(device):
+                            mkl = magnet_kl(out.joint, magnet, obs)
+                        mkl = mkl.mean()
+                        loss = loss + mcoef * mkl
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
@@ -212,6 +245,9 @@ def ppo_update(model, opt, batches, args, device) -> dict[str, float]:
                     if kind == "turn":
                         names += ["opp_hits", "opp_n"]
                         vals += [ohits, on]
+                    if mkl is not None:
+                        names.append("magnet_kl")
+                        vals.append(mkl)
                     got = dict(zip(names, torch.stack([v.detach().float() for v in vals]).tolist()))
                     if kind == "turn":
                         hits, n_known = got.pop("opp_hits"), got.pop("opp_n")
@@ -491,6 +527,16 @@ def main(argv=None):
                     help="check against the heuristic without search only (by default also with the one-turn lookahead)")
     ap.add_argument("--league-size", type=int, default=8)
     ap.add_argument("--snapshot-every", type=int, default=10)
+    ap.add_argument("--magnet-coef", type=float, default=0.0,
+                    help="pull toward a frozen earlier copy of the policy (the magnet): KL(policy || magnet) on "
+                         "turns with this weight, divided by k^--magnet-power after k iterations (0: off). "
+                         "Ataraxos used 0.05 and 0.3")
+    ap.add_argument("--magnet-power", type=float, default=0.3)
+    ap.add_argument("--magnet-every", type=int, default=50,
+                    help="the magnet becomes a copy of the current policy every this many iterations")
+    ap.add_argument("--belief-log-frac", type=float, default=0.0,
+                    help="workers keep this share of the decisions of network-against-network games as "
+                         "(observation, truth) rows for the belief model, in <out>/belief (0: off)")
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--minibatch", type=int, default=1024)
@@ -579,6 +625,7 @@ def main(argv=None):
     table, watch = support_table(Vocab.load())
     ptable = preview_table(table, Vocab.load())
     start = 1
+    magnet_state = None  # {"since": first iteration with the magnet, "at": iteration it was copied}
     if args.resume and state_path.exists():
         st = torch.load(state_path, map_location=device, weights_only=False)
         model.load_state_dict(st["model"])
@@ -593,6 +640,8 @@ def main(argv=None):
             za = ZeroAvoid(**{**st["za"], "max_entropy": args.za_max_entropy})
         if "za_preview" in st:
             za_preview = ZeroAvoid(**st["za_preview"])
+        if st.get("magnet"):
+            magnet_state = st["magnet"]
         if st.get("mix"):
             args.mix = st["mix"]  # the heuristic may have been dropped (--drop-heuristic-at)
         log_path = out / "log.jsonl"
@@ -618,7 +667,8 @@ def main(argv=None):
 
             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix), concurrency=args.concurrency,
                                      device=str(pick_device(args.worker_device)), max_batch=args.max_batch,
-                                     branch=branch_settings(args, start), remote=args.remote_inference)
+                                     branch=branch_settings(args, start), remote=args.remote_inference,
+                                     **belief_log_args(args, out))
         else:
             learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
     else:
@@ -657,6 +707,7 @@ def main(argv=None):
 
         return executor.submit(job) if executor is not None else job()
 
+    magnet = None
     try:
         ent_end = args.ent_coef
         for it in range(start, args.iters + 1):
@@ -668,7 +719,8 @@ def main(argv=None):
                 workers.close()
                 workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
                                          concurrency=args.concurrency, device=str(pick_device(args.worker_device)),
-                                         max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference)
+                                         max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference,
+                                     **belief_log_args(args, out))
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
             extra, mean_batch, n_games = {}, None, None
@@ -717,7 +769,23 @@ def main(argv=None):
                 pending = (it + 1, rollout(workers, it + 1))  # the next battles, while this update runs
             t1 = time.time()
             targets = branch_targets(model, recs, args, device) if recs else []
-            stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device)
+            mcoef = 0.0
+            if args.magnet_coef > 0:
+                magnet_path = out / "magnet.pt"
+                if magnet_state is None or magnet is None and not magnet_path.exists():
+                    magnet_state = {"since": magnet_state["since"] if magnet_state else it, "at": it}
+                    save_checkpoint(magnet_path, model, stage="magnet", iter=it, format=args.format)
+                elif it - magnet_state["at"] >= args.magnet_every:
+                    magnet_state["at"] = it
+                    save_checkpoint(magnet_path, model, stage="magnet", iter=it, format=args.format)
+                    magnet = None
+                if magnet is None:
+                    magnet = load_checkpoint(magnet_path, device)[0].eval()
+                    for prm in magnet.parameters():
+                        prm.requires_grad_(False)
+                mcoef = magnet_coef(args, it, magnet_state["since"])
+            stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device,
+                               magnet=magnet, mcoef=mcoef)
             if targets:
                 stats.update(branch_update(model, opt, targets, args, device))
             za_used, zap_used = args.za_coef, args.za_preview_coef
@@ -740,6 +808,7 @@ def main(argv=None):
                 "ent_coef": round(args.ent_coef, 5),
                 "za_coef": round(za_used, 6),
                 "za_preview_coef": round(zap_used, 6),
+                **({"magnet_coef": round(mcoef, 5), "magnet_at": magnet_state["at"]} if mcoef else {}),
                 "support": support,
             }
             if args.branch_frac > 0 or args.search_frac > 0:
@@ -762,7 +831,8 @@ def main(argv=None):
                             workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
                                                      concurrency=args.concurrency,
                                                      device=str(pick_device(args.worker_device)),
-                                                     max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference)
+                                                     max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference,
+                                     **belief_log_args(args, out))
                 elif it % args.heuristic_check_every == 0:
                     row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it,
                                                              search=not args.no_search_check, mode=args.search_mode,
@@ -774,6 +844,7 @@ def main(argv=None):
                 league.add(f"iter_{it}", model, snap)
             atomic_save({"iter": it, "model": model.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
                          "za": za.state(), "za_preview": za_preview.state(), "mix": args.mix,
+                         "magnet": magnet_state,
                          "rng": {"python": random.getstate(), "numpy": np.random.get_state(),
                                  "torch": torch.get_rng_state()}}, state_path)
             row["iter_s"] = round(time.time() - t0, 1)

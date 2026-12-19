@@ -69,6 +69,7 @@ class _Node:
     opp: list = field(default_factory=list)  # (pair, probability)
     scores: list = field(default_factory=list)  # per candidate
     value: float = 0.0  # the best candidate's score
+    prior: object = None  # the network's probabilities of the candidates
 
 
 def _resolve(jobs: list[_Job], batcher: InferenceBatcher) -> None:
@@ -259,6 +260,7 @@ class Counted:
         theirs = expand(self.batcher, [encode_battle(n.m.feeders[1 - n.side].battle) for n in nodes], o, absolute=True)
         for i, n in enumerate(nodes):
             n.cands = cands[i] if cands is not None else mine[i][0]
+            n.prior = mine[i][1] if cands is None else np.full(len(n.cands), 1.0 / max(len(n.cands), 1))
             opp = [(c, float(p)) for c, p in zip(theirs[i][0], theirs[i][1])]
             kept = [x for x in opp if x[1] >= self.min_weight] or opp[:1]  # only replies with weight
             tot = sum(p for _, p in kept) or 1.0
@@ -404,8 +406,9 @@ class CountedLookahead:
 
     def __init__(self, agents: list[Agent], *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, min_weight: float = 0.02, margin: float = 0.0,
-                 seed: int = 0, **_):
+                 seed: int = 0, mix: tuple[float, float] | None = None, **_):
         self.seats = {id(a): a for a in agents}
+        self.mix = mix  # (alpha, beta): play vgcbot.search.search_policy's mix
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth,
                          candidates2=candidates2, opponent_options2=opponent_options2,
                          min_weight=min_weight)
@@ -466,9 +469,15 @@ class CountedLookahead:
             for (m, s), n in zip(keep, nodes):
                 if not n.cands:
                     continue
-                best = int(np.argmax(n.scores))
-                if n.scores[best] < n.scores[0] + self.margin:
-                    best = 0
+                if self.mix is not None and len(n.scores) > 1:
+                    from .search import search_policy
+
+                    pi = search_policy(n.scores, n.prior, *self.mix)
+                    best = self.rng.choices(range(len(n.scores)), weights=pi.tolist())[0]
+                else:
+                    best = int(np.argmax(n.scores))
+                    if n.scores[best] < n.scores[0] + self.margin:
+                        best = 0
                 self.decisions += 1
                 self.changed += best != 0
                 self.log.append((n.obs, n.cands[0], n.cands[best]))

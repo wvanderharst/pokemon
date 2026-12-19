@@ -90,6 +90,20 @@ def expand(batcher: InferenceBatcher, obs_list: list[dict], k: int, absolute: bo
     return out
 
 
+def search_policy(q, prior, alpha: float = 0.002, beta: float = 0.02) -> np.ndarray:
+    """What to play after a search, as Ataraxos does (Sokota et al. 2025): the policy that
+    maximises <q, pi> - alpha KL(pi, uniform) - beta KL(pi, prior) over the candidates,
+    pi ~ exp((q + beta log prior) / (alpha + beta)). A mix, not the best option: close
+    scores share the probability (play that cannot be read), and the network's prior keeps
+    noisy scores from pulling far from it. q: win probabilities; prior: the network's."""
+    q = np.asarray(q, np.float64)
+    lp = np.log(np.clip(np.asarray(prior, np.float64), 1e-12, None))
+    z = (q + beta * lp) / (alpha + beta)
+    z -= z.max()
+    pi = np.exp(z)
+    return pi / pi.sum()
+
+
 def candidates(batcher: InferenceBatcher, obs_list: list[dict], k: int) -> list[list[tuple[int, int]]]:
     """For each observation, its k most likely joint actions, the greedy one first."""
     return [c for c, _, _ in expand(batcher, obs_list, k)]
@@ -149,9 +163,11 @@ class Lookahead:
     """sim.play hook: searches the turn decisions of `agents` (neural) one turn ahead."""
 
     def __init__(self, agents: list[Agent], *, candidates: int = 4, playouts: int = 4, horizon: int = 1,
-                 margin: float = 0.0, concurrency: int = 256, seed: int = 0):
+                 margin: float = 0.0, concurrency: int = 256, seed: int = 0, mix: tuple[float, float] | None = None):
+        """mix: (alpha, beta) to play search_policy's mix; None plays the best option."""
         self.seats = {id(a): a for a in agents}
         self.k, self.playouts, self.horizon, self.margin = candidates, playouts, horizon, margin
+        self.mix = mix
         self.concurrency = concurrency
         self.rng = random.Random(seed)
         self._models: dict[int, Agent] = {}
@@ -192,9 +208,10 @@ class Lookahead:
         points = []
         for items in by_batcher.values():
             batcher = items[0][0].agents[items[0][1]].batcher
-            for (m, s, p), cands in zip(items, candidates(batcher, [p.obs for _, _, p in items], self.k)):
+            for (m, s, p), (cands, prior, _) in zip(items, expand(batcher, [p.obs for _, _, p in items], self.k)):
                 p.options = [Option("greedy" if j == 0 else f"c{j}", a1=a, a2=b) for j, (a, b) in enumerate(cands)]
                 p.values = [[] for _ in p.options]
+                p.prior = prior
                 points.append((m, s, p))
         st = run_points([p for _, _, p in points if len(p.options) > 1], playouts=self.playouts,
                         horizon=self.horizon, preview_horizon=None, concurrency=self.concurrency,
@@ -205,9 +222,13 @@ class Lookahead:
             if not p.options:
                 continue
             q = [np.mean(v) if v else -1.0 for v in p.values] if len(p.options) > 1 else [0.0]
-            best = int(np.argmax(q))
-            if q[best] < q[0] + self.margin:
-                best = 0
+            if self.mix is not None and len(q) > 1:
+                pi = search_policy(q, p.prior, *self.mix)
+                best = self.rng.choices(range(len(q)), weights=pi.tolist())[0]
+            else:
+                best = int(np.argmax(q))
+                if q[best] < q[0] + self.margin:
+                    best = 0
             self.decisions += 1
             self.changed += best != 0
             g, c = p.options[0], p.options[best]
@@ -449,12 +470,17 @@ def main(argv=None):
     ap.add_argument("--playouts", type=int, default=4)
     ap.add_argument("--horizon", type=int, default=1, help="turns a playout goes on (0: to the end)")
     ap.add_argument("--margin", type=float, default=0.0)
+    ap.add_argument("--mix", type=float, nargs=2, default=None, metavar=("ALPHA", "BETA"),
+                    help="play a mix of the candidates (search_policy), e.g. 0.002 0.02, not the best one")
     ap.add_argument("--teams", default=None)
     ap.add_argument("--teams-split", choices=["holdout", "train", "all"], default="holdout")
     ap.add_argument("--holdout-teams", type=int, default=50)
     ap.add_argument("--concurrency", type=int, default=64)
     ap.add_argument("--device", default="auto")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--belief-model", default=None,
+                    help="draw the opponent's hidden back line and spreads from this belief model "
+                         "(vgcbot.belief_model) instead of uniformly")
     ap.add_argument("--report", default=None, help="write which moves the search changes (JSON) here")
     args = ap.parse_args(argv)
 
@@ -463,18 +489,22 @@ def main(argv=None):
     teams = sim.usable_teams({"holdout": held, "train": train, "all": train + held}[args.teams_split])
     a = sim._agent_from_spec(args.a, device, greedy=True)
     b = sim._agent_from_spec(args.b or args.a, device, greedy=True)  # a separate seat, even for the same bot
+    if args.belief_model:
+        from .belief_model import BeliefSampler, load_belief, set_belief_model
+
+        set_belief_model(BeliefSampler(load_belief(args.belief_model, "cpu")))
     if args.mode == "counted":
         from .counted import CountedLookahead
 
         look = CountedLookahead([a], candidates=args.candidates, opponent_options=args.opponent_options,
                                 depth=args.depth, candidates2=args.candidates2,
                                 opponent_options2=args.opponent_options2, min_weight=args.min_weight,
-                                margin=args.margin, seed=args.seed)
+                                margin=args.margin, seed=args.seed, mix=args.mix)
     elif args.mode == "mcts":
         look = MCTS([a], simulations=args.simulations, candidates=args.candidates, c_puct=args.c_puct, seed=args.seed)
     else:
         look = Lookahead([a], candidates=args.candidates, playouts=args.playouts, horizon=args.horizon or None,
-                         margin=args.margin, concurrency=256, seed=args.seed)
+                         margin=args.margin, concurrency=256, seed=args.seed, mix=args.mix)
     results, stats = sim.play([sim.Game(a, b, "lookahead") for _ in range(args.games)], teams,
                               concurrency=args.concurrency, seed=args.seed, hook=look)
     ok = [r for r in results if r.error is None]

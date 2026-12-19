@@ -20,6 +20,7 @@ of the learner's decisions after its battles and sends back the points' records.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import random
 import time
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ class WorkerSetup:
     max_batch: int
     branch: dict | None = None
     remote: bool = False  # the network's games ask the learner's process (its GPU) for actions
+    belief_log: str | None = None  # directory for the belief model's (observation, truth) rows
+    belief_frac: float = 0.0  # share of the network-against-network decisions kept there
 
 
 def _build(setup: WorkerSetup, state):
@@ -107,15 +110,73 @@ def _half(episodes: list[dict]) -> None:
                 step["obs"][k] = step["obs"][k].astype(np.float16)
 
 
-def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch: dict | None):
+class BeliefGrab:
+    """A sim.play hook that keeps a share of the decisions of games between two networks
+    as (observation, truth) rows for the belief model (vgcbot.belief_model), then hands
+    the battle to `inner` (the Brancher), if any."""
+
+    def __init__(self, frac: float, seed: int, inner=None):
+        self.frac, self.inner = frac, inner
+        self.rng = random.Random(seed ^ 0xBE11EF)
+        self.rows: list[tuple[dict, dict]] = []
+
+    def __call__(self, i, m):
+        from .belief_model import labels, side_obs
+
+        for s in (0, 1):
+            if m.agents[1 - s].batcher is None or m.agents[s].batcher is None or self.rng.random() >= self.frac:
+                continue
+            try:
+                o = side_obs(m, s)
+                lab = labels(m, s, o)
+            except Exception:
+                continue
+            if lab is not None:
+                self.rows.append((o, lab))
+        if self.inner is not None:
+            self.inner(i, m)
+
+    def after(self):
+        if self.inner is not None and hasattr(self.inner, "after"):
+            self.inner.after()
+
+    def save(self, directory: str, name: str, keep: int = 400) -> None:
+        """Writes the rows to directory/name.npz; keeps the newest `keep` files there."""
+        if not self.rows:
+            return
+        from .belief_model import HALF_KEYS as BK
+
+        d = Path(directory)
+        d.mkdir(parents=True, exist_ok=True)
+        out = {}
+        for k in self.rows[0][0]:
+            v = np.stack([o[k] for o, _ in self.rows])
+            out[f"obs_{k}"] = v.astype(np.float16) if k in BK else v
+        for k in self.rows[0][1]:
+            out[f"lab_{k}"] = np.stack([l[k] for _, l in self.rows])
+        tmp = d / f"{name}.tmp.npz"
+        np.savez_compressed(tmp, **out)
+        os.replace(tmp, d / f"{name}.npz")
+        files = sorted((f for f in d.glob("*.npz") if ".tmp" not in f.name), key=lambda f: f.stat().st_mtime)
+        for f in files[:-keep]:
+            f.unlink(missing_ok=True)
+        self.rows = []
+
+
+def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch: dict | None, grab=None):
     """sim.play, and with `branch` settings, the learner's branch and search points played out after.
     Returns (results, sim stats, branch records, branch sim stats or None).
 
-    All games are played at once; the hook branches or searches some of them."""
+    All games are played at once; the hook branches or searches some of them.
+    `grab` (a BeliefGrab) also sees every battle, before the branching."""
     from . import sim
 
     if not branch:
-        results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed)
+        if grab is not None:
+            results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed, hook=grab,
+                                      fast=sim.fastobs.available())
+        else:
+            results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed)
         return results, stats, [], None
     from .branch import Brancher, Support, branch_round
 
@@ -128,7 +189,9 @@ def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch:
     brancher = Brancher([learner], frac=frac, p_turn=branch["p_turn"], max_turns=branch["max_turns"],
                         preview=branch["preview"], support=support, seed=seed, search_frac=search_frac,
                         search_p=branch.get("search_p", 0.0), search_max=branch.get("search_max", 0))
-    results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed, hook=brancher,
+    if grab is not None:
+        grab.inner = brancher
+    results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed, hook=grab or brancher,
                               fast=sim.fastobs.available())
     recs, bstats = branch_round(brancher.take(), k=branch["options"], playouts=branch["playouts"],
                                 horizon=branch["horizon"], preview_horizon=branch["preview_horizon"],
@@ -185,8 +248,14 @@ def _serve(conn, setup: WorkerSetup) -> None:
             np.random.seed(seed)
             torch.manual_seed(seed)
             games = sim.mixed_games(setup.mix, n_battles, learner, lambda: league[random.choice(names)] if names else None, builtin)
+            grab = BeliefGrab(setup.belief_frac, seed) if setup.belief_log and setup.belief_frac > 0 else None
             results, stats, recs, bstats = branched_play(games, teams, concurrency=setup.concurrency, seed=seed,
-                                                         learner=learner, branch=setup.branch)
+                                                         learner=learner, branch=setup.branch, grab=grab)
+            if grab is not None:
+                try:
+                    grab.save(setup.belief_log, f"s{seed}")
+                except Exception:
+                    pass  # the belief model's data is never worth a failed rollout
             episodes = learner.player.take_episodes()
             _half(episodes)
             _half([{"steps": recs}])
@@ -200,7 +269,7 @@ def _serve(conn, setup: WorkerSetup) -> None:
 class RolloutWorkers:
     def __init__(self, n: int, model, teams: list[str], *, mix: dict[str, float], concurrency: int,
                  device: str = "cpu", threads: int | None = None, max_batch: int = 512, branch: dict | None = None,
-                 remote: bool = False):
+                 remote: bool = False, belief_log: str | None = None, belief_frac: float = 0.0):
         """remote: the workers' network games are played by the learner's process, on its
         device, batched across workers (pass `serve` to run()); the workers keep a local
         copy only for search."""
@@ -208,7 +277,8 @@ class RolloutWorkers:
             raise ValueError("need at least one worker")
         threads = threads or max(1, (os.cpu_count() or 1) // n)
         setup = WorkerSetup(model.cfg.to_dict(), dict(model.vocab_sizes), list(teams), dict(mix), concurrency,
-                            device, threads, max_batch, dict(branch) if branch else None, remote)
+                            device, threads, max_batch, dict(branch) if branch else None, remote,
+                            belief_log, belief_frac)
         self.remote = remote
         self.gather_ms = 4.0  # how long the inference server waits for the other workers' requests
         self.served = {"requests": 0, "passes": 0, "rows": 0, "seconds": 0.0}

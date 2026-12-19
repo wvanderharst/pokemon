@@ -392,7 +392,16 @@ def guess_back(m: "_Match", side: int, rng: np.random.Generator) -> int:
     pool = [i for i, sp in enumerate(sheet) if sp not in seen]
     if not hidden or len(pool) <= len(hidden):
         return 0
-    pick = set(int(x) for x in rng.choice(pool, size=len(hidden), replace=False))
+    from .belief_model import get_belief_model
+
+    bm = get_belief_model()
+    if bm is not None:  # the learned odds of each one being in the back
+        names, p_back, _ = bm.predict(m, side)
+        chance = {sp: float(p) for sp, p in zip(names, p_back) if sp is not None}
+        chosen = set(bm.pick_back([sheet[i] for i in pool], len(hidden), chance, rng))
+        pick = {i for i in pool if sheet[i] in chosen}
+    else:
+        pick = set(int(x) for x in rng.choice(pool, size=len(hidden), replace=False))
     outs = [i for i in hidden if i not in pick]
     ins = [i for i in sorted(pick) if i not in hidden]
     changed = 0
@@ -411,13 +420,25 @@ def respec_opponents(m: "_Match", side: int, seed: int | None = None, back: bool
 
     if not hasattr(m.b, "respec"):
         return  # an engine built before respec: the copy keeps the real spreads
+    from .belief_model import get_belief_model
+
     rng = np.random.default_rng(seed)
+    bm = get_belief_model()
+    # the learned odds, read before the back line changes (they are the real battle's view)
+    learned = None
+    if bm is not None:
+        names, _, probs = bm.predict(m, side)
+        learned = {sp: probs[k] for k, sp in enumerate(names) if sp is not None}
     if back:  # off for a copy of a copy whose back line is already a guess (MCTS's tree)
         guess_back(m, side, rng)
     belief = belief_of(m, side)
     opp = 1 - side
     for mon in m.b.state().sides[opp].team:
-        sp, nature = belief.sample(base_species(mon.species), rng)
+        b = base_species(mon.species)
+        if learned is not None and b in learned:
+            sp, nature = bm.sample_spread(belief.possible(b), learned[b], rng)
+        else:
+            sp, nature = belief.sample(b, rng)
         m.b.respec(opp, mon.id, sp, nature)
 
 

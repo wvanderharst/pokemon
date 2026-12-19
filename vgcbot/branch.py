@@ -75,6 +75,7 @@ class Point:
     options: list[Option] = field(default_factory=list)
     values: list[list[float]] = field(default_factory=list)
     search: bool = False  # a search point: the options are the policy's most likely pairs
+    prior: object = None  # Lookahead: the network's probabilities of the options
 
 
     def q(self) -> list[float | None]:
