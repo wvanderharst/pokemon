@@ -5,7 +5,7 @@ import torch
 from vgcbot.actions import N_ACTIONS, N_PICKS, joint_mask_torch
 from vgcbot.belief import DMG_F, EST_F
 from vgcbot.encoder import FIELD_F, MON_F, MOVE_F, N_OPP_CLASSES
-from vgcbot.model import ModelConfig, build_model, load_checkpoint, save_checkpoint
+from vgcbot.model import ModelConfig, add_smolgen, build_model, load_checkpoint, save_checkpoint
 from vgcbot.policy import act, evaluate, kl_from_uniform, opp_loss, preview_act, preview_evaluate, to_torch
 
 
@@ -241,3 +241,32 @@ def test_forms_mega_and_tera():
         assert torch.allclose(fresh.encode({**x, "dmg_x": x["dmg_x"][..., :7]})[0], fresh.encode(x)[0])
     fresh.value(fresh.encode(x)[0]).sum().backward()
     opt2.step()
+
+
+def test_smolgen_starts_as_the_same_network_and_learns(tmp_path):
+    base = small_model()
+    model = add_smolgen(base, 64).eval()
+    assert model.cfg.smolgen == 64 and "smolgen" not in base.cfg.to_dict() and model.n_params() > base.n_params()
+    obs = fake_batch()
+    h0, _ = base.encode(obs)
+    h1, _ = model.encode(obs)
+    assert torch.allclose(h0, h1, atol=1e-5)
+    # one step moves the shared matrix, the next also everything before it
+    opt = torch.optim.SGD(model.parameters(), lr=1.0)
+    for _ in range(2):
+        opt.zero_grad()
+        a1, a2, _, _ = act(model, obs)
+        out = evaluate(model, obs, a1, a2)
+        (out.value_logit.sum() - out.logp.sum()).backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+    assert all(p.grad.abs().sum() > 0 for k, p in model.named_parameters() if k.startswith("smolgen"))
+    # what an absent Pokémon's inputs hold still changes nothing, and it survives saving
+    other = {**obs, "mon_x": obs["mon_x"].clone()}
+    other["mon_x"][:, 10:] = 9.0
+    h2, h3 = model.encode(obs)[0], model.encode(other)[0]
+    seen = torch.ones(h2.shape[1], dtype=torch.bool)
+    seen[4 + 10 : 4 + 12] = False
+    assert torch.allclose(h2[:, seen], h3[:, seen], atol=1e-5)
+    save_checkpoint(tmp_path / "m.pt", model)
+    assert torch.equal(load_checkpoint(tmp_path / "m.pt")[0].eval().encode(obs)[0], h2)

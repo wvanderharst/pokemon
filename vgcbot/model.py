@@ -11,7 +11,10 @@ Tokens (25):
 The trunk is a pre-RMSNorm transformer in which each kind of token (query,
 Pokémon, move, field) has its own feed-forward weights, the position-based
 mixture of experts Jaxcalibur uses; attention is shared. Board tokens attend
-only to the board; query tokens read the board and themselves.
+only to the board; query tokens read the board and themselves. With `smolgen` (after
+Leela Chess Zero's module of that name) every layer also reads the whole position at
+once and adds to each head's attention, for every pair of tokens, how much more or
+less the one should look at the other in this position.
 
 Heads:
   * slot policy (107 actions per slot, poke-env's layout): pass from the
@@ -34,7 +37,7 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -57,6 +60,7 @@ N_TOKENS = FIELD + 1
 # Contiguous token ranges that share feed-forward weights.
 TOKEN_GROUPS = ((0, MON0), (MON0, MOVE0), (MOVE0, FIELD), (FIELD, N_TOKENS))
 NEG = -1e9
+SMOLGEN_TOKEN, SMOLGEN_CODE = 32, 64  # sizes inside Smolgen: a token compressed, a head's code
 
 
 @dataclass
@@ -71,6 +75,7 @@ class ModelConfig:
     d_move: int = 48
     d_move_vec: int = 96
     dropout: float = 0.0
+    smolgen: int = 0  # width of the module's hidden layer; 0: without it
 
     @classmethod
     def small(cls) -> "ModelConfig":
@@ -83,7 +88,10 @@ class ModelConfig:
         return cls(n_layers=8)
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        out = asdict(self)
+        if not self.smolgen:  # code from before it can read these checkpoints
+            del out["smolgen"]
+        return out
 
 
 def mlp(d_in: int, d_hidden: int, d_out: int) -> nn.Sequential:
@@ -103,6 +111,22 @@ def _gather_mons(x: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     return x[rows, idx.clamp(min=0)]
 
 
+class Smolgen(nn.Module):
+    """One layer's attention nudges, from all its tokens: [B, N, D] -> [B, heads, SMOLGEN_CODE],
+    which a matrix shared by all layers turns into one number per head and pair of tokens."""
+
+    def __init__(self, d: int, n_heads: int, hidden: int):
+        super().__init__()
+        self.n_heads = n_heads
+        self.compress = nn.Linear(d, SMOLGEN_TOKEN, bias=False)
+        self.net = nn.Sequential(nn.Linear(N_TOKENS * SMOLGEN_TOKEN, hidden), nn.GELU(), nn.RMSNorm(hidden),
+                                 nn.Linear(hidden, n_heads * SMOLGEN_CODE), nn.GELU())
+        self.norm = nn.RMSNorm(SMOLGEN_CODE)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.norm(self.net(self.compress(x).flatten(1)).view(x.shape[0], self.n_heads, SMOLGEN_CODE))
+
+
 class Block(nn.Module):
     """Pre-RMSNorm block: shared attention, one feed-forward net per token kind."""
 
@@ -116,10 +140,13 @@ class Block(nn.Module):
         self.norm2 = nn.RMSNorm(d)
         self.ffs = nn.ModuleList(mlp(d, d_ff, d) for _ in TOKEN_GROUPS)
 
-    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, mask: torch.Tensor, nudge: torch.Tensor | None = None) -> torch.Tensor:
+        """mask [B, 1, N, N]: who may look at whom; nudge [B, heads, N, N]: added to the attention scores."""
         B, N, D = x.shape
         qkv = self.qkv(self.norm1(x)).view(B, N, 3, self.n_heads, D // self.n_heads)
         q, k, v = qkv.permute(2, 0, 3, 1, 4)
+        if nudge is not None:
+            mask = nudge.to(q.dtype).masked_fill(~mask, float("-inf"))
         a = F.scaled_dot_product_attention(
             q, k, v, attn_mask=mask, dropout_p=self.dropout if self.training else 0.0
         )
@@ -240,6 +267,13 @@ class VGCTransformer(nn.Module):
         self.form_net = mlp(cfg.d_species + cfg.d_ability + FORM_F, d, d)
         nn.init.zeros_(self.form_net[2].weight)
         nn.init.zeros_(self.form_net[2].bias)
+        # After everything else and zero at first, like form_net: added to a trained network
+        # (add_smolgen), it plays the same until training moves it.
+        self.smolgen = self.smolgen_out = None
+        if cfg.smolgen:
+            self.smolgen = nn.ModuleList(Smolgen(d, cfg.n_heads, cfg.smolgen) for _ in range(cfg.n_layers))
+            self.smolgen_out = nn.Linear(SMOLGEN_CODE, N_TOKENS * N_TOKENS, bias=False)
+            nn.init.zeros_(self.smolgen_out.weight)
         for name, t in mega_tables(vocab_sizes).items():
             self.register_buffer(name, t, persistent=False)
 
@@ -306,8 +340,13 @@ class VGCTransformer(nn.Module):
         key_ok[:, MOVE0:FIELD] = move_present
         mask = self.allowed.unsqueeze(0) & key_ok.unsqueeze(1)  # [B, N, N]
         mask = mask.unsqueeze(1)  # broadcast over heads
-        for blk in self.blocks:
-            x = blk(x, mask)
+        # an absent token's own values must not reach the whole-position summary
+        for i, blk in enumerate(self.blocks):
+            nudge = None
+            if self.smolgen is not None:
+                seen = x * key_ok.unsqueeze(-1).to(x.dtype)
+                nudge = self.smolgen_out(self.smolgen[i](seen)).view(B, -1, N_TOKENS, N_TOKENS)
+            x = blk(x, mask, nudge)
         return self.out_norm(x), move_vec
 
     # ----------------------------------------------------------------- heads
@@ -464,6 +503,16 @@ def load_checkpoint(path, device: str | torch.device = "cpu") -> tuple[VGCTransf
     else:
         model.load_state_dict(with_forms(sd, model))
     return model.to(device), ck
+
+
+def add_smolgen(model: VGCTransformer, hidden: int = 128) -> VGCTransformer:
+    """The same network with the smolgen module, which adds nothing until it is trained."""
+    if model.cfg.smolgen:
+        return model
+    new = VGCTransformer(replace(model.cfg, smolgen=hidden), model.vocab_sizes).to(next(model.parameters()).device)
+    missing, unexpected = new.load_state_dict(model.state_dict(), strict=False)
+    assert not unexpected and all(k.startswith("smolgen") for k in missing), (missing, unexpected)
+    return new
 
 
 def with_forms(sd: dict, model: VGCTransformer) -> dict:

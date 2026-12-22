@@ -29,7 +29,7 @@ import torch.nn.functional as F
 from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .encoder import collate
-from .model import ModelConfig, atomic_save, build_model, save_checkpoint
+from .model import ModelConfig, add_smolgen, atomic_save, build_model, save_checkpoint
 from .policy import evaluate, opp_loss, split_pair, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .teams import load_pool, split_pool
@@ -91,6 +91,8 @@ def train(args, data: dict[str, np.ndarray]) -> Path:
     torch.manual_seed(args.seed)
     cfg = {"small": ModelConfig.small, "base": ModelConfig, "large": ModelConfig.large}[args.model]()
     model = build_model(cfg).to(device)
+    if args.smolgen:
+        model = add_smolgen(model, args.smolgen)
     print(f"model: {model.n_params() / 1e6:.2f}M parameters on {device}", flush=True)
     n = len(data["a1"])
     rng = np.random.default_rng(args.seed)
@@ -200,6 +202,7 @@ def main(argv=None):
     ap.add_argument("--data", default=None, help="reuse collected data (.npz) instead of collecting")
     ap.add_argument("--out", default="runs/bc")
     ap.add_argument("--model", choices=["small", "base", "large"], default="base")
+    ap.add_argument("--smolgen", type=int, default=0, metavar="WIDTH", help="with the smolgen attention module, e.g. 128")
     ap.add_argument("--epochs", type=int, default=5)
     ap.add_argument("--batch", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4)

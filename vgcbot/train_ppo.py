@@ -50,7 +50,7 @@ from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
-from .model import ModelConfig, atomic_save, build_model, load_checkpoint, save_checkpoint, upgrade_training
+from .model import ModelConfig, add_smolgen, atomic_save, build_model, load_checkpoint, save_checkpoint, upgrade_training
 from .policy import evaluate, joint_logits, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .support import ZeroAvoid, preview_table, preview_usage, support_table, support_usage, usage_rate
@@ -553,6 +553,8 @@ def main(argv=None):
     ap.add_argument("--holdout-teams", type=int, default=50)
     ap.add_argument("--init", default=None, help="checkpoint to start from (e.g. the BC model)")
     ap.add_argument("--model", choices=["small", "base", "large"], default="base", help="size when starting from scratch")
+    ap.add_argument("--smolgen", type=int, default=0, metavar="WIDTH",
+                    help="add the smolgen attention module (vgcbot.model), e.g. 128, to the starting network")
     ap.add_argument("--engine", choices=["pikapro", "showdown"], default="pikapro", help="where the battles run")
     ap.add_argument("--concurrency", type=int, default=512, help="pikapro: battles at once (per worker)")
     ap.add_argument("--workers", type=int, default=0, help="pikapro: rollout processes (0: play in this process)")
@@ -691,6 +693,8 @@ def main(argv=None):
     else:
         cfg = {"small": ModelConfig.small, "base": ModelConfig, "large": ModelConfig.large}[args.model]()
         model = build_model(cfg).to(device)
+    if args.smolgen:
+        model = add_smolgen(model, args.smolgen)
     print(f"model {model.n_params() / 1e6:.2f}M params on {device}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
     league = League(args.league_size, device, max_batch=args.max_batch)
