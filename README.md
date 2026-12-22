@@ -542,6 +542,14 @@ once more.
   (`--search-frac`, 4 pairs with `--search-options 4`) this way instead of with playouts.
   The heuristic check then reports the network alone and with counted search.
 
+`--robust` (`counted.Robust`; `vgcbot.play --search --search-style robust`) chooses as Xatu
+(arXiv 2612.20094) does. The pairings, 6 against 6, form a matrix game. Regret matching+
+solves the opponent's reply mix; a candidate scores half its average against that mix and half
+its worst case over the plausible replies (at least 0.2 of the likeliest one's probability).
+The network's own choice stays unless another scores 0.05 more, and options within 0.02 of
+the one chosen are mixed. `--reply prior` uses the network's guess of the reply instead. Not
+taken over: search at team preview, the opponent record and endgame rollouts.
+
 Search when playing on Showdown (`vgcbot.play`) is not there yet: the bot has no engine
 copy of a Showdown battle to search on.
 

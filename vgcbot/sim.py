@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import itertools
 import json
+import pickle
 import random
 import time
 from collections import defaultdict
@@ -193,6 +195,7 @@ class _Match:
         self.retries = [0, 0]
         self.resolved = False
         self.error: str | None = None
+        self.frozen = None  # freeze()'s packed battles
         self.planned: dict[int, str] = {}  # side -> a choice decided before the round (vgcbot.search)
         self._update(first=True)
         self._requests()
@@ -206,6 +209,28 @@ class _Match:
     @property
     def over(self) -> bool:
         return self.error is not None or self.b.over
+
+    def freeze(self) -> None:
+        """Pack the clients' battles once, for many forks of a match that is not played on:
+        unpacking is several times faster than copying."""
+        out = []
+        for f in self.feeders:
+            if f is None:
+                out.append(None)
+                continue
+            shared = {id(f.player): "player", id(f.logger): "logger"}
+            buf = io.BytesIO()
+            pk = pickle.Pickler(buf, protocol=pickle.HIGHEST_PROTOCOL)
+            pk.persistent_id = lambda o, shared=shared: shared.get(id(o))
+            pk.dump(f)
+            out.append(buf.getvalue())
+        self.frozen = out, pickle.dumps(self.trackers, protocol=pickle.HIGHEST_PROTOCOL)
+
+    def _unpack(self, s: int, player):
+        f = self.feeders[s]
+        up = pickle.Unpickler(io.BytesIO(self.frozen[0][s]))
+        up.persistent_load = {"player": player, "logger": f.logger}.__getitem__
+        return up.load()
 
     def fork(self, agents: list[Agent] | None = None, seed: int | None = None, stats: SimStats | None = None,
              respec_for: int | None = None, back: bool = True) -> "_Match":
@@ -229,7 +254,9 @@ class _Match:
         new.retries = list(self.retries)
         new.planned = {}
         new.need = list(self.need)
-        new.trackers = {k: t.copy() for k, t in self.trackers.items()}
+        new.frozen = None
+        new.trackers = (pickle.loads(self.frozen[1]) if self.frozen is not None
+                        else {k: t.copy() for k, t in self.trackers.items()})
         new.tag = f"{self.tag}-fork{next(_FORKS)}"
         if respec_for is not None:
             respec_opponents(new, respec_for, seed, back=back)
@@ -239,7 +266,9 @@ class _Match:
                 new.feeders.append(None)
                 continue
             # everything is copied but what is not battle state: the player and the logger
-            g = copy.deepcopy(f, {id(f.player): new.agents[s].player, id(f.logger): f.logger})
+            player = new.agents[s].player
+            g = (self._unpack(s, player) if self.frozen is not None
+                 else copy.deepcopy(f, {id(f.player): player, id(f.logger): f.logger}))
             g.battle_tag = f"{f.battle_tag}-fork{next(_FORKS)}"
             g.battle._battle_tag = g.battle_tag
             new.feeders.append(g)

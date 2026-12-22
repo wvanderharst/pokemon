@@ -27,6 +27,11 @@ and weighs each by its exact probability:
 A candidate's score is the sum over the opponent's options (by probability) and the
 outcomes (by chance) of those scores. The greedy candidate is kept unless another
 beats it by `margin`.
+
+With a `Robust` rule the pairings are read as a matrix game instead (Xatu, arXiv 2612.20094):
+the opponent's reply mix is solved with regret matching+, and each candidate is scored
+half by its average against that mix and half by its worst case over the replies the
+network finds plausible.
 """
 
 from __future__ import annotations
@@ -46,6 +51,65 @@ from .search import expand
 from .sim import ROLES, Agent, _Match, belief_of, make_agent
 
 LOW, HIGH = 0.03, 0.97
+
+
+@dataclass(frozen=True)
+class Robust:
+    """How to choose from the table of pairings (defaults: Xatu's)."""
+    cover: float = 0.5  # weight of the worst plausible reply; the rest is the average reply
+    plausible: float = 0.2  # a reply counts as plausible from this share of the likeliest one's probability
+    reply: str = "regret"  # the average reply: "regret" (regret matching+) or "prior" (the network's guess)
+    margin: float = 0.05  # keep the network's own choice unless another scores this much more
+    window: float = 0.02  # play a mix of the options scoring within this of the best; 0: always the best
+    iterations: int = 1000
+
+    def __post_init__(self):
+        if self.reply not in ("regret", "prior"):
+            raise ValueError(f"reply is regret or prior, not {self.reply!r}")
+
+
+def regret_matching(p, iterations: int = 1000) -> tuple[np.ndarray, np.ndarray]:
+    """Solves zero-sum matrix games: p [..., rows, columns] is what the row player wins.
+    Regret matching+ (Tammelin 2014), both sides at once, linear averaging.
+    Returns both average strategies (x [..., rows], y [..., columns])."""
+    p = np.asarray(p, np.float64)
+    rx, ry = np.zeros(p.shape[:-1]), np.zeros((*p.shape[:-2], p.shape[-1]))
+    sx, sy = np.zeros_like(rx), np.zeros_like(ry)
+
+    def play(r):
+        t = r.sum(-1, keepdims=True)
+        return np.where(t > 0, r / np.where(t > 0, t, 1.0), 1.0 / r.shape[-1])
+
+    for t in range(1, iterations + 1):
+        x, y = play(rx), play(ry)
+        ux, uy = np.einsum("...rc,...c->...r", p, y), -np.einsum("...rc,...r->...c", p, x)
+        v = (x * ux).sum(-1, keepdims=True)
+        rx, ry = np.maximum(rx + ux - v, 0.0), np.maximum(ry + uy + v, 0.0)
+        sx, sy = sx + t * x, sy + t * y
+    return sx / sx.sum(-1, keepdims=True), sy / sy.sum(-1, keepdims=True)
+
+
+def robust_scores(p: np.ndarray, prior: np.ndarray, rule: Robust) -> tuple[np.ndarray, np.ndarray]:
+    """(score of each of our candidates, our equilibrium mix) for one table p [ours, theirs];
+    prior: the network's probabilities of their replies."""
+    x, y = regret_matching(p, rule.iterations)
+    if rule.reply == "prior":
+        y = prior / prior.sum()
+    worst = p[:, prior >= rule.plausible * prior.max()].min(1)
+    return (1 - rule.cover) * (p @ y) + rule.cover * worst, x
+
+
+def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random) -> int:
+    """The candidate to play (0 is the network's own choice)."""
+    best = int(np.argmax(u))
+    if u[best] - u[0] <= rule.margin:
+        best = 0
+    if rule.window <= 0:
+        return best
+    # The mix is around the choice made, so that it does not undo the margin.
+    near = np.flatnonzero(np.abs(u - u[best]) <= rule.window) if best == 0 else np.flatnonzero(u >= u[best] - rule.window)
+    w = x[near] + 0.05 / len(near)
+    return int(rng.choices(near.tolist(), weights=w.tolist())[0])
 
 
 @dataclass
@@ -70,6 +134,8 @@ class _Node:
     scores: list = field(default_factory=list)  # per candidate
     value: float = 0.0  # the best candidate's score
     prior: object = None  # the network's probabilities of the candidates
+    table: object = None  # [candidates, opp]: the win probability of every pairing
+    mix: object = None  # Robust: our equilibrium mix over the candidates
 
 
 def _resolve(jobs: list[_Job], batcher: InferenceBatcher) -> None:
@@ -238,8 +304,9 @@ class Counted:
 
     def __init__(self, batcher: InferenceBatcher, *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, uncertain: int = 2, min_weight: float = 0.02,
-                 seed: int = 0):
+                 seed: int = 0, robust: Robust | None = None):
         self.batcher = batcher
+        self.robust = robust  # on the first turn searched
         self.min_weight = min_weight  # opponent replies and outcomes less likely than this are not played
         self.k, self.o, self.depth = candidates, opponent_options, depth
         self.k2, self.o2, self.uncertain = candidates2, opponent_options2, uncertain
@@ -263,8 +330,11 @@ class Counted:
             n.prior = mine[i][1] if cands is None else np.full(len(n.cands), 1.0 / max(len(n.cands), 1))
             opp = [(c, float(p)) for c, p in zip(theirs[i][0], theirs[i][1])]
             kept = [x for x in opp if x[1] >= self.min_weight] or opp[:1]  # only replies with weight
+            if self.robust and level == 1:
+                kept = opp  # an unlikely reply can still be the best one
             tot = sum(p for _, p in kept) or 1.0
             n.opp = [(c, p / tot) for c, p in kept]
+            n.m.freeze()  # copied for every pairing and outcome
         # 2. every pairing once under a neutral fate
         probes = []  # (node, cand index, opp index, job)
         for n in nodes:
@@ -307,6 +377,22 @@ class Counted:
                         tot += prob * a[0] / a[1]
                         wsum += prob
                 n.scores[ci] = tot / wsum if wsum > 0 else -1.0
+            if self.robust and level == 1 and n.cands:
+                t = np.full((len(n.cands), len(n.opp)), np.nan)
+                for ci in range(len(n.cands)):
+                    for oi in range(len(n.opp)):
+                        a = acc.get((id(n), ci, oi))
+                        if a and a[1] > 0:
+                            t[ci, oi] = a[0] / a[1]
+                ok = ~np.isnan(t)
+                rows, cols = np.flatnonzero(ok.any(1)), np.flatnonzero(ok.any(0))
+                if len(rows):  # a pairing that could not be played counts as that candidate's average
+                    t = t[np.ix_(rows, cols)]
+                    t = np.where(np.isnan(t), np.nanmean(t, 1, keepdims=True), t)
+                    u, x = robust_scores(t, np.array([n.opp[c][1] for c in cols]), self.robust)
+                    n.table, n.scores, n.mix = t, [-1.0] * len(n.cands), np.zeros(len(n.cands))
+                    for r, a, b in zip(rows, u, x):
+                        n.scores[r], n.mix[r] = float(a), b
             n.value = max(n.scores) if n.scores else 0.0
 
     def _job(self, n: _Node, cand, opp_cand, outcome) -> _Job | None:
@@ -406,12 +492,13 @@ class CountedLookahead:
 
     def __init__(self, agents: list[Agent], *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, min_weight: float = 0.02, margin: float = 0.0,
-                 seed: int = 0, mix: tuple[float, float] | None = None, **_):
+                 seed: int = 0, mix: tuple[float, float] | None = None, robust: Robust | None = None, **_):
         self.seats = {id(a): a for a in agents}
         self.mix = mix  # (alpha, beta): play vgcbot.search.search_policy's mix
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth,
                          candidates2=candidates2, opponent_options2=opponent_options2,
-                         min_weight=min_weight)
+                         min_weight=min_weight, robust=robust)
+        self.robust = robust
         self.margin = margin
         self.rng = random.Random(seed)
         self._models: dict[int, Agent] = {}
@@ -469,7 +556,9 @@ class CountedLookahead:
             for (m, s), n in zip(keep, nodes):
                 if not n.cands:
                     continue
-                if self.mix is not None and len(n.scores) > 1:
+                if self.robust is not None and n.mix is not None:
+                    best = robust_choice(np.array(n.scores), n.mix, self.robust, self.rng)
+                elif self.mix is not None and len(n.scores) > 1:
                     from .search import search_policy
 
                     pi = search_policy(n.scores, n.prior, *self.mix)

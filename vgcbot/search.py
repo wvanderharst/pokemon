@@ -462,6 +462,11 @@ def main(argv=None):
     ap.add_argument("--depth", type=int, default=1, help="counted: turns searched (1 or 2)")
     ap.add_argument("--candidates2", type=int, default=3, help="counted, depth 2: our pairs on the second turn")
     ap.add_argument("--opponent-options2", type=int, default=3, help="counted, depth 2: theirs on the second turn")
+    ap.add_argument("--robust", action="store_true",
+                    help="counted: choose as Xatu does (counted.Robust); its paper uses --candidates 6 --opponent-options 6")
+    ap.add_argument("--reply", choices=["regret", "prior"], default="regret",
+                    help="robust: their average reply, solved with regret matching+ or the network's guess")
+    ap.add_argument("--cover", type=float, default=0.5, help="robust: weight of the worst plausible reply")
     ap.add_argument("--min-weight", type=float, default=0.02,
                     help="counted: opponent replies and outcomes less likely than this are not played")
     ap.add_argument("--simulations", type=int, default=32, help="mcts: simulations per decision")
@@ -494,12 +499,13 @@ def main(argv=None):
 
         set_belief_model(BeliefSampler(load_belief(args.belief_model, "cpu")))
     if args.mode == "counted":
-        from .counted import CountedLookahead
+        from .counted import CountedLookahead, Robust
 
+        robust = Robust(cover=args.cover, reply=args.reply) if args.robust else None
         look = CountedLookahead([a], candidates=args.candidates, opponent_options=args.opponent_options,
                                 depth=args.depth, candidates2=args.candidates2,
                                 opponent_options2=args.opponent_options2, min_weight=args.min_weight,
-                                margin=args.margin, seed=args.seed, mix=args.mix)
+                                margin=args.margin, seed=args.seed, mix=args.mix, robust=robust)
     elif args.mode == "mcts":
         look = MCTS([a], simulations=args.simulations, candidates=args.candidates, c_puct=args.c_puct, seed=args.seed)
     else:
@@ -514,7 +520,7 @@ def main(argv=None):
         extra = {"simulations": args.simulations, "search_errors": look.errors,
                  "mean_depth": round(float(np.mean(look.depths)), 2) if look.depths else None}
     elif args.mode == "counted":
-        extra = {"depth": args.depth, "opponent_options": args.opponent_options, "min_weight": args.min_weight,
+        extra = {"robust": vars(robust) if robust else None, "depth": args.depth, "opponent_options": args.opponent_options, "min_weight": args.min_weight,
                  "copies": look.copies,
                  "copies_per_decision": round(look.copies / max(look.decisions, 1), 1)}
     else:

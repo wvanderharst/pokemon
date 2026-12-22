@@ -78,7 +78,13 @@ def make_bot(args, batcher: InferenceBatcher) -> NeuralPlayer:
         if args.search:
             from .live_search import LiveSearch
 
-            search = LiveSearch(batcher.model, depth=args.search_depth)
+            opts = {}
+            if args.search_style != "average":
+                from .counted import Robust
+
+                opts = dict(candidates=6, opponent_options=6,
+                            robust=Robust(reply="prior" if args.search_style == "robust-prior" else "regret"))
+            search = LiveSearch(batcher.model, depth=args.search_depth, **opts)
         return NeuralPlayer(batcher, account_configuration=account, server_configuration=local_server(args.port),
                             say_win_chance=not args.quiet, search=search, **common)
     if args.server == "showdown":
@@ -141,6 +147,9 @@ def main(argv=None):
     ap.add_argument("--search", action="store_true",
                     help="local: search every turn (vgcbot.counted) in a copy of the battle; a few seconds a turn")
     ap.add_argument("--search-depth", type=int, default=1, help="with --search: turns to look ahead (1 or 2)")
+    ap.add_argument("--search-style", choices=["average", "robust", "robust-prior"], default="average",
+                    help="with --search: score a move by its average against the likely replies, or also by its worst "
+                         "plausible one (counted.Robust), with the reply mix solved (robust) or guessed (robust-prior)")
     ap.add_argument("--belief-model", default=None, help="with --search: a belief model (vgcbot.belief_model) for its guesses")
     ap.add_argument("--sample", action="store_true", help="sample instead of playing the most likely action")
     ap.add_argument("--device", default="auto")
