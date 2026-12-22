@@ -71,6 +71,31 @@ def _line(head: str, items: list[tuple[str, float]]) -> str:
     return out
 
 
+def lineup(obs: dict, picks: list[int]) -> str:
+    n = [_species(obs, k) for k in picks]
+    return f"{n[0]} + {n[1]} (back: {n[2]}, {n[3]})"
+
+
+def preview_lines(node, best: int, top: int = 3) -> list[str]:
+    """The same for team preview (preview_search.PreviewNode). Our own back Pokémon are left
+    out: they are still hidden after the first turn."""
+    leads = lambda picks: " + ".join(_species(node.obs, k) for k in picks[:2])  # noqa: E731
+    order = np.argsort([-s for s in node.scores], kind="stable")
+    seen, after = set(), []
+    for i in order:
+        if frozenset(node.cands[i][:2]) not in seen:
+            seen.add(frozenset(node.cands[i][:2]))
+            after.append((leads(node.cands[i]), node.scores[i]))
+    before: dict = {}
+    for c, p in zip(node.cands, node.prior):
+        k = frozenset(c[:2])
+        before[k] = (leads(c), before.get(k, ("", 0.0))[1] + float(p))
+    return [f"Team preview, I led with: {leads(node.cands[best])}"[:LIMIT],
+            _line("Leads before search (how likely):", sorted(before.values(), key=lambda x: -x[1])[:top]),
+            _line("Leads after search (my score):", after[:top]),
+            _line("I expected you to bring:", [(lineup(node.opp_obs, c), p) for c, p in node.opp][:top])]
+
+
 def lines(turn: int, node, best: int, top: int = 3) -> list[str]:
     """The chat lines for a searched decision (counted._Node, the candidate played)."""
     obs, names = node.obs, [pair(node.obs, c) for c in node.cands]

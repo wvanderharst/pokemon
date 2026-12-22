@@ -70,6 +70,8 @@ class NeuralPlayer(Player):
         obs = encode_battle(battle)
         picks, logp, value = await self.batcher.preview(obs)
         await self._say(battle, value)
+        if self.search is not None and self.search.opts.get("preview") is not None:
+            picks = await self._searched_team(battle) or picks
         return self.preview_message(battle, obs, picks, logp, value)
 
     def preview_message(self, battle: AbstractBattle, obs: dict, picks: list[int], logp: float, value: float) -> str:
@@ -152,12 +154,49 @@ class NeuralPlayer(Player):
             return None
         return [own, opp] if battle.player_role == "p1" else [opp, own]
 
+    async def _input_log(self, battle: DoubleBattle) -> str | None:
+        """The battle's input log from the local server (/vgcbotinputlog)."""
+        import asyncio
+        import os
+        import tempfile
+
+        path = os.path.join(tempfile.gettempdir(), f"vgcbot-{battle.battle_tag}-{battle.turn}.log")
+        if os.path.exists(path):
+            os.remove(path)
+        await self.ps_client.send_message("/vgcbotinputlog " + path.replace("\\", "/"), room=battle.battle_tag)
+        for _ in range(100):
+            await asyncio.sleep(0.05)
+            if os.path.exists(path) and os.path.getsize(path) > 0:
+                break
+        else:
+            return None
+        await asyncio.sleep(0.05)  # the write is one call; let it finish
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        os.remove(path)
+        return text
+
+    async def _searched_team(self, battle: DoubleBattle) -> list[int] | None:
+        """The line-up the search picks at team preview, or None."""
+        import asyncio
+
+        try:
+            text = await self._input_log(battle)
+            if text is None:
+                return None
+            picks = await asyncio.get_running_loop().run_in_executor(None, self.search.choose_team, text, battle)
+        except Exception as e:
+            self.search_errors += 1
+            self.logger.warning("preview search failed: %s: %s", type(e).__name__, e)
+            return None
+        if picks is not None and self.say_win_chance:
+            self._comments[battle.battle_tag] = list(self.search.comment)
+        return picks
+
     async def _searched(self, battle: DoubleBattle) -> tuple[int, int] | None:
         """The counted search's pair of actions (vgcbot.live_search), or None. Asks the
         local server for the battle's input log first (/vgcbotinputlog)."""
         import asyncio
-        import os
-        import tempfile
 
         if self.search_from_view:
             try:
@@ -170,21 +209,10 @@ class NeuralPlayer(Player):
                 self.search_errors += 1
                 self.logger.warning("search failed: %s: %s", type(e).__name__, e)
                 return None
-        path = os.path.join(tempfile.gettempdir(), f"vgcbot-{battle.battle_tag}-{battle.turn}.log")
         try:
-            if os.path.exists(path):
-                os.remove(path)
-            await self.ps_client.send_message("/vgcbotinputlog " + path.replace("\\", "/"), room=battle.battle_tag)
-            for _ in range(100):
-                await asyncio.sleep(0.05)
-                if os.path.exists(path) and os.path.getsize(path) > 0:
-                    break
-            else:
+            text = await self._input_log(battle)
+            if text is None:
                 return None
-            await asyncio.sleep(0.05)  # the write is one call; let it finish
-            with open(path, encoding="utf-8") as fh:
-                text = fh.read()
-            os.remove(path)
             loop = asyncio.get_running_loop()
             return await loop.run_in_executor(None, self.search.choose, text, battle)
         except Exception as e:  # the network's own choice is always there to fall back on

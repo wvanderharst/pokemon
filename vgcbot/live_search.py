@@ -133,6 +133,25 @@ class LiveSearch:
             return None
         return self._search(m, t0)
 
+    def choose_team(self, text: str, live) -> list[int] | None:
+        """The searched line-up at team preview (vgcbot.preview_search), or None: the network's."""
+        self.comment = []
+        side = ROLES.index(live.player_role)
+        m = rebuild(text, self.agent, side, self.opponent)
+        f = m.feeders[side]
+        names = [[p.species for p in b.team.values()] for b in (f.battle, live)]
+        if m.over or f.pending is None or not f.battle.teampreview or names[0] != names[1]:
+            self.mismatched += 1
+            return None
+        look = CountedLookahead([self.agent], **{**self.opts, "turns": False})
+        look(0, m)
+        look.after()
+        if look.last_preview is None:
+            return None
+        node, best = look.last_preview
+        self.comment = commentary.preview_lines(node, best)
+        return node.cands[best]
+
     def _search(self, m, t0: float) -> tuple[int, int] | None:
         self.comment = []
         look = CountedLookahead([self.agent], **self.opts)

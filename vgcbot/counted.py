@@ -501,7 +501,9 @@ class CountedLookahead:
 
     def __init__(self, agents: list[Agent], *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, min_weight: float = 0.02, margin: float = 0.0,
-                 seed: int = 0, mix: tuple[float, float] | None = None, robust: Robust | None = None, **_):
+                 seed: int = 0, mix: tuple[float, float] | None = None, robust: Robust | None = None, preview: dict | None = None, turns: bool = True, **_):
+        """preview: also search at team preview (vgcbot.preview_search.PreviewSearch's options);
+        turns: search the turns."""
         self.seats = {id(a): a for a in agents}
         self.mix = mix  # (alpha, beta): play vgcbot.search.search_policy's mix
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth,
@@ -516,6 +518,11 @@ class CountedLookahead:
         self.decisions = self.changed = 0
         self.copies = 0
         self.log: list = []
+        self.preview, self.turns = preview, turns
+        self._previews: list = []
+        self._preview_search: dict = {}
+        self.previews = self.previews_changed = 0
+        self.last_preview = None  # (the preview node, the line-up played)
         self.last = None  # (the node, the candidate played) of the latest decision
 
     def _greedy(self, agent: Agent) -> Agent:
@@ -531,14 +538,38 @@ class CountedLookahead:
             if id(ag) not in self.seats or f is None or f.pending is None or s in m.planned:
                 continue
             b = f.battle
-            if b.teampreview or any(b.force_switch):
+            if b.teampreview and self.preview is not None:
+                self._previews.append((m, s))
+            if b.teampreview or any(b.force_switch) or not self.turns:
                 continue
             obs = encode_battle(b)
             if int(obs["mask"][0].sum()) * int(obs["mask"][1].sum()) <= 1:
                 continue
             self._todo.append((m, s, obs))
 
+    def _search_previews(self) -> None:
+        from .preview_search import PreviewSearch, team_message
+
+        todo, self._previews = self._previews, []
+        groups: dict[int, list] = {}
+        for m, s in todo:
+            groups.setdefault(id(m.agents[s]), []).append((m, s))
+        for items in groups.values():
+            ag = items[0][0].agents[items[0][1]]
+            me = self._greedy(ag)
+            ps = self._preview_search.get(id(ag))
+            if ps is None:
+                ps = self._preview_search[id(ag)] = PreviewSearch(me.batcher, seed=self.rng.randrange(2**31), **self.preview)
+            nodes = [ps.node(m, s, me) for m, s in items]
+            for (m, s), n, best in zip(items, nodes, ps.search(nodes)):
+                self.previews += 1
+                self.previews_changed += best != 0
+                self.last_preview = n, best
+                m.planned[s] = team_message(m.feeders[s].battle, n.cands[best])
+
     def after(self) -> None:
+        if self._previews:
+            self._search_previews()
         if not self._todo:
             return
         todo, self._todo = self._todo, []
