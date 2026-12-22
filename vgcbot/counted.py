@@ -61,6 +61,7 @@ class Robust:
     reply: str = "regret"  # the average reply: "regret" (regret matching+) or "prior" (the network's guess)
     margin: float = 0.05  # keep the network's own choice unless another scores this much more
     window: float = 0.02  # play a mix of the options scoring within this of the best; 0: always the best
+    likely: float = 0.01  # mix in only options the network itself gives this chance
     iterations: int = 1000
 
     def __post_init__(self):
@@ -99,8 +100,11 @@ def robust_scores(p: np.ndarray, prior: np.ndarray, rule: Robust) -> tuple[np.nd
     return (1 - rule.cover) * (p @ y) + rule.cover * worst, x
 
 
-def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random) -> int:
-    """The candidate to play (0 is the network's own choice)."""
+def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random, own: np.ndarray | None = None) -> int:
+    """The candidate to play (0 is the network's own choice). own: the network's probabilities
+    of the candidates. In a nearly lost (or won) position every option scores within the
+    window, also attacking one's own partner: what the network rules out is not mixed in.
+    It can still be played for scoring `margin` more."""
     best = int(np.argmax(u))
     if u[best] - u[0] <= rule.margin:
         best = 0
@@ -108,6 +112,8 @@ def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random
         return best
     # The mix is around the choice made, so that it does not undo the margin.
     near = np.flatnonzero(np.abs(u - u[best]) <= rule.window) if best == 0 else np.flatnonzero(u >= u[best] - rule.window)
+    if own is not None:
+        near = near[(own[near] >= rule.likely) | (near == best)]
     w = x[near] + 0.05 / len(near)
     return int(rng.choices(near.tolist(), weights=w.tolist())[0])
 
@@ -557,7 +563,7 @@ class CountedLookahead:
                 if not n.cands:
                     continue
                 if self.robust is not None and n.mix is not None:
-                    best = robust_choice(np.array(n.scores), n.mix, self.robust, self.rng)
+                    best = robust_choice(np.array(n.scores), n.mix, self.robust, self.rng, np.asarray(n.prior))
                 elif self.mix is not None and len(n.scores) > 1:
                     from .search import search_policy
 

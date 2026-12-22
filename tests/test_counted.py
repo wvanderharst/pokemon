@@ -78,6 +78,9 @@ def test_robust_choice_weighs_the_worst_plausible_reply():
     assert counted.robust_choice(np.array([0.6, 0.64]), np.array([0.5, 0.5]), counted.Robust(), rng) == 0  # the margin
     got = {counted.robust_choice(np.array([0.5, 0.6, 0.59]), np.array([0, 0.5, 0.5]), counted.Robust(), rng) for _ in range(60)}
     assert got == {1, 2}
+    # A lost position: all scores close, but the network rules out the third option.
+    lost = (np.array([0.02, 0.03, 0.025]), np.array([0.3, 0.3, 0.4]), counted.Robust(), rng, np.array([0.9, 0.0998, 0.0002]))
+    assert {counted.robust_choice(*lost) for _ in range(200)} == {0, 1}
 
 
 @pytest.mark.parametrize("robust", [None, counted.Robust()])
