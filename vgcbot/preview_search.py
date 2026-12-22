@@ -4,8 +4,7 @@ Our likeliest line-ups (the network's preview policy) meet the opponent's likeli
 (the same network from their seat). Every pairing is started in a copy of the battle, the
 opponent's stats a guess, and scored at turn 1 by the win chance the network gives, the
 mean of both seats' views: each knows its own back Pokémon. The choice is made from that
-table as in a turn (vgcbot.counted.Robust): the average against their likely line-ups,
-partly the worst plausible one.
+table by the average against their likely line-ups (PREVIEW_RULE).
 """
 
 from __future__ import annotations
@@ -26,7 +25,10 @@ from .encoder import collate, encode_battle
 from .policy import to_torch
 from .sim import _Match
 
-PREVIEW_RULE = Robust(reply="prior", window=0.0)
+# the best average against their likely line-ups. 600 games each against the same network without
+# any search: this 56.2% +-4.0; keeping the network's own unless 0.02 better 55.3%, also half the
+# worst case 55.3%, that with regret matching's replies 53.8% (no proven difference between them)
+PREVIEW_RULE = Robust(reply="prior", cover=0.0, margin=0.0, window=0.0)
 
 
 @lru_cache(maxsize=1)

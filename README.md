@@ -552,7 +552,8 @@ taken over: search at team preview, the opponent record and endgame rollouts.
 
 With `--search-preview` it also searches team preview (`vgcbot/preview_search.py`): its 8
 likeliest line-ups against the opponent's 8 likeliest, each pairing started in a copy of the
-battle and scored at turn 1. Off by default until it is shown to win more.
+battle and scored at turn 1. Without search in the turns it won 56.2% ±4.0 of 600 games against
+the same network without it; together with the turn search it has not been measured.
 
 After each turn, `vgcbot.play --search` posts in the battle chat what it considered
 (`vgcbot/commentary.py`): its likeliest moves before the search, their scores after it, and
