@@ -106,7 +106,7 @@ types and ability on the token of whoever holds the matching stone (until that s
 its Mega), and its moves' damage with the user or the target Mega Evolved (`forms` in
 `vgcbot/model.py`, the last 12 numbers of `dmg_x`). Tera types go in the same way in
 Scarlet/Violet, which `VGCBOT_GAME=sv` turns on for every command (default: `champions`;
-`vgcbot/game.py`). There a hidden Speed IV of 0 also counts as possible. Its teams, from
+`vgcbot/game.py`). There every stat may also have any hidden IV from 0 to 31. Its teams, from
 [VGC-Bench](https://github.com/cameronangliss/vgc-bench) (MIT), are `data/teams_sv_regf.packed`
 and `data/teams_sv_regg.packed`; the Ruin abilities, Protosynthesis and Quark Drive are not in
 the damage calculator. Z-Moves and

@@ -56,11 +56,13 @@ from .game import TERA
 # x0.9, or neutral). Nothing is assumed about which spreads people use: every legal
 # (points, nature effect) of every stat counts as possible until the battle rules it out.
 # A stat's options: o = 3 * points + effect, effect 0 (x0.9), 1 (neutral), 2 (x1.1).
-# Scarlet/Violet has hidden IVs too. Speed may have an IV of 0 (Trick Room teams): three more
-# options, no points under each nature effect. Every other stat is taken to have 31.
+# Scarlet/Violet has hidden IVs too, any from 0 to 31 in every stat. At level 50 two IVs are one
+# point of the stat (30 is as good as 31), so below no points come 15 more values: IVs 0, 2 ... 28
+# under each nature effect. With points as well, a lower IV gives a stat fewer points give with 31.
 N_PTS = 99
-N_OPT = N_PTS + 3 if TERA else N_PTS
-OPT_P = np.arange(N_OPT) % N_PTS // 3
+N_IVS = 15
+N_OPT = N_PTS + 3 * N_IVS if TERA else N_PTS
+OPT_P = np.where(np.arange(N_OPT) < N_PTS, np.arange(N_OPT) // 3, 0)
 OPT_N = np.arange(N_OPT) % 3
 MID = 3 * 16 + 1  # 16 points, neutral: the value of a stat that does not matter
 MAX_POINTS, MAX_PER_STAT = 66, 32
@@ -94,7 +96,7 @@ def option_stats(species: str, level: int = 50) -> np.ndarray:
         b = base.get(s, 0)
         for o in range(N_OPT):
             sp = int(OPT_P[o])
-            iv = 31 if o < N_PTS else 0
+            iv = 31 if o < N_PTS else 2 * ((o - N_PTS) // 3)
             core = (2 * b + iv + (2 * sp - 1 if sp > 0 else 0)) * level // 100
             out[i, o] = core + level + 10 if i == 0 else math.floor((core + 5) * EFFECT[OPT_N[o]])
     return out
@@ -104,7 +106,6 @@ def all_possible() -> np.ndarray:
     """[6, N_OPT] alive mask before any evidence: every legal option."""
     a = np.ones((6, N_OPT), bool)
     a[0] = OPT_N == 1  # HP has no nature effect
-    a[:5, N_PTS:] = False
     return a
 
 
@@ -169,11 +170,16 @@ def spread_option(points: list[int], nature: str) -> list[int]:
 
 def quantile_rows(vals: np.ndarray, a: np.ndarray, qs=(0.0, 0.25, 0.5, 0.75, 1.0)) -> np.ndarray:
     """[len(qs), 6] stat lines: each stat at the same quantile of its possible values
-    (row 0 every stat at its lowest, the last at its highest)."""
+    (row 0 every stat at its lowest, the last at its highest). A lowered IV is possible but
+    rare, so it counts for the lowest and highest, and in between only if 31 is ruled out."""
     out = np.empty((len(qs), 6))
     for c in range(6):
-        v = np.sort(vals[c][a[c]])
+        every = vals[c][a[c]]
+        v = np.sort(vals[c][:N_PTS][a[c][:N_PTS]])
+        if not len(v):
+            v = np.sort(every)
         out[:, c] = v[np.minimum((np.array(qs) * (len(v) - 1)).round().astype(int), len(v) - 1)]
+        out[0, c], out[-1, c] = every.min(), every.max()
     return out
 
 

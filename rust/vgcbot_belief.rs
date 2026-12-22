@@ -27,11 +27,11 @@ use pyo3::types::PyDict;
 use crate::python::PyBattle;
 
 const N_PTS: usize = 99; // points x nature effect
-/// Then no points and a Speed IV of 0, per nature effect: Scarlet/Violet only (`Tables::ivs`).
-const N_OPT: usize = N_PTS + 3;
+/// Then no points and an IV of 0, 2 ... 28, per nature effect: Scarlet/Violet only (`Tables::ivs`).
+const N_OPT: usize = N_PTS + 3 * 15;
 
 fn points(o: usize) -> i64 {
-    (o % N_PTS / 3) as i64
+    if o < N_PTS { (o / 3) as i64 } else { 0 }
 }
 const MID: usize = 3 * 16 + 1;
 const MAX_POINTS: i64 = 66;
@@ -263,7 +263,7 @@ struct Tables {
     statuses: Vec<String>,      // STATUSES, lower case
     boost_keys: Vec<usize>,     // per BOOST_KEYS: our boost index
     megas: HashMap<(String, String), (String, String)>, // (species, stone) -> (Mega form, its ability)
-    ivs: bool,                  // the game has IVs: Speed may have one of 0
+    ivs: bool,                  // the game has IVs: any stat may have less than 31
     mega_used: usize,           // field_x: our side's flag, then theirs
 }
 
@@ -306,7 +306,7 @@ impl Tables {
             let b = base[i];
             for (o, v) in row.iter_mut().enumerate() {
                 let sp = points(o);
-                let iv = if o < N_PTS { 31 } else { 0 };
+                let iv = if o < N_PTS { 31 } else { 2 * ((o - N_PTS) / 3) as i64 };
                 let core = (2 * b + iv + if sp > 0 { 2 * sp - 1 } else { 0 }) * level / 100;
                 *v = if i == 0 { (core + level + 10) as f64 } else { ((core + 5) as f64 * EFFECT[o % 3]).floor() };
             }
@@ -877,9 +877,9 @@ fn all_possible(ivs: bool) -> Mask {
     for o in 0..N_OPT {
         a[0][o] = o % 3 == 1;
     }
-    for (c, row) in a.iter_mut().enumerate() {
-        for x in &mut row[N_PTS..] {
-            *x = ivs && c == 5;
+    if !ivs {
+        for row in &mut a {
+            row[N_PTS..].fill(false);
         }
     }
     a
@@ -977,15 +977,21 @@ fn quantile_rows(vals: &OptStats, a: &Mask) -> Vec<Stats> {
     let qs = [0.0, 0.25, 0.5, 0.75, 1.0];
     let mut out = vec![[0.0; 6]; qs.len()];
     for c in 0..6 {
-        let mut v: Vec<f64> = (0..N_OPT).filter(|&o| a[c][o]).map(|o| vals[c][o]).collect();
-        v.sort_by(|x, y| x.partial_cmp(y).unwrap());
-        if v.is_empty() {
+        let every: Vec<f64> = (0..N_OPT).filter(|&o| a[c][o]).map(|o| vals[c][o]).collect();
+        if every.is_empty() {
             continue;
         }
+        let mut v: Vec<f64> = (0..N_PTS).filter(|&o| a[c][o]).map(|o| vals[c][o]).collect();
+        if v.is_empty() {
+            v.clone_from(&every);
+        }
+        v.sort_by(|x, y| x.partial_cmp(y).unwrap());
         for (r, q) in qs.iter().enumerate() {
             let i = ((q * (v.len() - 1) as f64).round_ties_even() as usize).min(v.len() - 1);
             out[r][c] = v[i];
         }
+        out[0][c] = every.iter().copied().fold(f64::INFINITY, f64::min);
+        out[qs.len() - 1][c] = every.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     }
     out
 }

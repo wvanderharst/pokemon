@@ -107,20 +107,21 @@ def damage():
 
 
 def ivs():
-    """A Speed IV of 0 is hidden: the slower Speeds it gives are possible until evidence
-    says otherwise, and the true Speed is among those left."""
+    """Hidden IVs, any from 0 to 31 in every stat: every stat line a legal set can have is
+    among the options, and the true one stays possible in play."""
     import numpy as np
 
     from vgcbot import belief as B
     from vgcbot import sim
-    from vgcbot.teams import load_pool
 
-    v = B.option_stats("amoonguss")  # base 30: 50 with 31 IVs, 35 with 0
-    assert v[5, 1] == 50 and v[5, B.N_PTS + 1] == 35 and v[5, B.N_PTS] == 31
-    a = B.all_possible()
-    assert a[5, B.N_PTS:].all() and not a[:5, B.N_PTS:].any()
+    rng = np.random.default_rng(0)
+    vals, a = B.option_stats("amoonguss"), B.all_possible()  # HP 114, Speed 30
+    assert vals[0][a[0]].min() == 174 and vals[5][a[5]].min() == 31 and vals[5][a[5]].max() == 90
+    for _ in range(3000):
+        c, iv, ev, eff = int(rng.integers(6)), int(rng.integers(32)), 4 * int(rng.integers(64)), int(rng.integers(3))
+        core = (2 * [114, 85, 70, 85, 80, 30][c] + iv + ev // 4) * 50 // 100
+        assert (core + 60 if c == 0 else int((core + 5) * (9, 10, 11)[eff] // 10)) in vals[c][a[c]], (c, iv, ev, eff)
 
-    slow = [t for t in load_pool(ROOT / "data" / "teams_sv_regg.packed") if "Amoonguss" in t][:60]
     seen = {}
 
     class Grab:
@@ -132,23 +133,19 @@ def ivs():
             pass
 
     net = _net()
-    sim.play([sim.Game(net, net, "self") for _ in range(24)], sim.usable_teams(slow), concurrency=8, seed=6, hook=Grab())
-    kept = lost = zero = 0
+    sim.play([sim.Game(net, net, "self") for _ in range(24)], _teams(), concurrency=8, seed=6, hook=Grab())
+    kept = lost = 0
     for m in seen.values():
         t = sim.belief_of(m, 0)
-        known = set(t.alive.keys()) if hasattr(t.alive, "keys") else set(t.inner.bases())
         for mon in m.b.state().sides[1].team:
             base = B.base_species(mon.species)
-            if base not in known:
+            if base not in t.alive:
                 continue
-            spe = B.option_stats(base)[5]
-            true = mon.stats.spe
-            if true not in spe:  # an IV between 0 and 31, or another form's
-                continue
-            ok = true in spe[t.possible(base)[5]]
-            kept, lost, zero = kept + ok, lost + (not ok), zero + (true < spe[:B.N_PTS].min())
-    assert kept > 40 and zero > 0 and lost <= 0.05 * kept, (kept, lost, zero)
-    assert np.isfinite(v).all()
+            vals, a = B.option_stats(mon.species), t.possible(base)
+            for c, k in enumerate(("hp", "atk", "def", "spa", "spd", "spe")):
+                ok = getattr(mon.stats, k) in vals[c][a[c]]
+                kept, lost = kept + ok, lost + (not ok)
+    assert kept > 300 and lost <= 0.02 * kept, (kept, lost)
 
 
 def stab():
