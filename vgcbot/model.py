@@ -41,8 +41,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .actions import N_ACTIONS, N_GIMMICKS, N_MOVES, N_PICKS, N_TARGETS, move_logit_index
-from .belief import DMG_F, EST_F
-from .encoder import FIELD_F, MON_F, MOVE_F, N_OPP_CLASSES, N_TOKENS_MON
+from .belief import BASE_OFF, DMG_F, EST_F
+from .encoder import FIELD_F, MON_F, MOVE_F, N_OPP_CLASSES, N_TOKENS_MON, TYPES
 
 ARCH = 3  # bump when checkpoints stop being compatible (3: one score per pair of actions)
 
@@ -128,6 +128,46 @@ class Block(nn.Module):
         return x + torch.cat([ff(h[:, a:b]) for ff, (a, b) in zip(self.ffs, TOKEN_GROUPS)], dim=1)
 
 
+# What a Pokémon could still turn into with its side's gimmick, in the order of the action
+# space's gimmicks (actions.py). Champions has only Mega Evolution. Terastallization is read
+# when the observation has a "tera" entry ([B, 12]: 1 + the Tera type's index, 0 for none or
+# used up); Z-Moves (an item) and Dynamax have their place here but no inputs yet.
+FORM_KINDS = ("mega", "zmove", "dynamax", "tera")
+FORM_F = len(FORM_KINDS) + 6 + 6 + len(TYPES)  # kind; its base stats, their change; its types
+MEGA_USED = FIELD_F - 7  # field_x: our side has used its Mega, then theirs
+
+
+def mega_tables(vocab_sizes: dict[str, int]) -> dict[str, torch.Tensor]:
+    """Per species up to three stones it can use, and each one's Mega form."""
+    from . import damage as D
+    from .vocab import default_vocab
+
+    v = default_vocab()
+    n = vocab_sizes["species"]
+    out = {"mega_stone": torch.full((n, 3), -1), "mega_species": torch.zeros(n, 3, dtype=torch.long),
+           "mega_ability": torch.zeros(n, 3, dtype=torch.long), "mega_f": torch.zeros(n, 3, FORM_F)}
+    used: dict[int, int] = {}
+    names = [t.name for t in TYPES]
+    for (sp, stone), (form, ability) in sorted(D.megas().items()):
+        s, i, f, a = v.species_id(sp), v.item_id(stone), v.species_id(form), v.ability_id(ability)
+        if s < 2 or i < 2 or max(s, f) >= n or i >= vocab_sizes["items"] or a >= vocab_sizes["abilities"]:
+            continue  # not in this vocabulary
+        k = used.get(s, 0)
+        used[s] = k + 1
+        e, base = D.species_entry(form), D.species_entry(sp).get("baseStats") or {}
+        new = [e["baseStats"].get(x, 0) / 200.0 for x in D.STATS]
+        row = [0.0] * FORM_F
+        row[FORM_KINDS.index("mega")] = 1.0
+        at = len(FORM_KINDS)
+        row[at : at + 6] = new
+        row[at + 6 : at + 12] = [2 * (x - base.get(y, 0) / 200.0) for x, y in zip(new, D.STATS)]
+        for t in e.get("types") or []:
+            row[at + 12 + names.index(str(t).upper())] = 1.0
+        out["mega_stone"][s, k], out["mega_species"][s, k], out["mega_ability"][s, k] = i, f, a
+        out["mega_f"][s, k] = torch.tensor(row)
+    return out
+
+
 class VGCTransformer(nn.Module):
     def __init__(self, cfg: ModelConfig, vocab_sizes: dict[str, int]):
         super().__init__()
@@ -195,11 +235,45 @@ class VGCTransformer(nn.Module):
         self.preview_update = nn.Linear(d, d)
         self.preview_step = nn.Embedding(N_PICKS, d)
 
+        # The form each Pokémon could still take (Mega; Tera where the format has it), added
+        # to its token. Last, and zero at first: a checkpoint from before it plays the same.
+        self.form_net = mlp(cfg.d_species + cfg.d_ability + FORM_F, d, d)
+        nn.init.zeros_(self.form_net[2].weight)
+        nn.init.zeros_(self.form_net[2].bias)
+        for name, t in mega_tables(vocab_sizes).items():
+            self.register_buffer(name, t, persistent=False)
+
+    def forms(self, obs: dict[str, torch.Tensor]) -> torch.Tensor:
+        """[B, 12, D]: what each Pokémon could still become this battle, zero for most."""
+        sp = obs["species"]
+        x = obs["mon_x"]
+        hit = self.mega_stone[sp] == obs["items"].unsqueeze(-1)  # [B, 12, 3]
+        k = hit.long().argmax(-1)
+        used = obs["field_x"][:, MEGA_USED : MEGA_USED + 2] > 0.5  # ours, theirs
+        can = hit.any(-1) & ~used[:, self.side]
+        parts = [(can, self.mega_species[sp, k], self.mega_ability[sp, k], self.mega_f[sp, k])]
+        if "tera" in obs:  # its stats and ability stay, its type changes
+            tera = obs["tera"]
+            f = x.new_zeros(*sp.shape, FORM_F)
+            at = len(FORM_KINDS)
+            f[..., FORM_KINDS.index("tera")] = 1.0
+            f[..., at : at + 6] = x[..., BASE_OFF : BASE_OFF + 6]
+            f[..., at + 12 :] = F.one_hot((tera - 1).clamp(min=0), len(TYPES)).to(f.dtype)
+            parts.append((tera > 0, sp, obs["abilities"], f))
+        out = 0.0
+        for can, species, ability, f in parts:
+            e = torch.cat([self.species_emb(species), self.ability_emb(ability), f.to(x.dtype)], -1)
+            out = out + self.form_net(e) * can.unsqueeze(-1)
+        return out
+
     # ------------------------------------------------------------------ trunk
     def encode(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Returns (hidden [B, 25, D], move vectors [B, 12, 4, Dm])."""
         B = obs["species"].shape[0]
-        mv = torch.cat([self.move_emb(obs["moves"]), obs["move_x"], obs["dmg_x"]], dim=-1)
+        dmg = obs["dmg_x"]
+        if dmg.shape[-1] < DMG_F:  # rows saved before the Mega damages
+            dmg = F.pad(dmg, (0, DMG_F - dmg.shape[-1]))
+        mv = torch.cat([self.move_emb(obs["moves"]), obs["move_x"], dmg], dim=-1)
         move_vec = self.move_net(mv)  # [B, 12, 4, Dm]
         mon = torch.cat(
             [
@@ -212,7 +286,7 @@ class VGCTransformer(nn.Module):
             ],
             dim=-1,
         )
-        mon_tok = self.mon_net(mon) + self.side_emb(self.side)
+        mon_tok = self.mon_net(mon) + self.side_emb(self.side) + self.forms(obs)
         mon_tok = mon_tok * obs["present"].unsqueeze(-1).to(mon_tok.dtype)
 
         # The moves of our two active Pokémon, one token each.
@@ -386,10 +460,37 @@ def load_checkpoint(path, device: str | torch.device = "cpu") -> tuple[VGCTransf
         # pair embeddings start fresh, adding nothing until training moves them.
         sd = {k: v for k, v in sd.items() if not k.startswith("prev_action_emb")}
         missing, unexpected = model.load_state_dict(sd, strict=False)
-        assert not unexpected and all(k.startswith("pair_") for k in missing), (missing, unexpected)
+        assert not unexpected and all(k.startswith(("pair_", "form_net.")) for k in missing), (missing, unexpected)
     else:
-        model.load_state_dict(sd)
+        model.load_state_dict(with_forms(sd, model))
     return model.to(device), ck
+
+
+def with_forms(sd: dict, model: VGCTransformer) -> dict:
+    """A state dict from before form_net, with the model's own fresh one, which adds zero."""
+    new = {k: v for k, v in model.state_dict().items() if k.startswith("form_net.") and k not in sd}
+    return {**sd, **new} if new else sd
+
+
+def upgrade_training(sd: dict, opt_sd: dict, model: VGCTransformer) -> tuple[dict, dict]:
+    """A saved run's weights and Adam state from before the Mega inputs, for this code: the
+    new input columns' weights and moments are zero, form_net starts fresh without a state."""
+    new = {k for k, _ in model.named_parameters() if k.startswith("form_net.")}
+    if not new - sd.keys():
+        return sd, opt_sd
+    cfg = model.cfg
+    feats = {"move_f": MOVE_F, "mon_f": MON_F, "est_f": EST_F,
+             "dmg_f": sd["move_net.0.weight"].shape[1] - cfg.d_move - MOVE_F}
+    names = [k for k, _ in model.named_parameters()]
+    old = [k for k in names if k not in new]
+    assert names[: len(old)] == old, "new parameters come last"
+    state = {i: dict(st) for i, st in opt_sd["state"].items()}
+    for key in ("exp_avg", "exp_avg_sq"):
+        got = upgrade_state_dict({old[i]: st[key] for i, st in state.items()}, cfg, feats)
+        for i in state:
+            state[i][key] = got[old[i]]
+    group = {**opt_sd["param_groups"][0], "params": list(range(len(names)))}
+    return with_forms(upgrade_state_dict(sd, cfg, feats), model), {"state": state, "param_groups": [group]}
 
 
 # Feature counts before move_extra was added.

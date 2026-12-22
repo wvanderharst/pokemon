@@ -85,6 +85,30 @@ def species_entry(species: str) -> dict:
     return _data().pokedex.get(to_id(species)) or {}
 
 
+@lru_cache(maxsize=None)
+def megas() -> dict[tuple[str, str], tuple[str, str]]:
+    """(species, its Mega Stone) -> (the Mega form, that form's ability), all as ids."""
+    dex = _data().pokedex
+    forms: dict[str, list[str]] = {}
+    for k, e in dex.items():
+        if e.get("requiredItem") and str(e.get("forme") or "").endswith(("Mega", "Mega-X", "Mega-Y", "Mega-Z")):
+            forms.setdefault(to_id(e.get("baseSpecies")), []).append(k)
+    out = {}
+    for k, e in dex.items():
+        fs = forms.get(to_id(e.get("baseSpecies") or k), [])
+        if not fs or k in fs:
+            continue
+        for stone in {to_id(dex[f]["requiredItem"]) for f in fs}:
+            fit = [f for f in fs if to_id(dex[f]["requiredItem"]) == stone]
+            own = [f for f in fit if f.startswith(k)]  # Meowstic-F has its own Mega
+            f = (own or fit)[0]
+            out[k, stone] = (f, to_id((dex[f].get("abilities") or {}).get("0")))
+    return out
+
+
+ABILITY_WEATHER = {"drought": "sunnyday", "drizzle": "raindance", "sandstream": "sandstorm", "snowwarning": "snowscape"}
+
+
 @lru_cache(maxsize=8192)
 def move_entry(move: str) -> dict:
     return _data().moves.get(to_id(move)) or {}

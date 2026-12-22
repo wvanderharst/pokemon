@@ -41,8 +41,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .belief import (MAX_POINTS, N_OPT, NATURE_NAMES, OPT_N, OPT_P, _NAT_EFFECT, _NATURES, base_species,
-                     sample_spread, spread_option)
-from .model import MON0, ModelConfig, VGCTransformer, atomic_save
+                     sample_spread, spread_option, EST_F)
+from .encoder import MON_F, MOVE_F
+from .model import MON0, ModelConfig, VGCTransformer, atomic_save, upgrade_state_dict, with_forms
 
 BELIEF_ARCH = 1
 OPP = slice(MON0 + 6, MON0 + 12)  # hidden tokens of the opponent's six Pokémon
@@ -72,7 +73,7 @@ class BeliefNet(nn.Module):
     def n_params(self) -> int:
         used = [self.back_head, self.stat_head]
         b = self.body
-        for name in ("species_emb", "item_emb", "ability_emb", "move_emb", "move_net", "mon_net", "side_emb",
+        for name in ("species_emb", "item_emb", "ability_emb", "move_emb", "move_net", "mon_net", "form_net", "side_emb",
                      "move_tok_net", "move_pos", "field_net", "blocks", "out_norm"):
             if hasattr(b, name):
                 used.append(getattr(b, name))
@@ -103,7 +104,10 @@ def load_belief(path, device="cpu") -> BeliefNet:
     if ck.get("arch") != BELIEF_ARCH:
         raise ValueError(f"{path} is not a belief model of version {BELIEF_ARCH}")
     net = BeliefNet(ModelConfig(**ck["config"]), ck["vocab_sizes"])
-    net.load_state_dict(ck["state_dict"])
+    sd = {k[5:]: v for k, v in ck["state_dict"].items() if k.startswith("body.")}
+    dmg = sd["move_net.0.weight"].shape[1] - net.cfg.d_move - MOVE_F  # fewer before the Mega inputs
+    sd = with_forms(upgrade_state_dict(sd, net.cfg, {"move_f": MOVE_F, "mon_f": MON_F, "est_f": EST_F, "dmg_f": dmg}), net.body)
+    net.load_state_dict({**ck["state_dict"], **{f"body.{k}": v for k, v in sd.items()}})
     return net.to(device).eval()
 
 

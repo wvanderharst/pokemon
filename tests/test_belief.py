@@ -252,3 +252,70 @@ def test_copies_guess_what_the_opponent_brought_and_has_not_shown():
     _, stats = sim.play([sim.Game(h, h, "h") for _ in range(8)], teams, concurrency=8, seed=5, fast=True, hook=Hook())
     assert stats.errors == 0 and res["bad"] == 0
     assert res["hidden"] > 20 and res["changed"] > res["hidden"] // 5, res
+
+
+def test_mega_damage_is_the_damage_after_mega_evolving():
+    """Before a Mega Evolution, dmg_x's Mega columns equal the plain ones of the same position
+    with the Mega form in place; they are zero without a stone or once the Mega is used."""
+    from vgcbot import damage as D
+    from vgcbot import sim
+    from vgcbot.encoder import encode_battle
+    from vgcbot.teams import load_pool
+    from vgcbot.vocab import default_vocab
+
+    v = default_vocab()
+    teams = sim.usable_teams(load_pool("data/teams_tournament.packed")[:80])
+    h = sim.make_agent("heuristic")
+    seen = {"user": 0, "target": 0, "none": 0}
+
+    def swapped(obs, k):
+        """The observation with token k Mega Evolved."""
+        o = {a: b.copy() for a, b in obs.items()}
+        name = B.species_name(int(o["species"][k]))
+        form, ability = D.megas()[name, B.item_name(int(o["items"][k]))]
+        o["species"][k], o["abilities"][k] = v.species_id(form), v.ability_id(ability)
+        types = {t.upper() for t in D.species_entry(form)["types"]}
+        o["mon_x"][k, B.TYPES_OFF : B.TYPES_OFF + len(B.TYPES)] = [t.name in types for t in B.TYPES]
+        if o["mon_x"][k, B.STATS_KNOWN] > 0.5:
+            st = np.round(o["mon_x"][k, B.STATS_OFF : B.STATS_OFF + 6] * 250)
+            o["mon_x"][k, B.STATS_OFF : B.STATS_OFF + 6] = B._reform(st, name, form) / 250
+        w = D.ABILITY_WEATHER.get(ability)
+        if w:
+            ids = [""] + [{"snow": "snowscape", "hail": "snowscape"}.get(D.to_id(x.name), D.to_id(x.name)) for x in B.WEATHERS]
+            o["field_x"][: len(ids)] = 0
+            o["field_x"][ids.index(w)] = 1
+        return o
+
+    class Hook:
+        def __call__(self, i, m):
+            if m.b.state().turn < 1:
+                return
+            for s in (0, 1):
+                obs = encode_battle(m.feeders[s].battle, derived=False)
+                tr = B.Tracker("p1" if s == 0 else "p2")
+                d = B.derive(obs, tr)["dmg_x"]
+                acts = [int(x) for x in obs["own_active_idx"]], [int(obs["target_idx"][3]), int(obs["target_idx"][4])]
+                for me, foes, flag in ((acts[0], acts[1], 0), (acts[1], acts[0], 1)):
+                    for k in me:
+                        if k < 0 or not obs["present"][k]:
+                            continue
+                        key = B.species_name(int(obs["species"][k])), B.item_name(int(obs["items"][k]))
+                        if key not in D.megas() or obs["field_x"][B.MEGA_USED + flag] > 0.5:
+                            assert not d[k, :, B.DMG_MEGA : B.DMG_VS_MEGA].any()
+                            seen["none"] += 1
+                            continue
+                        e = B.derive(swapped(obs, k), tr)["dmg_x"]
+                        np.testing.assert_allclose(d[k, :, B.DMG_MEGA : B.DMG_VS_MEGA], e[k, :, :6], atol=1e-6)
+                        seen["user"] += 1
+                        t = me.index(k)
+                        for j in foes:
+                            if j >= 0 and obs["present"][j]:
+                                at = B.DMG_VS_MEGA + 3 * t
+                                np.testing.assert_allclose(d[j, :, at : at + 3], e[j, :, 3 * t : 3 * t + 3], atol=1e-6)
+                                seen["target"] += bool(e[j, :, 3 * t : 3 * t + 3].any())
+
+        def after(self):
+            pass
+
+    sim.play([sim.Game(h, h, "h") for _ in range(8)], teams, concurrency=8, seed=5, hook=Hook())
+    assert min(seen.values()) > 20, seen

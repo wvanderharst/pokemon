@@ -98,7 +98,8 @@ def test_gradients_flow():
     labels = torch.tensor([[0, 4]] * 8)
     loss = -out.logp.mean() + out.value_logit.pow(2).mean() + opp_loss(out.opp_logits, labels)[0] + out.zero_avoid.mean()
     loss.backward()
-    grads = [p.grad for p in model.parameters() if p.requires_grad]
+    # form_net only learns from stone holders, which fake_batch has none of (test_forms_mega_and_tera)
+    grads = [p.grad for k, p in model.named_parameters() if p.requires_grad and not k.startswith("form_net")]
     assert sum(g is not None and g.abs().sum().item() > 0 for g in grads) > len(grads) * 0.8
 
 
@@ -183,3 +184,60 @@ def test_half_export_plays_like_the_original(tmp_path):
     with torch.no_grad():
         a, b = act(model, obs, greedy=True), act(small.eval(), obs, greedy=True)
     assert torch.equal(a[0], b[0]) and torch.allclose(a[3], b[3], atol=1e-3)
+
+
+def test_forms_mega_and_tera():
+    """A stone holder's token knows its Mega form until the side's Mega is used; Tera is read
+    only when the observation has it; a run saved before all this continues the same."""
+    from vgcbot.belief import MEGA_USED
+    from vgcbot.model import upgrade_training
+    from vgcbot.vocab import default_vocab
+
+    v = default_vocab()
+    torch.manual_seed(0)
+    model = build_model(ModelConfig.small()).eval()
+    obs = fake_batch()
+    obs["field_x"][:, MEGA_USED : MEGA_USED + 2] = 0
+    before = model.encode(obs)[0]
+    assert not model.forms(obs).any()  # zero until trained
+    torch.nn.init.ones_(model.form_net[2].weight)
+    obs["items"][:] = 0
+    obs["species"][:, 0], obs["items"][:, 0] = v.species_id("charizard"), v.item_id("charizarditey")
+    obs["species"][:, 7], obs["items"][:, 7] = v.species_id("charizard"), v.item_id("charizarditex")
+    f = model.forms(obs)
+    assert f[:, 0].any() and f[:, 7].any() and not torch.allclose(f[:, 0], f[:, 7])
+    assert not f[:, [1, 2, 3, 4, 5, 6, 8, 9, 10, 11]].any()
+    obs["field_x"][:, MEGA_USED] = 1
+    g = model.forms(obs)
+    assert not g[:, 0].any() and torch.equal(g[:, 7], f[:, 7])
+    tera = torch.zeros_like(obs["species"])
+    tera[:, 3] = 5
+    t = model.forms({**obs, "tera": tera})
+    assert t[:, 3].any() and torch.equal(t[:, 7], g[:, 7]) and not t[:, 0].any()
+
+    # a run saved with 7 damage inputs and no form_net
+    model = build_model(ModelConfig.small())
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    model.value(model.encode(fake_batch())[0]).sum().backward()
+    opt.step()
+    cut = model.cfg.d_move + MOVE_F + 7
+    trim = lambda w: torch.cat([w[:, :cut], w[:, cut + DMG_F - 7 :]], 1)
+    names = [k for k, _ in model.named_parameters()]
+    sd = {k: trim(w) if k == "move_net.0.weight" else w for k, w in model.state_dict().items() if "form_net" not in k}
+    old = opt.state_dict()
+    i = names.index("move_net.0.weight")
+    keep = [j for j, k in enumerate(names) if "form_net" not in k]
+    state = {j: {k: trim(x) if j == i and k != "step" else x for k, x in old["state"][j].items()} for j in keep if j in old["state"]}
+    saved = {"state": state, "param_groups": [{**old["param_groups"][0], "params": keep}]}
+    fresh = build_model(ModelConfig.small())
+    opt2 = torch.optim.AdamW(fresh.parameters(), lr=1e-3)
+    w, m = upgrade_training(sd, saved, fresh)
+    fresh.load_state_dict(w)
+    opt2.load_state_dict(m)
+    x = fake_batch()
+    x["dmg_x"][..., 7:] = 0
+    with torch.no_grad():
+        assert torch.allclose(model.encode(x)[0], fresh.encode(x)[0], atol=1e-6)
+        assert torch.allclose(fresh.encode({**x, "dmg_x": x["dmg_x"][..., :7]})[0], fresh.encode(x)[0])
+    fresh.value(fresh.encode(x)[0]).sum().backward()
+    opt2.step()

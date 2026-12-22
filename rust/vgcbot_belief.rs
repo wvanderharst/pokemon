@@ -34,7 +34,9 @@ const EFFECT: [f64; 3] = [0.9, 1.0, 1.1];
 const N_TOKENS: usize = 12;
 const N_MOVES: usize = 4;
 const EST_F: usize = 20;
-const DMG_F: usize = 7;
+const DMG_F: usize = 19;
+const DMG_MEGA: usize = 7; // the user in its Mega form
+const DMG_VS_MEGA: usize = 13; // the target in its Mega form
 const SLEEP_CAP: i64 = 3;
 const TOXIC_CAP: i64 = 8;
 
@@ -254,6 +256,8 @@ struct Tables {
     side_screen: Vec<String>,   // per SIDE_CONDITIONS index: reflect / lightscreen / auroraveil or ""
     statuses: Vec<String>,      // STATUSES, lower case
     boost_keys: Vec<usize>,     // per BOOST_KEYS: our boost index
+    megas: HashMap<(String, String), (String, String)>, // (species, stone) -> (Mega form, its ability)
+    mega_used: usize,           // field_x: our side's flag, then theirs
 }
 
 impl Tables {
@@ -374,6 +378,11 @@ impl VgcBeliefTables {
                 side_screen: get!(d, "side_screen"),
                 statuses: get!(d, "statuses"),
                 boost_keys,
+                megas: {
+                    let rows: Vec<(String, String, String, String)> = get!(d, "megas");
+                    rows.into_iter().map(|(s, i, f, a)| ((s, i), (f, a))).collect()
+                },
+                mega_used: get!(d, "mega_used"),
             }),
         })
     }
@@ -1723,6 +1732,18 @@ impl Tracker {
         })
     }
 
+    /// The Pokémon in the Mega form its stone gives it (vgcbot.belief._mega_fighter).
+    fn mega_fighter(&self, f: &Fighter, known: bool) -> Option<Fighter> {
+        let t = &self.t;
+        let (name, ability) = t.megas.get(&(f.species.clone(), f.item.clone()))?;
+        let stats = if known {
+            vec![self.reform(f.stats[0], &f.species, name)]
+        } else {
+            quantile_rows(&t.option_stats(name, f.level as i64), &self.possible(&t.base_of(&f.species)))
+        };
+        Some(Fighter { species: name.clone(), types: t.types_of(name), stats, ability: ability.clone(), ..f.clone() })
+    }
+
     fn derive(&mut self, o: &ObsView<'_>) -> (Vec<[f32; EST_F]>, Vec<[[f32; DMG_F]; N_MOVES]>) {
         self.note_obs(o);
         let t = self.t.clone();
@@ -1779,6 +1800,15 @@ impl Tracker {
         let get = |j: i64| usize::try_from(j).ok().filter(|&j| j < N_TOKENS).and_then(|j| fighters[j].as_ref());
         let own: Vec<i64> = o.own_act.to_vec();
         let opp: Vec<i64> = vec![o.target_idx[3], o.target_idx[4]];
+        let mut mega: Vec<Option<Fighter>> = vec![None; N_TOKENS];
+        for &k in own.iter().chain(opp.iter()) {
+            let Some(f) = get(k) else { continue };
+            let k = k as usize;
+            if o.field_x[t.mega_used + usize::from(k >= 6)] > 0.5 {
+                continue;
+            }
+            mega[k] = self.mega_fighter(f, o.mon_x[k * o.mon_f + t.stats_known] > 0.5);
+        }
         for (actives, foes, scr) in [(&own, &opp, sides[1]), (&opp, &own, sides[0])] {
             let n_foes = foes.iter().filter(|&&j| get(j).is_some_and(|f| f.hp_frac > 0.0)).count();
             let fld = Field {
@@ -1803,12 +1833,35 @@ impl Tracker {
                         dmg[k][slot][3 * ti] = lo as f32;
                         dmg[k][slot][3 * ti + 1] = hi as f32;
                         dmg[k][slot][3 * ti + 2] = ko as f32;
+                        let (am, dm) = (mega[k].as_ref(), mega[j as usize].as_ref());
+                        for (at, m, a, d) in [(DMG_MEGA, am, am, Some(dfn)), (DMG_VS_MEGA, dm, Some(att), dm)] {
+                            let (Some(m), Some(a), Some(d)) = (m, a, d) else { continue };
+                            let mut f2 = fld.clone();
+                            if let Some(w) = ability_weather(&m.ability) {
+                                f2.weather = w.to_string();
+                            }
+                            let (lo, hi, ko) = matchup(&t, a, d, mv, &f2);
+                            dmg[k][slot][at + 3 * ti] = lo as f32;
+                            dmg[k][slot][at + 3 * ti + 1] = hi as f32;
+                            dmg[k][slot][at + 3 * ti + 2] = ko as f32;
+                        }
                     }
                 }
             }
         }
         (est, dmg)
     }
+}
+
+/// The weather a Mega form's ability brings (vgcbot.damage.ABILITY_WEATHER).
+fn ability_weather(ability: &str) -> Option<&'static str> {
+    Some(match ability {
+        "drought" => "sunnyday",
+        "drizzle" => "raindance",
+        "sandstream" => "sandstorm",
+        "snowwarning" => "snowscape",
+        _ => return None,
+    })
 }
 
 /// vgcbot.belief._matchup, every line equally weighted.
@@ -1945,7 +1998,7 @@ impl VgcBelief {
         self.tr.toxic_turns.iter().map(|((s, b), m)| ((format!("p{s}"), b.clone()), *m)).collect()
     }
 
-    /// (est_x [12, 20], dmg_x [12, 4, 7]) for an observation (vgcbot.belief.derive).
+    /// (est_x [12, 20], dmg_x [12, 4, 19]) for an observation (vgcbot.belief.derive).
     fn derive<'py>(
         &mut self,
         py: Python<'py>,

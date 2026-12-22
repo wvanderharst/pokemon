@@ -50,7 +50,7 @@ from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
-from .model import ModelConfig, atomic_save, build_model, load_checkpoint, save_checkpoint
+from .model import ModelConfig, atomic_save, build_model, load_checkpoint, save_checkpoint, upgrade_training
 from .policy import evaluate, joint_logits, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .support import ZeroAvoid, preview_table, preview_usage, support_table, support_usage, usage_rate
@@ -702,8 +702,9 @@ def main(argv=None):
     magnet_state = None  # {"since": first iteration with the magnet, "at": iteration it was copied}
     if args.resume and state_path.exists():
         st = torch.load(state_path, map_location=device, weights_only=False)
-        model.load_state_dict(st["model"])
-        opt.load_state_dict(st["opt"])
+        weights, moments = upgrade_training(st["model"], st["opt"], model)
+        model.load_state_dict(weights)
+        opt.load_state_dict(moments)
         for name, path in st["league"]:
             league.add(name, load_checkpoint(path, device)[0], path)
         random.setstate(st["rng"]["python"])

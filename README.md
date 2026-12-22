@@ -101,6 +101,14 @@ Mega use. Only what a player can see goes in: hidden moves, items and abilities 
 "unknown" until revealed or shown on an open team sheet. Opponent Pokémon count as
 brought, and for the HP balance, only once they have come onto the field.
 
+Before a Mega Evolution the network also sees what it would become: the Mega form's stats,
+types and ability on the token of whoever holds the matching stone (until that side has used
+its Mega), and its moves' damage with the user or the target Mega Evolved (`forms` in
+`vgcbot/model.py`, the last 12 numbers of `dmg_x`). Tera types go in the same way when an
+observation has a `tera` entry (this format has none, so nothing fills it yet); Z-Moves and
+Dynamax have a place but no inputs. Older checkpoints load and play as before. Needs a
+pikapro built from this version (`rust/vgcbot_belief.rs`).
+
 **Model** (`vgcbot/model.py`, version 2). A pre-RMSNorm transformer (default 6 layers,
 d=256, 8 heads, 9.6M parameters; `--model small` is 1.6M for CPU tests, `--model large`
 is 8 layers and 12.2M) over 25 tokens: 4 query tokens (slot 1, slot 2, critic, preview),

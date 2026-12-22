@@ -26,7 +26,9 @@ the Rust and the Python observation (it reads only the observation and the log):
   front: least and most damage still possible (share of the target's max HP) and the
   chance to knock it out from its current HP; and, for every Pokémon's moves, whether
   it is the last move that Pokémon used since it came in (a Choice item's lock, what
-  Encore or Disable would hold).
+  Encore or Disable would hold); then the first six again with the user in its Mega
+  form, and with the target in its Mega form (its stats, types, ability and the weather
+  it brings), zero where that Pokémon has no stone or its side has used its Mega.
 
 The network gets the ranges, not a guess, and learns itself how to play around them.
 
@@ -44,7 +46,7 @@ from functools import lru_cache
 import numpy as np
 
 from . import damage as D
-from .encoder import (BOOST_KEYS, FIELDS, N_MOVE_SLOTS, N_TOKENS_MON, SIDE_CONDITIONS, STATUSES, TIMED_SIDE_CONDITIONS,
+from .encoder import (BOOST_KEYS, FIELD_F, FIELDS, N_MOVE_SLOTS, N_TOKENS_MON, SIDE_CONDITIONS, STATUSES, TIMED_SIDE_CONDITIONS,
                       TYPES, WEATHERS, EFFECTS)
 
 # ------------------------------------------------------------ what is still possible
@@ -71,7 +73,10 @@ _NATURES = [(None, None)] + list(NATURE_NAMES)
 _NAT_EFFECT = np.array([[1 if up is None else 2 if c == up else 0 if c == down else 1 for c in range(1, 6)]
                         for up, down in _NATURES])  # [21, 5]
 EST_F = 20  # per stat: lowest possible, middle, highest possible; then sleep turns, toxic turns
-DMG_F = 7  # per target in front: least, most damage, KO chance; then "the user's last move"
+# per target in front: least, most damage, KO chance; then "the user's last move"; then per
+# target the same three after the user Mega Evolves, and after the target does
+DMG_F = 19
+DMG_MEGA, DMG_VS_MEGA = 7, 13
 SLEEP_CAP, TOXIC_CAP = 3, 8
 
 
@@ -325,6 +330,7 @@ def fast_tables():
         "side_screen": [n if n in ("reflect", "lightscreen", "auroraveil") else ""
                         for n in (D.to_id(c.name) for c in SIDE_CONDITIONS)],
         "statuses": [st.name.lower() for st in STATUSES],
+        "megas": [(s, i, f, a) for (s, i), (f, a) in D.megas().items()], "mega_used": MEGA_USED,
     })
 
 
@@ -859,6 +865,7 @@ STATUS_OFF, BOOST_OFF, TYPES_OFF, BASE_OFF, STATS_OFF = _layout()
 STATS_KNOWN = STATS_OFF + 6
 _W_OFF = 0
 _F_OFF = len(WEATHERS) + 2
+MEGA_USED = FIELD_F - 7  # ours, then theirs (encoder's last block of field features)
 _OWN_SIDE = _F_OFF + len(FIELDS) + 1
 _OPP_SIDE = _OWN_SIDE + len(SIDE_CONDITIONS) + len(TIMED_SIDE_CONDITIONS)
 
@@ -931,6 +938,21 @@ def _rows(name: str, level: int, key: bytes) -> np.ndarray:
     return hit
 
 
+def _mega_fighter(f: D.Fighter, tracker: Tracker | None) -> D.Fighter | None:
+    """The Pokémon in the Mega form its stone gives it, everything else as it is."""
+    hit = D.megas().get((D.to_id(f.species), f.item))
+    if hit is None:
+        return None
+    name, ability = hit
+    if len(f.stats) == 1:  # ours
+        stats = _reform(f.stats[0], f.species, name)[None, :]
+    else:
+        a = tracker.possible(base_species(f.species)) if tracker is not None else _ALL
+        stats = _rows(name, f.level, a.tobytes())
+    types = tuple(str(t).upper() for t in D.species_entry(name).get("types") or [])
+    return D.Fighter(name, types, stats, f.level, f.item, ability, f.boosts, f.status, f.hp_frac)
+
+
 def _est_row(f: D.Fighter) -> np.ndarray:
     """Per stat: lowest possible, middle, highest possible (the same for ours: exact)."""
     lo, mid, hi = f.stats[0], f.stats[len(f.stats) // 2], f.stats[-1]
@@ -971,6 +993,8 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
     """The observation with est_x and dmg_x added (see the module docstring)."""
     if isinstance(tracker, FastTracker):
         est, dmg = tracker.inner.derive(obs)
+        if dmg.shape[-1] != DMG_F:
+            raise RuntimeError("this pikapro is older than vgcbot: rebuild it (scripts/build_pikapro.sh)")
         return {**obs, "est_x": est, "dmg_x": dmg}
     if tracker is not None:
         tracker.note_obs(obs)
@@ -996,6 +1020,13 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
     weather, terrain, sides = field_of(obs)
     own_act = [int(i) for i in obs["own_active_idx"]]
     opp_act = [int(obs["target_idx"][3]), int(obs["target_idx"][4])]
+    used = obs["field_x"][MEGA_USED : MEGA_USED + 2] > 0.5
+    mega = {}
+    for k in own_act + opp_act:
+        if k in fighters and not used[0 if k < 6 else 1]:
+            m = _mega_fighter(fighters[k][0], tracker)
+            if m is not None:
+                mega[k] = m, np.full(len(m.stats), 1.0 / len(m.stats))
     for actives, foes, foe_screens in ((own_act, opp_act, sides[1]), (opp_act, own_act, sides[0])):
         n_foes = sum(1 for j in foes if j in fighters and fighters[j][0].hp_frac > 0)
         for k in actives:
@@ -1012,4 +1043,10 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
                     dfn, wd = fighters[j]
                     fld = D.Field(weather, terrain, foe_screens, n_foes > 1)
                     dmg[k, slot, 3 * t : 3 * t + 3] = _matchup(att, wa, dfn, wd, mid, fld)
+                    for at, a, d, m in ((DMG_MEGA, mega.get(k), fighters[j], mega.get(k)),
+                                        (DMG_VS_MEGA, fighters[k], mega.get(j), mega.get(j))):
+                        if m is not None:
+                            w = D.ABILITY_WEATHER.get(m[0].ability, weather)
+                            f2 = D.Field(w, terrain, foe_screens, n_foes > 1)
+                            dmg[k, slot, at + 3 * t : at + 3 * t + 3] = _matchup(*a, *d, mid, f2)
     return {**obs, "est_x": est, "dmg_x": dmg}
