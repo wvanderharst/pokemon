@@ -27,6 +27,8 @@ from poke_env.battle.pokemon import Pokemon
 from poke_env.data import GenData
 from poke_env.data.normalize import to_id_str
 
+from .game import CHAMPIONS
+
 
 def _mega_evolve(self: Pokemon, stone: str) -> None:
     base = to_id_str(self.species)
@@ -73,7 +75,7 @@ for _species, _abilities in DEX_ABILITIES.items():
 
 # The Champions moves (format legality, "isNonstandard", is not ours to change).
 _CHAMPIONS_MOVES = Path(__file__).resolve().parents[1] / "data" / "champions_moves.json"
-if _CHAMPIONS_MOVES.exists():
+if CHAMPIONS and _CHAMPIONS_MOVES.exists():
     _moves = GenData.from_gen(9).moves
     for _id, _fields in json.loads(_CHAMPIONS_MOVES.read_text(encoding="utf-8")).items():
         _fields = {k: v for k, v in _fields.items() if k != "isNonstandard"}

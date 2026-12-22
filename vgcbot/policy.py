@@ -23,7 +23,7 @@ from .actions import N_ACTIONS, N_PICKS, pair_mask
 from .encoder import N_OPP_CLASSES
 from .model import NEG, VGCTransformer
 
-INT_KEYS = {"species", "items", "abilities", "moves", "own_active_idx", "target_idx"}
+INT_KEYS = {"tera", "species", "items", "abilities", "moves", "own_active_idx", "target_idx"}
 BOOL_KEYS = {"present", "mask", "preview_mask"}
 
 

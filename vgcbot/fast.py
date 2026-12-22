@@ -25,9 +25,10 @@ from poke_env.data import GenData
 
 from . import actions as enc_actions
 from . import encoder as enc
+from . import game
 from .vocab import UNK, Vocab, default_vocab, to_id
 
-FORMAT = "championsvgc"
+FORMAT = game.ENGINE_FORMAT
 
 
 def available() -> bool:
@@ -142,7 +143,10 @@ def tables(vocab: Vocab | None = None):
 def observe(battle, side: int, vocab: Vocab | None = None) -> dict[str, np.ndarray]:
     """`side`'s observation of a pikapro battle: encode_battle's dict, plus what a
     choice needs ("_switch_pos", "_move_slot": see choice()); strip() drops those."""
-    return battle.vgc_obs(side, tables(vocab))
+    obs = battle.vgc_obs(side, tables(vocab))
+    if game.TERA:
+        obs["tera"] = obs["_tera"]
+    return obs
 
 
 def strip(obs: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -158,7 +162,7 @@ def _slot_choice(obs: dict, pos: int, a: int) -> str:
         return f"switch {p}" if p else "pass"
     d = enc_actions.decode_action(a)
     if obs["_locked"][pos]:  # locked in, Struggle, recharge: the one move, which takes no target
-        return "move 1"
+        return "move 1 terastallize" if d["gimmick"] == 4 else "move 1"
     slot = int(obs["_move_slot"][pos][d["move"]]) or 1
     out = f"move {slot}"
     target = d["target"] or int(obs["_default_target"][pos][d["move"]])
@@ -166,6 +170,8 @@ def _slot_choice(obs: dict, pos: int, a: int) -> str:
         out += f" {target}"
     if d["gimmick"] == 1:
         out += " mega"
+    elif d["gimmick"] == 4:
+        out += " terastallize"
     return out
 
 

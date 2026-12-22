@@ -38,6 +38,7 @@ TYPE_ITEMS = {
     "dracoplate": "DRAGON", "dreadplate": "DARK", "ironplate": "STEEL", "seaincense": "WATER",
     "waveincense": "WATER", "roseincense": "GRASS", "oddincense": "PSYCHIC", "rockincense": "ROCK",
 }
+OGERPON_MASKS = {"wellspringmask": "WATER", "hearthflamemask": "FIRE", "cornerstonemask": "ROCK"}
 RESIST_BERRIES = {
     "occaberry": "FIRE", "passhoberry": "WATER", "wacanberry": "ELECTRIC", "rindoberry": "GRASS",
     "yacheberry": "ICE", "chopleberry": "FIGHTING", "kebiaberry": "POISON", "shucaberry": "GROUND",
@@ -148,6 +149,7 @@ class Fighter:
     boosts: dict = field(default_factory=dict)
     status: str = ""
     hp_frac: float = 1.0
+    tera: str = ""  # the type it has Terastallized to (then `types` is that type; STELLAR keeps its own)
 
     @property
     def grounded(self) -> bool:
@@ -178,6 +180,18 @@ def _weight_power(weight: float, move: str, target_weight: float, user_weight: f
         return 20 if w < 10 else 40 if w < 25 else 60 if w < 50 else 80 if w < 100 else 100 if w < 200 else 120
     r = user_weight / max(target_weight, 0.1)
     return 120 if r >= 5 else 100 if r >= 4 else 80 if r >= 3 else 60 if r >= 2 else 40
+
+
+def _stab(mtype: str, att: Fighter, tera: str) -> int:
+    """The same-type bonus, in 4096ths. Terastallized: its own types keep theirs, and one
+    that is also the Tera type doubles."""
+    adapt = att.ability == "adaptability"
+    if not tera:
+        return (8192 if adapt else 6144) if mtype in att.types else 4096
+    own = mtype in {str(t).upper() for t in species_entry(att.species).get("types") or []}
+    if mtype == tera:
+        return (9216 if adapt else 8192) if own else (8192 if adapt else 6144)
+    return 6144 if own else 4096
 
 
 def damage(att: Fighter, dfn: Fighter, move_id: str, fld: Field, crit: bool = False,
@@ -215,6 +229,13 @@ def damage(att: Fighter, dfn: Fighter, move_id: str, fld: Field, crit: bool = Fa
         mtype, bp = WEATHER_TYPES[fld.weather], 100.0
     elif move == "terrainpulse" and fld.terrain in TERRAIN_TYPES and att.grounded:
         mtype, bp = TERRAIN_TYPES[fld.terrain], 100.0
+    elif move == "terablast" and att.tera and att.tera != "STELLAR":
+        mtype = att.tera
+        mid = att.stats[len(att.stats) // 2]
+        if _boost(mid[1], int(att.boosts.get("atk", 0))) > _boost(mid[3], int(att.boosts.get("spa", 0))):
+            cat = "Physical"
+    elif move == "ivycudgel" and att.item in OGERPON_MASKS:
+        mtype = OGERPON_MASKS[att.item]
     elif mtype == "NORMAL" and att.ability in ATE:
         mtype, ate = ATE[att.ability], True
     elif flags.get("sound") and att.ability == "liquidvoice":
@@ -274,7 +295,7 @@ def damage(att: Fighter, dfn: Fighter, move_id: str, fld: Field, crit: bool = Fa
         bpm = bpm * 4915 // 4096
     if att.ability == "sandforce" and fld.weather == "sandstorm" and mtype in ("ROCK", "GROUND", "STEEL"):
         bpm = bpm * 5325 // 4096
-    if TYPE_ITEMS.get(att.item) == mtype:
+    if TYPE_ITEMS.get(att.item) == mtype or (att.item in OGERPON_MASKS and to_id(att.species).startswith("ogerpon")):
         bpm = bpm * 4915 // 4096
     if att.item == "muscleband" and cat == "Physical":
         bpm = bpm * 4505 // 4096
@@ -289,6 +310,9 @@ def damage(att: Fighter, dfn: Fighter, move_id: str, fld: Field, crit: bool = Fa
     if fld.terrain == "grassyterrain" and move in ("earthquake", "bulldoze", "magnitude") and dfn.grounded:
         bpm = bpm * 2048 // 4096
     bp = max(1.0, float(np.floor((bp * bpm + 2047) / 4096)))
+    tera = att.tera if att.tera != "STELLAR" else ""
+    if tera == mtype and bp < 60 and not e.get("multihit") and int(e.get("priority") or 0) <= 0:
+        bp = 60.0
 
     # attack and defense
     physical = cat == "Physical"
@@ -373,8 +397,9 @@ def damage(att: Fighter, dfn: Fighter, move_id: str, fld: Field, crit: bool = Fa
     if crit:
         base = np.floor(base * (2.25 if att.ability == "sniper" else 1.5))
     d = np.floor(base[..., None] * ROLLS / 100)  # [Ha, Hd, 16]
-    if mtype in att.types:
-        d = _mod(d, 8192 if att.ability == "adaptability" else 6144)
+    stab = _stab(mtype, att, tera)
+    if stab != 4096:
+        d = _mod(d, stab)
     d = np.floor(d * eff)
     if att.status == "brn" and physical and att.ability != "guts" and move != "facade":
         d = _mod(d, 2048)

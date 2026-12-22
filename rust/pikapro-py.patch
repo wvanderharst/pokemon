@@ -1,3 +1,16 @@
+diff --git a/crates/pikapro-protocol/src/log.rs b/crates/pikapro-protocol/src/log.rs
+index 39ec542..77df9b0 100644
+--- a/crates/pikapro-protocol/src/log.rs
++++ b/crates/pikapro-protocol/src/log.rs
+@@ -189,7 +189,7 @@ impl BattleInfo {
+         let custom = |info: &mut BattleInfo, tier: &str, rules: &[&str]| {
+             info.tier = tier.into();
+             info.custom_rules = rules.iter().map(|r| r.to_string()).collect();
+-            info.report_exact_hp = true;
++            info.report_exact_hp = format.id != "gen9vgc"; // vgcbot: as the real VGC formats show it
+         };
+         // Champions: the regulation's format (`championsvgc` and
+         // `championsbss` are the current regulation's).
 diff --git a/crates/pikapro-py/src/lib.rs b/crates/pikapro-py/src/lib.rs
 index cc77b87..0ee6fe8 100644
 --- a/crates/pikapro-py/src/lib.rs
@@ -462,6 +475,19 @@ index ee52c2c..6d1b70e 100644
      /// Appends an event, first flushing any traced RNG draws so they appear
      /// where they happened.
      #[inline]
+diff --git a/crates/pikapro/src/format.rs b/crates/pikapro/src/format.rs
+index 17bd030..385f36c 100644
+--- a/crates/pikapro/src/format.rs
++++ b/crates/pikapro/src/format.rs
+@@ -317,6 +317,8 @@ impl Format {
+             team_preview: TeamPreview::Pick(4),
+             level: LevelRule::AdjustDown(50),
+             clauses: Clauses { species: true, item: true },
++            obtainable_abilities: true, // vgcbot: Showdown's Reg F and G, not its custom game
++            cartridge_overflow: true,
+             ..Format::gen9_singles()
+         }
+     }
 diff --git a/crates/pikapro/src/resolve/effects.rs b/crates/pikapro/src/resolve/effects.rs
 index f41ac71..82277ab 100644
 --- a/crates/pikapro/src/resolve/effects.rs

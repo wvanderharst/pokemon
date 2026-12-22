@@ -190,6 +190,9 @@ pub struct Obs {
     pub default_target: [[i64; N_MOVES]; 2],
     /// The slot's request offers no move choice (locked in, Struggle, recharge): `move 1`, no target.
     pub locked: [bool; 2],
+    /// 1 + the type it could still Terastallize to, the same negative once it has, 0 for
+    /// neither (encoder._tera). For the model only where the format has it (vgcbot.game).
+    pub tera: [i64; N_TOKENS],
 }
 
 impl Default for Obs {
@@ -211,6 +214,7 @@ impl Default for Obs {
             move_slot: [[0; N_MOVES]; 2],
             default_target: [[0; N_MOVES]; 2],
             locked: [false; 2],
+            tera: [0; N_TOKENS],
         }
     }
 }
@@ -623,6 +627,15 @@ pub fn encode(view: &PlayerView<'_>, tables: &Tables, t: &VgcTables, hist: &Hist
                 AbilityState::Known(a) => t.ability_vocab.get(a.index()).copied().unwrap_or(UNK),
                 _ => UNK,
             };
+            if let Some(i) = m.tera_type(tables).and_then(|ty| t.our_type(ty)) {
+                o.tera[tok] = if m.terastallized() {
+                    -(i as i64 + 1)
+                } else if ctx.sides[side].tera_used {
+                    0
+                } else {
+                    i as i64 + 1
+                };
+            }
             let seen = is_own || m.is_revealed();
             let revealed = m.is_revealed();
             let brought = if is_own { m.brought } else { seen };
@@ -679,7 +692,10 @@ pub fn encode(view: &PlayerView<'_>, tables: &Tables, t: &VgcTables, hist: &Hist
             {
                 f[45..51].copy_from_slice(b);
             }
-            if is_own && let Some(st) = m.exact_stats() {
+            if is_own && let Some(mut st) = m.exact_stats() {
+                if m.hp().1 > 0 {
+                    st[0] = m.hp().1; // Terapagos's Stellar Form gains HP
+                }
                 for i in 0..6 {
                     f[51 + i] = f32::from(st[i]) / 250.0;
                 }
@@ -995,6 +1011,10 @@ fn mask(ctx: &ViewCtx<'_>, view: &PlayerView<'_>, pos: usize, ctx_t: &VgcTables)
                             &[0u8][..]
                         } else if id.index() == ctx_t.pollen_puff && heal_blocked {
                             &[3u8, 4][..]
+                        } else if id == pikapro_data::gen9::moves::TERA_STARSTORM
+                            && me.species() == Some(pikapro_data::gen9::species::TERAPAGOS_STELLAR)
+                        {
+                            &[0u8][..]
                         } else {
                             data_target_slots(ctx_t.move_target.get(id.index()).copied().unwrap_or(-1))
                         };
@@ -1019,6 +1039,9 @@ fn mask(ctx: &ViewCtx<'_>, view: &PlayerView<'_>, pos: usize, ctx_t: &VgcTables)
             }
             let can_mega = req.is_some_and(|a| a.can_mega_evo);
             let mega: Vec<usize> = if can_mega { move_space.iter().map(|a| a + 20).collect() } else { vec![] };
+            if req.is_some_and(|a| a.can_terastallize.is_some()) {
+                actions.extend(move_space.iter().map(|a| a + 80));
+            }
             actions.extend(move_space);
             actions.extend(mega);
         }
@@ -1060,6 +1083,7 @@ pub(crate) fn obs_dict<'py>(py: Python<'py>, o: &Obs) -> PyResult<Bound<'py, PyD
     d.set_item("mask", PyArray2::from_vec2(py, &o.mask.iter().map(|r| r.to_vec()).collect::<Vec<_>>())?)?;
     d.set_item("preview_mask", PyArray1::from_slice(py, &o.preview_mask))?;
     d.set_item("_switch_pos", PyArray1::from_slice(py, &o.switch_pos))?;
+    d.set_item("_tera", PyArray1::from_slice(py, &o.tera))?;
     d.set_item("_locked", PyArray1::from_slice(py, &o.locked))?;
     d.set_item("_default_target", PyArray2::from_vec2(py, &o.default_target.iter().map(|r| r.to_vec()).collect::<Vec<_>>())?)?;
     d.set_item("_move_slot", PyArray2::from_vec2(py, &o.move_slot.iter().map(|r| r.to_vec()).collect::<Vec<_>>())?)?;

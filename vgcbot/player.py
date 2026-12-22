@@ -15,10 +15,10 @@ self-play.
 from __future__ import annotations
 
 import numpy as np
-from poke_env.battle import AbstractBattle, DoubleBattle
+from poke_env.battle import AbstractBattle, DoubleBattle, Move
 from poke_env.environment.doubles_env import DoublesEnv
 from poke_env.player import Player, SimpleHeuristicsPlayer
-from poke_env.player.battle_order import BattleOrder
+from poke_env.player.battle_order import BattleOrder, DoubleBattleOrder, SingleBattleOrder
 
 from .batcher import InferenceBatcher
 from .encoder import encode_battle, opponent_action_labels, opponent_choices, potential
@@ -38,6 +38,12 @@ def label_opponent_actions(battle: AbstractBattle, steps: list[dict]) -> None:
             s["opp"] = np.full(2, -1, np.int64)
         else:
             s["opp"] = opponent_action_labels(s["obs"], choices.get(s["turn"]))
+
+
+class _FirstMove(SingleBattleOrder):
+    @property
+    def message(self) -> str:
+        return "/choose move 1" + (" terastallize" if self.terastallize else "")
 
 
 class NeuralPlayer(Player):
@@ -90,7 +96,24 @@ class NeuralPlayer(Player):
                 found = await self._searched(battle)
                 if found is not None:
                     a1, a2 = found
-        return self.order_for(battle, obs, a1, a2, logp, value)
+        return self._locked_moves(battle, self.order_for(battle, obs, a1, a2, logp, value))
+
+    # A choice the server refuses is not worth repeating: take its default at once.
+    DEFAULT_CHOICE_CHANCE = 1.0
+
+    @staticmethod
+    def _locked_moves(battle: DoubleBattle, order: BattleOrder) -> BattleOrder:
+        """A Pokémon locked into its move (Outrage, a charging turn) has one move in the
+        request, without a target. poke-env sends that move's name, for which Showdown
+        now asks a target; `move 1` is what it accepts."""
+        if isinstance(order, DoubleBattleOrder):
+            for pos, name in enumerate(("first_order", "second_order")):
+                slots = (battle.last_request or {}).get("active") or []
+                moves = (slots[pos] or {}).get("moves", []) if pos < len(slots) else []
+                one = getattr(order, name)
+                if len(moves) == 1 and "target" not in moves[0] and isinstance(getattr(one, "order", None), Move):
+                    setattr(order, name, _FirstMove(one.order, terastallize=one.terastallize))
+        return order
 
     # The battle as the search rebuilds it without the server's help (vgcbot.view_rebuild):
     # the exact team sent, and the open team sheets the server shows.

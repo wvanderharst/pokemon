@@ -39,6 +39,7 @@ from poke_env.battle import (
 )
 from poke_env.environment.doubles_env import DoublesEnv
 
+from .game import TERA
 from . import pokeenv_fixes  # noqa: F401  (corrections to poke-env, on import)
 from .actions import N_ACTIONS
 from .vocab import PAD, UNK, Vocab, default_vocab, to_id
@@ -159,7 +160,7 @@ def _effectiveness(mtype, is_status: bool, target: Pokemon | None) -> float:
     if target is None or is_status:
         return 0.0
     try:
-        types = tuple(target.types)
+        types = tuple(_types(target))
     except Exception:  # unknown types on an unrevealed form
         return 0.0
     key = (mtype, types)
@@ -288,6 +289,13 @@ def move_extra(move_id: str, entry: dict) -> list[float]:
     return f
 
 
+def _types(mon: Pokemon) -> list:
+    """Its types now. Stellar keeps a Pokémon's own types, and fainting undoes Terastallization."""
+    if mon.is_terastallized and (mon.fainted or mon.tera_type is PokemonType.STELLAR):
+        return mon.base_types
+    return mon.types
+
+
 def _foes(foes_in_front: list[Pokemon | None]) -> tuple[list, list[float]]:
     """The two foes in front, read once per battle: (their types or None, the Pokémon) and alive flags."""
     info, alive = [], []
@@ -295,7 +303,7 @@ def _foes(foes_in_front: list[Pokemon | None]) -> tuple[list, list[float]]:
         types = None
         if foe is not None:
             try:
-                types = tuple(foe.types)
+                types = tuple(_types(foe))
             except Exception:  # unknown types on an unrevealed form
                 types = None
         info.append((types, foe))
@@ -365,7 +373,7 @@ def _mon_features(
     boosts = mon.boosts
     f += [boosts.get(k, 0) / 6.0 for k in BOOST_KEYS]
     tf = [0.0] * len(TYPES)
-    for t in mon.types:
+    for t in _types(mon):
         i = TYPE_INDEX.get(t)
         if i is not None:
             tf[i] = 1.0
@@ -614,7 +622,7 @@ def _encode(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.nd
 
             mon_x[k] = f
             present[k] = True
-            user_types = mon.types
+            user_types = _types(mon)
             for j, mv in enumerate(list(mon.moves.values())[:N_MOVE_SLOTS]):
                 moves[k, j] = vocab.move_id(mv.id)
                 move_x[k, j] = _move_features(mv, user_types, foe_info)
@@ -637,7 +645,8 @@ def _encode(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.nd
     weather = next(iter(battle.weather), None)
     fx += _onehot(len(WEATHERS) + 1, WEATHERS.index(weather) + 1 if weather in WEATHERS else 0)
     fx.append(min(max(turn - battle.weather[weather], 0), 8) / 8.0 if weather is not None else 0.0)
-    fx += [float(fl in battle.fields) for fl in FIELDS]
+    # Neutralizing Gas is an ability, which the engine-side observation does not list as a field
+    fx += [float(fl in battle.fields and fl is not Field.NEUTRALIZING_GAS) for fl in FIELDS]
     tr = battle.fields.get(Field.TRICK_ROOM)
     fx.append(min(max(turn - tr, 0), 5) / 5.0 if tr is not None else 0.0)
     fx += _side_features(battle.side_conditions, turn)
@@ -670,7 +679,7 @@ def _encode(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.nd
     preview_mask = np.zeros(6, bool)
     preview_mask[: len(own)] = True
 
-    return {
+    out = {
         "species": species,
         "items": items,
         "abilities": abilities,
@@ -684,6 +693,24 @@ def _encode(battle: DoubleBattle, vocab: Vocab | None = None) -> dict[str, np.nd
         "mask": mask,
         "preview_mask": preview_mask,
     }
+    if TERA:
+        out["tera"] = _tera(battle, own, opp)
+    return out
+
+
+def _tera(battle: DoubleBattle, own: list, opp: list) -> np.ndarray:
+    """[12] per Pokémon: 1 + the index in TYPES of the type it could still Terastallize to,
+    the same negative once it has, 0 for neither."""
+    out = np.zeros(N_TOKENS_MON, np.int64)
+    for team, offset, used in ((own, 0, battle.used_tera), (opp, 6, battle.opponent_used_tera)):
+        for i, m in enumerate(team[:6]):
+            t = TYPE_INDEX.get(m.tera_type)
+            if t is None and offset == 0:  # poke-env leaves our own unset until it is used
+                name = str((m._last_request or {}).get("teraType") or "").upper()
+                t = next((j for x, j in TYPE_INDEX.items() if x.name == name), None)
+            if t is not None:
+                out[offset + i] = (0 if m.fainted else -(t + 1)) if m.is_terastallized else 0 if used else t + 1
+    return out
 
 
 def collate(obs_list: Iterable[dict[str, np.ndarray]]) -> dict[str, np.ndarray]:

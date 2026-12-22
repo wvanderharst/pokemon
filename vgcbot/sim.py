@@ -36,12 +36,13 @@ from pikapro.compat.poke_env.driver import _locked_move_targets, _stale_move_tar
 from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
 
 from . import fast as fastobs
+from . import game
 from .batcher import InferenceBatcher
 from .encoder import encode_battle
 from .player import NeuralPlayer, RecordingHeuristicPlayer
 
-FORMAT = "championsvgc"  # pikapro's name for the current regulation's format
-SHOWDOWN_FORMAT = "gen9championsvgc2026regmd"
+FORMAT = game.ENGINE_FORMAT  # pikapro's name for the rules we play
+SHOWDOWN_FORMAT = game.SHOWDOWN_FORMAT
 ROLES = ("p1", "p2")
 MAX_RETRIES = 5
 _FORKS = itertools.count(1)

@@ -16,12 +16,13 @@ import torch
 from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
 from poke_env.ps_client import AccountConfiguration
 
+from .game import SHOWDOWN_FORMAT
 from .batcher import InferenceBatcher
 from .player import NeuralPlayer, RecordingHeuristicPlayer
 from .servers import local_server
 from .teams import PoolTeambuilder
 
-DEFAULT_FORMAT = "gen9championsvgc2026regmd"
+DEFAULT_FORMAT = SHOWDOWN_FORMAT
 _names = itertools.count(1)
 
 

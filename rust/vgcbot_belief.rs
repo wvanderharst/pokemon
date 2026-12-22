@@ -26,7 +26,13 @@ use pyo3::types::PyDict;
 
 use crate::python::PyBattle;
 
-const N_OPT: usize = 99;
+const N_PTS: usize = 99; // points x nature effect
+/// Then no points and a Speed IV of 0, per nature effect: Scarlet/Violet only (`Tables::ivs`).
+const N_OPT: usize = N_PTS + 3;
+
+fn points(o: usize) -> i64 {
+    (o % N_PTS / 3) as i64
+}
 const MID: usize = 3 * 16 + 1;
 const MAX_POINTS: i64 = 66;
 const STRIKES: i8 = 2;
@@ -257,6 +263,7 @@ struct Tables {
     statuses: Vec<String>,      // STATUSES, lower case
     boost_keys: Vec<usize>,     // per BOOST_KEYS: our boost index
     megas: HashMap<(String, String), (String, String)>, // (species, stone) -> (Mega form, its ability)
+    ivs: bool,                  // the game has IVs: Speed may have one of 0
     mega_used: usize,           // field_x: our side's flag, then theirs
 }
 
@@ -298,8 +305,9 @@ impl Tables {
         for (i, row) in out.iter_mut().enumerate() {
             let b = base[i];
             for (o, v) in row.iter_mut().enumerate() {
-                let sp = (o / 3) as i64;
-                let core = (2 * b + 31 + if sp > 0 { 2 * sp - 1 } else { 0 }) * level / 100;
+                let sp = points(o);
+                let iv = if o < N_PTS { 31 } else { 0 };
+                let core = (2 * b + iv + if sp > 0 { 2 * sp - 1 } else { 0 }) * level / 100;
                 *v = if i == 0 { (core + level + 10) as f64 } else { ((core + 5) as f64 * EFFECT[o % 3]).floor() };
             }
         }
@@ -382,6 +390,7 @@ impl VgcBeliefTables {
                     let rows: Vec<(String, String, String, String)> = get!(d, "megas");
                     rows.into_iter().map(|(s, i, f, a)| ((s, i), (f, a))).collect()
                 },
+                ivs: get!(d, "ivs"),
                 mega_used: get!(d, "mega_used"),
             }),
         })
@@ -414,6 +423,20 @@ struct Fighter {
     boosts: [i64; 7],
     status: String,
     hp_frac: f64,
+    /// The type it has Terastallized to (then `types` is that type; STELLAR keeps its own), or NO_TERA.
+    tera: u8,
+}
+
+const NO_TERA: u8 = 255;
+
+/// The type of an Ogerpon mask (vgcbot.damage.OGERPON_MASKS).
+fn ogerpon_mask(item: &str) -> Option<u8> {
+    Some(match item {
+        "wellspringmask" => WATER,
+        "hearthflamemask" => FIRE,
+        "cornerstonemask" => ROCK,
+        _ => return None,
+    })
 }
 
 impl Fighter {
@@ -527,6 +550,8 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
     let mut mtype = e.ty;
     let mut bp = e.bp;
     let mut ate = false;
+    let mut physical = e.cat == PHYSICAL;
+    let tera = if att.tera == type_of("STELLAR") { NO_TERA } else { att.tera };
     if mv == "weatherball"
         && let Some(ty) = weather_type(&fld.weather)
     {
@@ -538,6 +563,16 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
     {
         mtype = ty;
         bp = 100.0;
+    } else if mv == "terablast" && tera != NO_TERA {
+        mtype = tera;
+        let mid = &att.stats[ha / 2];
+        if boost(mid[1], att.boosts[0]) > boost(mid[3], att.boosts[2]) {
+            physical = true;
+        }
+    } else if mv == "ivycudgel"
+        && let Some(ty) = ogerpon_mask(&att.item)
+    {
+        mtype = ty;
     } else if mtype == NORMAL
         && let Some(ty) = ate_type(ab)
     {
@@ -621,10 +656,11 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
     if ab == "sandforce" && fld.weather == "sandstorm" && matches!(mtype, ROCK | GROUND | STEEL) {
         up(&mut bpm, 5325);
     }
-    if type_item(&att.item) == Some(mtype) {
+    if type_item(&att.item) == Some(mtype)
+        || (ogerpon_mask(&att.item).is_some() && att.species.starts_with("ogerpon"))
+    {
         up(&mut bpm, 4915);
     }
-    let physical = e.cat == PHYSICAL;
     if att.item == "muscleband" && physical {
         up(&mut bpm, 4505);
     }
@@ -643,7 +679,10 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
     if fld.terrain == "grassyterrain" && matches!(mv, "earthquake" | "bulldoze" | "magnitude") && dfn.grounded() {
         up(&mut bpm, 2048);
     }
-    let bp = ((bp * bpm as f64 + 2047.0) / 4096.0).floor().max(1.0);
+    let mut bp = ((bp * bpm as f64 + 2047.0) / 4096.0).floor().max(1.0);
+    if tera == mtype && bp < 60.0 && e.hits == 1.0 && e.priority <= 0 {
+        bp = 60.0;
+    }
 
     // attack and defense
     let (a_key, a_from_dfn) = if mv == "bodypress" {
@@ -784,8 +823,18 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
     }
 
     let lvl = (2.0 * att.level / 5.0 + 2.0).floor();
-    let stab = att.types.contains(&mtype);
     let adapt = ab == "adaptability";
+    let stab: i64 = if tera == NO_TERA {
+        if !att.types.contains(&mtype) { 4096 } else if adapt { 8192 } else { 6144 }
+    } else {
+        let own = t.types_of(&att.species).contains(&mtype);
+        match (mtype == tera, own) {
+            (true, true) => if adapt { 9216 } else { 8192 },
+            (true, false) => if adapt { 8192 } else { 6144 },
+            (false, true) => 6144,
+            (false, false) => 4096,
+        }
+    };
     let burn = att.status == "brn" && physical && ab != "guts" && mv != "facade";
     let mut d = Vec::with_capacity(ha * hd * 16);
     for ia in 0..ha {
@@ -808,8 +857,8 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
             }
             for r in 85..=100 {
                 let mut x = (base * r as f64 / 100.0).floor();
-                if stab {
-                    x = modf(x, if adapt { 8192 } else { 6144 });
+                if stab != 4096 {
+                    x = modf(x, stab);
                 }
                 x = (x * eff).floor();
                 if burn {
@@ -823,10 +872,15 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
 }
 
 // ------------------------------------------------------------ what is still possible
-fn all_possible() -> Mask {
+fn all_possible(ivs: bool) -> Mask {
     let mut a = [[true; N_OPT]; 6];
     for o in 0..N_OPT {
         a[0][o] = o % 3 == 1;
+    }
+    for (c, row) in a.iter_mut().enumerate() {
+        for x in &mut row[N_PTS..] {
+            *x = ivs && c == 5;
+        }
     }
     a
 }
@@ -870,12 +924,12 @@ fn propagate(a: &Mask, nat: &[[usize; 5]]) -> Option<Mask> {
         }
         let before = count(&a);
         let minp: [i64; 6] =
-            std::array::from_fn(|c| (0..N_OPT).filter(|&o| a[c][o]).map(|o| (o / 3) as i64).min().unwrap_or(0));
+            std::array::from_fn(|c| (0..N_OPT).filter(|&o| a[c][o]).map(points).min().unwrap_or(0));
         let sum: i64 = minp.iter().sum();
         for c in 0..6 {
             let cap = MAX_POINTS - (sum - minp[c]);
             for o in 0..N_OPT {
-                if (o / 3) as i64 > cap {
+                if points(o) > cap {
                     a[c][o] = false;
                 }
             }
@@ -948,6 +1002,7 @@ struct Mon {
     max_hp: f64,
     status: String,
     boosts: [i64; 7],
+    tera: u8, // the type it has Terastallized to, or NO_TERA
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1075,7 +1130,7 @@ impl Tracker {
     }
 
     fn possible(&self, base: &str) -> Mask {
-        self.alive.get(base).copied().unwrap_or_else(all_possible)
+        self.alive.get(base).copied().unwrap_or_else(|| all_possible(self.t.ivs))
     }
 
     fn sb(&self, ident: &str) -> Option<(u8, String)> {
@@ -1120,8 +1175,10 @@ impl Tracker {
                     max_hp: 1.0,
                     status: String::new(),
                     boosts: [0; 7],
+                    tera: NO_TERA,
                 });
                 m.species = species;
+                m.tera = det.split(',').find_map(|x| x.trim().strip_prefix("tera:")).map_or(NO_TERA, |x| type_of(&x.to_uppercase()));
                 m.boosts = [0; 7];
                 if let Some((h, mh)) = at(4).and_then(parse_hp) {
                     m.hp = h;
@@ -1137,6 +1194,12 @@ impl Tracker {
                 let (Some(id), Some(det)) = (at(2), at(3)) else { return };
                 if let Some(m) = self.mon_mut(id) {
                     m.species = to_id(det.split(',').next().unwrap_or("").trim());
+                }
+            }
+            "-terastallize" => {
+                let (Some(id), Some(ty)) = (at(2), at(3)) else { return };
+                if let Some(m) = self.mon_mut(id) {
+                    m.tera = type_of(&ty.trim().to_uppercase());
                 }
             }
             "turn" => {
@@ -1329,7 +1392,7 @@ impl Tracker {
         let info = self.info.get(&b);
         let item = m.item.clone().unwrap_or_else(|| info.and_then(|i| i.item0.clone()).unwrap_or_default());
         let ability = m.ability.clone().unwrap_or_else(|| info.and_then(|i| i.ability.clone()).unwrap_or_default());
-        let types = self.t.types_of(&m.species);
+        let types = if m.tera == NO_TERA || m.tera == type_of("STELLAR") { self.t.types_of(&m.species) } else { vec![m.tera] };
         let stats = if key.0 == self.me {
             let mut st = info.and_then(|i| i.stats)?;
             let was = info.and_then(|i| i.species.clone()).unwrap_or_else(|| m.species.clone());
@@ -1353,6 +1416,7 @@ impl Tracker {
                 boosts: m.boosts,
                 status: m.status.clone(),
                 hp_frac: frac,
+                tera: m.tera,
             },
             b,
         ))
@@ -1400,7 +1464,7 @@ impl Tracker {
             let mut r0: Stats = std::array::from_fn(|i| vals[i][MID]);
             let mut r1 = r0;
             r0[c] = vals[c][0];
-            r1[c] = vals[c][N_OPT - 1];
+            r1[c] = vals[c][N_PTS - 1];
             let mut f = unknown.clone();
             f.stats = vec![r0, r1];
             let out = if att_role { damage(&self.t, &f, known, mv, fld, crit) } else { damage(&self.t, known, &f, mv, fld, crit) };
@@ -1439,6 +1503,9 @@ impl Tracker {
         }
         let (Some((att, ab)), Some((mut dfn, db))) = (self.fighter(&src), self.fighter(&tgt)) else { return };
         let mv = block.mv.as_str();
+        if att.tera == type_of("STELLAR") || dfn.tera == type_of("STELLAR") {
+            return;
+        }
         if UNMODELED_MOVES.contains(&mv)
             || self.helped.contains(&src)
             || SELF_UNMODELED.contains(&att.ability.as_str())
@@ -1656,6 +1723,13 @@ struct ObsView<'a> {
     field_x: &'a [f32],
     own_act: &'a [i64],
     target_idx: &'a [i64],
+    tera: Option<&'a [i64]>, // encoder._tera, in formats that have it
+}
+
+impl ObsView<'_> {
+    fn tera(&self, k: usize) -> i64 {
+        self.tera.and_then(|t| t.get(k).copied()).unwrap_or(0)
+    }
 }
 
 fn vocab(v: &[String], i: i64) -> &str {
@@ -1729,6 +1803,7 @@ impl Tracker {
             boosts,
             status,
             hp_frac: x[6] as f64,
+            tera: if o.tera(k) < 0 { (-o.tera(k) - 1) as u8 } else { NO_TERA },
         })
     }
 
@@ -1804,10 +1879,14 @@ impl Tracker {
         for &k in own.iter().chain(opp.iter()) {
             let Some(f) = get(k) else { continue };
             let k = k as usize;
-            if o.field_x[t.mega_used + usize::from(k >= 6)] > 0.5 {
-                continue;
+            if o.field_x[t.mega_used + usize::from(k >= 6)] <= 0.5 {
+                mega[k] = self.mega_fighter(f, o.mon_x[k * o.mon_f + t.stats_known] > 0.5);
             }
-            mega[k] = self.mega_fighter(f, o.mon_x[k * o.mon_f + t.stats_known] > 0.5);
+            let ty = o.tera(k);
+            if mega[k].is_none() && ty > 0 && (ty - 1) as u8 != type_of("STELLAR") {
+                let ty = (ty - 1) as u8;
+                mega[k] = Some(Fighter { types: vec![ty], tera: ty, ..f.clone() });
+            }
         }
         for (actives, foes, scr) in [(&own, &opp, sides[1]), (&opp, &own, sides[0])] {
             let n_foes = foes.iter().filter(|&&j| get(j).is_some_and(|f| f.hp_frac > 0.0)).count();
@@ -1837,7 +1916,9 @@ impl Tracker {
                         for (at, m, a, d) in [(DMG_MEGA, am, am, Some(dfn)), (DMG_VS_MEGA, dm, Some(att), dm)] {
                             let (Some(m), Some(a), Some(d)) = (m, a, d) else { continue };
                             let mut f2 = fld.clone();
-                            if let Some(w) = ability_weather(&m.ability) {
+                            if m.tera == NO_TERA
+                                && let Some(w) = ability_weather(&m.ability)
+                            {
                                 f2.weather = w.to_string();
                             }
                             let (lo, hi, ko) = matchup(&t, a, d, mv, &f2);
@@ -1907,6 +1988,13 @@ fn nc(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("observation arrays must be contiguous: {e}"))
 }
 
+impl VgcBelief {
+    /// vgcbot.belief.N_OPT.
+    fn n_opt(&self) -> usize {
+        if self.tr.t.ivs { N_OPT } else { N_PTS }
+    }
+}
+
 #[pymethods]
 impl VgcBelief {
     #[new]
@@ -1930,18 +2018,18 @@ impl VgcBelief {
         self.tr.update(&lines);
     }
 
-    /// [6, 99] the options of each stat still possible for this opponent Pokémon.
+    /// [6, vgcbot.belief.N_OPT] the options of each stat still possible for this opponent Pokémon.
     fn possible<'py>(&self, py: Python<'py>, base: &str) -> PyResult<Bound<'py, PyArray2<bool>>> {
         let a = self.tr.possible(base);
-        Ok(PyArray2::from_vec2(py, &a.iter().map(|r| r.to_vec()).collect::<Vec<_>>())?)
+        Ok(PyArray2::from_vec2(py, &a.iter().map(|r| r[..self.n_opt()].to_vec()).collect::<Vec<_>>())?)
     }
 
     fn set_possible(&mut self, base: &str, a: PyReadonlyArray2<'_, bool>) -> PyResult<()> {
         let v = a.as_array();
-        if v.shape() != [6, N_OPT] {
-            return Err(PyValueError::new_err("possible: shape must be (6, 99)"));
+        if v.shape() != [6, self.n_opt()] {
+            return Err(PyValueError::new_err("possible: one row per stat, one column per option"));
         }
-        self.tr.alive.insert(base.to_string(), std::array::from_fn(|c| std::array::from_fn(|o| v[[c, o]])));
+        self.tr.alive.insert(base.to_string(), std::array::from_fn(|c| std::array::from_fn(|o| o < v.shape()[1] && v[[c, o]])));
         Ok(())
     }
 
@@ -2016,7 +2104,12 @@ impl VgcBelief {
         if present.len() != N_TOKENS || moves.shape() != [N_TOKENS, N_MOVES] || mon_x.shape()[0] != N_TOKENS || tgt.len() < 5 {
             return Err(PyValueError::new_err("observation: unexpected shapes"));
         }
+        let tera: Option<PyReadonlyArray1<'_, i64>> = match obs.get_item("tera")? {
+            Some(a) => Some(a.extract()?),
+            None => None,
+        };
         let v = ObsView {
+            tera: tera.as_ref().map(|a| a.as_slice()).transpose().map_err(nc)?,
             present: present.as_slice().map_err(nc)?,
             species: species.as_slice().map_err(nc)?,
             items: items.as_slice().map_err(nc)?,

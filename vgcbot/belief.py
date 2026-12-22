@@ -28,7 +28,8 @@ the Rust and the Python observation (it reads only the observation and the log):
   it is the last move that Pokémon used since it came in (a Choice item's lock, what
   Encore or Disable would hold); then the first six again with the user in its Mega
   form, and with the target in its Mega form (its stats, types, ability and the weather
-  it brings), zero where that Pokémon has no stone or its side has used its Mega.
+  it brings), zero where that Pokémon has no stone or its side has used its Mega. In
+  Scarlet/Violet (vgcbot.game) the same twelve hold the damage after Terastallizing.
 
 The network gets the ranges, not a guess, and learns itself how to play around them.
 
@@ -48,14 +49,18 @@ import numpy as np
 from . import damage as D
 from .encoder import (BOOST_KEYS, FIELD_F, FIELDS, N_MOVE_SLOTS, N_TOKENS_MON, SIDE_CONDITIONS, STATUSES, TIMED_SIDE_CONDITIONS,
                       TYPES, WEATHERS, EFFECTS)
+from .game import TERA
 
 # ------------------------------------------------------------ what is still possible
 # Champions: 0-32 stat points per stat, 66 in all, and a nature (one stat x1.1, another
 # x0.9, or neutral). Nothing is assumed about which spreads people use: every legal
 # (points, nature effect) of every stat counts as possible until the battle rules it out.
 # A stat's options: o = 3 * points + effect, effect 0 (x0.9), 1 (neutral), 2 (x1.1).
-N_OPT = 99
-OPT_P = np.arange(N_OPT) // 3
+# Scarlet/Violet has hidden IVs too. Speed may have an IV of 0 (Trick Room teams): three more
+# options, no points under each nature effect. Every other stat is taken to have 31.
+N_PTS = 99
+N_OPT = N_PTS + 3 if TERA else N_PTS
+OPT_P = np.arange(N_OPT) % N_PTS // 3
 OPT_N = np.arange(N_OPT) % 3
 MID = 3 * 16 + 1  # 16 points, neutral: the value of a stat that does not matter
 MAX_POINTS, MAX_PER_STAT = 66, 32
@@ -89,7 +94,8 @@ def option_stats(species: str, level: int = 50) -> np.ndarray:
         b = base.get(s, 0)
         for o in range(N_OPT):
             sp = int(OPT_P[o])
-            core = (2 * b + 31 + (2 * sp - 1 if sp > 0 else 0)) * level // 100
+            iv = 31 if o < N_PTS else 0
+            core = (2 * b + iv + (2 * sp - 1 if sp > 0 else 0)) * level // 100
             out[i, o] = core + level + 10 if i == 0 else math.floor((core + 5) * EFFECT[OPT_N[o]])
     return out
 
@@ -98,6 +104,7 @@ def all_possible() -> np.ndarray:
     """[6, N_OPT] alive mask before any evidence: every legal option."""
     a = np.ones((6, N_OPT), bool)
     a[0] = OPT_N == 1  # HP has no nature effect
+    a[:5, N_PTS:] = False
     return a
 
 
@@ -202,7 +209,7 @@ def _relevant(unknown: D.Fighter, known: D.Fighter, mid: str, fld: D.Field, crit
     cols = []
     for c in range(1, 6):
         rows = np.tile(vals[:, MID], (2, 1))
-        rows[0, c], rows[1, c] = vals[c, 0], vals[c, N_OPT - 1]
+        rows[0, c], rows[1, c] = vals[c, 0], vals[c, N_PTS - 1]
         f = copy.copy(unknown)
         f.stats = rows
         out = D.damage(f, known, mid, fld, crit=crit) if role == "att" else D.damage(known, f, mid, fld, crit=crit)
@@ -330,7 +337,7 @@ def fast_tables():
         "side_screen": [n if n in ("reflect", "lightscreen", "auroraveil") else ""
                         for n in (D.to_id(c.name) for c in SIDE_CONDITIONS)],
         "statuses": [st.name.lower() for st in STATUSES],
-        "megas": [(s, i, f, a) for (s, i), (f, a) in D.megas().items()], "mega_used": MEGA_USED,
+        "megas": [(s, i, f, a) for (s, i), (f, a) in D.megas().items()], "mega_used": MEGA_USED, "ivs": TERA,
     })
 
 
@@ -423,7 +430,7 @@ class FastTracker:
 
 
 class _Mon:
-    __slots__ = ("species", "item", "ability", "hp", "max_hp", "status", "boosts")
+    __slots__ = ("species", "item", "ability", "hp", "max_hp", "status", "boosts", "tera")
 
     def __init__(self, species):
         self.species = species
@@ -433,6 +440,7 @@ class _Mon:
         self.max_hp = 1.0
         self.status = ""
         self.boosts = {}
+        self.tera = ""
 
 
 class Tracker:
@@ -527,6 +535,7 @@ class Tracker:
             if m is None:
                 m = self.mons[key] = _Mon(species)
             m.species = species
+            m.tera = next((x.strip()[5:].upper() for x in p[3].split(",") if x.strip().startswith("tera:")), "")
             m.boosts = {}
             sb = (key[0], base_species(species))
             self.last_move.pop(sb, None)  # a Pokémon coming in has used no move yet
@@ -540,6 +549,10 @@ class Tracker:
             m = self._mon(p[2])
             if m is not None:
                 m.species = p[3].split(",")[0].strip()
+        elif t == "-terastallize":
+            m = self._mon(p[2])
+            if m is not None:
+                m.tera = p[3].strip().upper()
         elif t == "turn":
             self._order, self._skip_turn, self._block = [], False, None
             self._helped = set()
@@ -652,7 +665,7 @@ class Tracker:
         item = m.item if m.item is not None else info.get("item0", "")
         ability = m.ability if m.ability is not None else info.get("ability", "")
         e = D.species_entry(m.species)
-        types = tuple(t.upper() for t in e.get("types") or [])
+        types = (m.tera,) if m.tera and m.tera != "STELLAR" else tuple(t.upper() for t in e.get("types") or [])
         if key[0] == self.me:
             st = info.get("stats")
             if st is None:
@@ -663,7 +676,7 @@ class Tracker:
         else:
             stats = option_stats(m.species).T  # [N_OPT, 6]: row o, option o of every stat
         frac = m.hp / m.max_hp if m.max_hp else 1.0
-        return D.Fighter(m.species, types, stats, 50, item or "", ability or "", dict(m.boosts), m.status, frac), b
+        return D.Fighter(m.species, types, stats, 50, item or "", ability or "", dict(m.boosts), m.status, frac, m.tera), b
 
     def _move(self, p: list[str]) -> None:
         line = "|".join(p)
@@ -706,6 +719,8 @@ class Tracker:
         if a is None or d is None:
             return
         (att, ab), (dfn, db) = a, d
+        if "STELLAR" in (att.tera, dfn.tera):
+            return
         if mid in UNMODELED_MOVES or src in self._helped or {att.ability, dfn.ability} & SELF_UNMODELED:
             return
         if (src, tgt) in self._hit:  # a multi-hit move: only its first hit on each target counts
@@ -920,8 +935,24 @@ def _obs_fighter(obs: dict, k: int, tracker: Tracker | None) -> tuple[D.Fighter,
         stats = _rows(name, level, a.tobytes())
     w = np.full(len(stats), 1.0 / len(stats))
     f = D.Fighter(name, types, stats, level, item_name(int(obs["items"][k])), ability_name(int(obs["abilities"][k])),
-                  boosts, status, float(x[6]))
+                  boosts, status, float(x[6]), _tera_of(obs, k, -1))
     return f, w
+
+
+def _tera_of(obs: dict, k: int, sign: int) -> str:
+    """The type token k has Terastallized to (sign -1) or still could (sign 1), "" for none."""
+    t = sign * int(obs["tera"][k]) if "tera" in obs else 0
+    return TYPES[t - 1].name if t > 0 else ""
+
+
+def _tera_fighter(f: D.Fighter, obs: dict, k: int) -> D.Fighter | None:
+    """The Pokémon Terastallized, where it still can (Stellar, which keeps its types, aside)."""
+    t = _tera_of(obs, k, 1)
+    if not t or t == "STELLAR":
+        return None
+    f = copy.copy(f)
+    f.types, f.tera = (t,), t
+    return f
 
 
 _ROWS: dict = {}
@@ -1027,6 +1058,10 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
             m = _mega_fighter(fighters[k][0], tracker)
             if m is not None:
                 mega[k] = m, np.full(len(m.stats), 1.0 / len(m.stats))
+        if k in fighters and k not in mega:
+            m = _tera_fighter(fighters[k][0], obs, k)
+            if m is not None:
+                mega[k] = m, fighters[k][1]
     for actives, foes, foe_screens in ((own_act, opp_act, sides[1]), (opp_act, own_act, sides[0])):
         n_foes = sum(1 for j in foes if j in fighters and fighters[j][0].hp_frac > 0)
         for k in actives:
@@ -1046,7 +1081,7 @@ def derive(obs: dict, tracker: Tracker | None) -> dict:
                     for at, a, d, m in ((DMG_MEGA, mega.get(k), fighters[j], mega.get(k)),
                                         (DMG_VS_MEGA, fighters[k], mega.get(j), mega.get(j))):
                         if m is not None:
-                            w = D.ABILITY_WEATHER.get(m[0].ability, weather)
+                            w = weather if m[0].tera else D.ABILITY_WEATHER.get(m[0].ability, weather)
                             f2 = D.Field(w, terrain, foe_screens, n_foes > 1)
                             dmg[k, slot, at + 3 * t : at + 3 * t + 3] = _matchup(*a, *d, mid, f2)
     return {**obs, "est_x": est, "dmg_x": dmg}
