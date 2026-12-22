@@ -102,14 +102,16 @@ def lr_at(args, it: int) -> float:
 
 
 def stop_reached(args, log_path) -> bool:
-    """--stop-win-rate: the --vs opponents beaten that often, averaged over the last 5 iterations."""
+    """--stop-win-rate: the --vs opponents (or --stop-vs alone) beaten that often, averaged
+    over the last --stop-window iterations."""
     if args.stop_win_rate is None:
         return False
     rates = []
-    for r in recent_rows(log_path, 5):
-        got = [v for k, v in r.get("win_rate", {}).items() if k.startswith("vs:")]
+    for r in recent_rows(log_path, args.stop_window):
+        got = [v for k, v in r.get("win_rate", {}).items()
+               if (k == f"vs:{args.stop_vs}" if args.stop_vs else k.startswith("vs:"))]
         rates += [sum(got) / len(got)] if got else []
-    return len(rates) == 5 and sum(rates) / 5 >= args.stop_win_rate
+    return len(rates) == args.stop_window and sum(rates) / len(rates) >= args.stop_win_rate
 
 
 # ----------------------------------------------------------------- returns
@@ -581,7 +583,9 @@ def main(argv=None):
     ap.add_argument("--vs-frac", type=float, default=0.25, help="share of the games against the --vs opponents (1: all)")
     ap.add_argument("--own-style", default=None, help="the learner brings only teams of this style")
     ap.add_argument("--stop-win-rate", type=float, default=None,
-                    help="stop once the --vs opponents are beaten this often, averaged over 5 iterations")
+                    help="stop once the --vs opponents are beaten this often, averaged over --stop-window iterations")
+    ap.add_argument("--stop-window", type=int, default=5)
+    ap.add_argument("--stop-vs", default=None, metavar="NAME", help="--stop-win-rate looks at this --vs opponent only")
     ap.add_argument("--league-size", type=int, default=8)
     ap.add_argument("--snapshot-every", type=int, default=10)
     ap.add_argument("--magnet-coef", type=float, default=0.0,
