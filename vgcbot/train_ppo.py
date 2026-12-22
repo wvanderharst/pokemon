@@ -50,7 +50,7 @@ from . import amp
 from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
-from .model import ModelConfig, add_smolgen, atomic_save, build_model, load_checkpoint, save_checkpoint, upgrade_training
+from .model import ModelConfig, add_smolgen, atomic_save, build_model, load_checkpoint, resume_smolgen, save_checkpoint, upgrade_training
 from .policy import evaluate, joint_logits, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .support import ZeroAvoid, preview_table, preview_usage, support_table, support_usage, usage_rate
@@ -697,6 +697,12 @@ def main(argv=None):
         model = add_smolgen(model, args.smolgen)
     print(f"model {model.n_params() / 1e6:.2f}M params on {device}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+
+    def opponent(path):
+        """A saved network to play against; with smolgen if ours has it, as the workers build them alike."""
+        m = load_checkpoint(path, device)[0]
+        return add_smolgen(m, model.cfg.smolgen) if model.cfg.smolgen else m
+
     league = League(args.league_size, device, max_batch=args.max_batch)
     state_path = out / "resume.pt"  # everything needed to continue after the last finished iteration
     if args.za_preview_coef is None:
@@ -710,11 +716,11 @@ def main(argv=None):
     magnet_state = None  # {"since": first iteration with the magnet, "at": iteration it was copied}
     if args.resume and state_path.exists():
         st = torch.load(state_path, map_location=device, weights_only=False)
-        weights, moments = upgrade_training(st["model"], st["opt"], model)
+        weights, moments = resume_smolgen(*upgrade_training(st["model"], st["opt"], model), model)
         model.load_state_dict(weights)
         opt.load_state_dict(moments)
         for name, path in st["league"]:
-            league.add(name, load_checkpoint(path, device)[0], path)
+            league.add(name, opponent(path), path)
         random.setstate(st["rng"]["python"])
         np.random.set_state(st["rng"]["numpy"])
         torch.set_rng_state(st["rng"]["torch"].cpu())
@@ -743,7 +749,7 @@ def main(argv=None):
         raise SystemExit("--vs needs --engine pikapro")
     fixed = []  # the --vs opponents, as league members that never leave
     for name, path, _ in parse_vs(args.vs):
-        m = load_checkpoint(path, device)[0].eval()
+        m = opponent(path).eval()
         for p in m.parameters():
             p.requires_grad_(False)
         fixed.append((name, InferenceBatcher(m, max_batch=args.max_batch)))

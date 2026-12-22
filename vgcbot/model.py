@@ -515,6 +515,19 @@ def add_smolgen(model: VGCTransformer, hidden: int = 128) -> VGCTransformer:
     return new
 
 
+def resume_smolgen(sd: dict, opt_sd: dict, model: VGCTransformer) -> tuple[dict, dict]:
+    """A saved run's weights and Adam state from before the smolgen module, for `model`, which
+    has it: the module starts fresh (adding zero), without a state."""
+    names = [k for k, _ in model.named_parameters()]
+    old = [k for k in names if not k.startswith("smolgen")]
+    if len(old) == len(names) or "smolgen_out.weight" in sd:
+        return sd, opt_sd
+    assert names[: len(old)] == old and len(opt_sd["param_groups"][0]["params"]) == len(old), "new parameters come last"
+    fresh = {k: v for k, v in model.state_dict().items() if k.startswith("smolgen")}
+    group = {**opt_sd["param_groups"][0], "params": list(range(len(names)))}
+    return {**sd, **fresh}, {"state": opt_sd["state"], "param_groups": [group]}
+
+
 def with_forms(sd: dict, model: VGCTransformer) -> dict:
     """A state dict from before form_net, with the model's own fresh one, which adds zero."""
     new = {k: v for k, v in model.state_dict().items() if k.startswith("form_net.") and k not in sd}
@@ -530,7 +543,7 @@ def upgrade_training(sd: dict, opt_sd: dict, model: VGCTransformer) -> tuple[dic
     cfg = model.cfg
     feats = {"move_f": MOVE_F, "mon_f": MON_F, "est_f": EST_F,
              "dmg_f": sd["move_net.0.weight"].shape[1] - cfg.d_move - MOVE_F}
-    names = [k for k, _ in model.named_parameters()]
+    names = [k for k, _ in model.named_parameters() if not k.startswith("smolgen") or k in sd]
     old = [k for k in names if k not in new]
     assert names[: len(old)] == old, "new parameters come last"
     state = {i: dict(st) for i, st in opt_sd["state"].items()}
