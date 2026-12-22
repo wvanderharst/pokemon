@@ -27,6 +27,7 @@ import random
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 import numpy as np
 import pikapro
@@ -38,6 +39,7 @@ from poke_env.player import Player, RandomPlayer, SimpleHeuristicsPlayer
 from . import fast as fastobs
 from . import game
 from .batcher import InferenceBatcher
+from .damage import species_entry, to_id
 from .encoder import encode_battle
 from .player import NeuralPlayer, RecordingHeuristicPlayer
 
@@ -87,6 +89,18 @@ def quiet(agent: Agent) -> Agent:
     if getattr(agent.player, "record", False):  # the recording teacher
         return make_agent("heuristic", name=agent.name)
     return agent
+
+
+@lru_cache(maxsize=1 << 16)
+def restricted(team: str) -> int:
+    """How many restricted legendaries a packed team has: 0 in Scarlet/Violet's Regulation F, 1 in G."""
+    n = 0
+    for mon in team.split("]"):
+        nick, species = mon.split("|")[:2]
+        e = species_entry(to_id(species or nick))
+        base = species_entry(to_id(e.get("baseSpecies") or species or nick))
+        n += "Restricted Legendary" in (e.get("tags") or []) + (base.get("tags") or [])
+    return n
 
 
 def usable_teams(teams: list[str]) -> list[str]:
@@ -493,6 +507,10 @@ def play(
     def start(i: int) -> None:
         a_side = i % 2
         pair = [rng.choice(games[i].a.teams or teams), rng.choice(games[i].b.teams or teams_b or teams)]
+        if game.TERA:  # Regulation F against F, G against G
+            r, other = restricted(pair[0]), games[i].b.teams or teams_b or teams
+            if restricted(pair[1]) != r and (same := [t for t in other if restricted(t) == r]):
+                pair[1] = rng.choice(same)
         if a_side == 1:
             pair.reverse()
         try:

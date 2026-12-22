@@ -15,7 +15,7 @@ if __name__ != "__main__":
     pytest.importorskip("pikapro")
 
 
-@pytest.mark.parametrize("check", ["parity", "belief", "damage", "ivs", "stab", "play"])
+@pytest.mark.parametrize("check", ["parity", "belief", "damage", "ivs", "regulations", "stab", "play"])
 def test_scarlet_violet(check):
     env = {**os.environ, "VGCBOT_GAME": "sv", "PYTHONPATH": f"{ROOT}{os.pathsep}{ROOT / 'tests'}"}
     run = subprocess.run([sys.executable, __file__, check], env=env, capture_output=True, text=True, timeout=300)
@@ -146,6 +146,19 @@ def ivs():
                 ok = getattr(mon.stats, k) in vals[c][a[c]]
                 kept, lost = kept + ok, lost + (not ok)
     assert kept > 300 and lost <= 0.02 * kept, (kept, lost)
+
+
+def regulations():
+    """A team meets one of its own regulation: with a restricted legendary (G) or without (F)."""
+    from vgcbot import sim
+    from vgcbot.teams import load_pool
+
+    f, g = (load_pool(ROOT / "data" / f"teams_sv_reg{r}.packed") for r in "fg")
+    assert {sim.restricted(t) for t in f} == {0} and {sim.restricted(t) for t in g} == {1}
+    a = sim.make_agent("random")
+    results, _ = sim.play([sim.Game(a, a) for _ in range(40)], sim.usable_teams(f[:30] + g[:30]), seed=2)
+    kinds = [tuple(sim.restricted(t) for t in r.teams) for r in results]
+    assert set(kinds) == {(0, 0), (1, 1)}, kinds
 
 
 def stab():

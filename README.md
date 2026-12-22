@@ -107,7 +107,7 @@ its Mega), and its moves' damage with the user or the target Mega Evolved (`form
 `vgcbot/model.py`, the last 12 numbers of `dmg_x`). Tera types go in the same way in
 Scarlet/Violet, which `VGCBOT_GAME=sv` turns on for every command (default: `champions`;
 `vgcbot/game.py`). There every stat may also have any hidden IV from 0 to 31. Its teams, from
-[VGC-Bench](https://github.com/cameronangliss/vgc-bench) (MIT), are `data/teams_sv_regf.packed`
+[VGC-Bench](https://github.com/cameronangliss/vgc-bench) (MIT), are `data/teams_sv.packed`, made of `data/teams_sv_regf.packed`
 and `data/teams_sv_regg.packed`; the Ruin abilities, Protosynthesis and Quark Drive are not in
 the damage calculator. Z-Moves and
 Dynamax have a place but no inputs. Older checkpoints load and play as before. Needs a
