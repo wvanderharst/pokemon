@@ -55,6 +55,7 @@ class Agent:
     player: Player
     batcher: InferenceBatcher | None = None
     name: str = ""
+    teams: list[str] | None = None  # the teams it brings, instead of the games' pool
 
 
 def make_agent(kind: str, batcher: InferenceBatcher | None = None, *, record: bool = False, name: str = "") -> Agent:
@@ -463,7 +464,8 @@ def play(
 ) -> tuple[list[GameResult], SimStats]:
     """Plays every game, `concurrency` at a time, and returns their results in order.
 
-    Teams: `a` draws from `teams`, `b` from `teams_b` (default: the same pool).
+    Teams: `a` draws from `teams`, `b` from `teams_b` (default: the same pool);
+    an agent with its own `teams` brings those.
     Game i uses battle seed `seed + i`; `a` plays p1 in even games and p2 in odd ones.
     `hook(i, match)`, if given, sees every live battle at the start of every round,
     before anyone decides (vgcbot.branch forks battles there); then `hook.after()`,
@@ -489,7 +491,7 @@ def play(
 
     def start(i: int) -> None:
         a_side = i % 2
-        pair = [rng.choice(teams), rng.choice(teams_b or teams)]
+        pair = [rng.choice(games[i].a.teams or teams), rng.choice(games[i].b.teams or teams_b or teams)]
         if a_side == 1:
             pair.reverse()
         try:

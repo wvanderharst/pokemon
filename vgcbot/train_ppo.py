@@ -69,6 +69,49 @@ def parse_mix(spec: str) -> dict[str, float]:
     return {k: v / total for k, v in mix.items()}
 
 
+def parse_vs(specs) -> list[tuple[str, str, str | None]]:
+    """--vs NAME=CHECKPOINT[@STYLE] -> (label, path, style); the label is "vs:NAME"."""
+    out = []
+    for spec in specs or []:
+        name, _, rest = spec.partition("=")
+        path, _, style = rest.partition("@")
+        if not name or not path:
+            raise SystemExit(f"--vs {spec!r}: expected NAME=CHECKPOINT or NAME=CHECKPOINT@STYLE")
+        out.append((f"vs:{name}", path, style or None))
+    if len({n for n, _, _ in out}) != len(out):
+        raise SystemExit("--vs: names must differ")
+    return out
+
+
+def full_mix(args) -> dict[str, float]:
+    """--mix, with the --vs opponents (each its own kind) taking --vs-frac of the games."""
+    vs = parse_vs(args.vs)
+    if not vs:
+        return parse_mix(args.mix)
+    mix = {k: v * (1 - args.vs_frac) for k, v in parse_mix(args.mix).items()} if args.vs_frac < 1 else {}
+    return {**mix, **{name: args.vs_frac / len(vs) for name, _, _ in vs}}
+
+
+def lr_at(args, it: int) -> float:
+    """The learning rate of iteration `it`: --lr, going geometrically to --lr-end over
+    --lr-decay-iters iterations after --lr-decay-from, then staying there."""
+    if args.lr_end is None:
+        return args.lr
+    f = min(1.0, max(0.0, (it - args.lr_decay_from) / max(args.lr_decay_iters, 1)))
+    return args.lr * (args.lr_end / args.lr) ** f
+
+
+def stop_reached(args, log_path) -> bool:
+    """--stop-win-rate: the --vs opponents beaten that often, averaged over the last 5 iterations."""
+    if args.stop_win_rate is None:
+        return False
+    rates = []
+    for r in recent_rows(log_path, 5):
+        got = [v for k, v in r.get("win_rate", {}).items() if k.startswith("vs:")]
+        rates += [sum(got) / len(got)] if got else []
+    return len(rates) == 5 and sum(rates) / 5 >= args.stop_win_rate
+
+
 # ----------------------------------------------------------------- returns
 def episode_targets(ep: dict, gamma: float, lam: float, shaping: float) -> list[tuple[dict, float, float]]:
     """(step, advantage, return) for every step of one episode."""
@@ -131,7 +174,8 @@ def recent_rows(path: Path, n: int) -> list[dict]:
 def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = True, mode: str = "sampled",
                     opponent_options: int = 8) -> dict:
     """A check match against the heuristic, not trained on: the policy as it plays in
-    training (sampled), `n` games; with `search`, also the same `n` games (same teams and
+    training (sampled), `n` games; "best_move": always its most likely choice, as it plays
+    people; with `search`, also the same `n` games (same teams and
     seeds) played with the one-turn lookahead (vgcbot.search: the 3 most likely pairs,
     2 playouts each), its own choices greedy. With mode "counted": vgcbot.counted's
     one-turn search instead (4 pairs against the opponent's `opponent_options`)."""
@@ -144,6 +188,10 @@ def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = Tru
                           seed=10_000 + it)
     ok = [r for r in results if r.error is None]
     out = {"games": len(ok), "win_rate": round(sum(r.score for r in ok) / max(len(ok), 1), 3)}
+    best = sim.make_agent("neural", InferenceBatcher(net, max_batch=512, greedy=True), name="check_best")
+    results, _ = sim.play([sim.Game(best, heur, "heuristic") for _ in range(n)], teams, concurrency=64, seed=10_000 + it)
+    ok = [r for r in results if r.error is None]
+    out["best_move"] = {"games": len(ok), "win_rate": round(sum(r.score for r in ok) / max(len(ok), 1), 3)}
     if search:
         from .search import Lookahead
 
@@ -440,7 +488,7 @@ def sim_rollouts(args, learner_agent, league: League, teams: list[str], it: int,
 
     from .workers import branched_play
 
-    games = sim.mixed_games(parse_mix(args.mix), args.battles_per_iter, learner_agent,
+    games = sim.mixed_games(full_mix(args), args.battles_per_iter, learner_agent,
                             lambda: league.sample_agent() if league.members else None, builtin)
     t0 = time.perf_counter()
     results, stats, recs, bstats = branched_play(games, teams, concurrency=args.concurrency, seed=iteration_seed(args.seed, it),
@@ -526,6 +574,14 @@ def main(argv=None):
     ap.add_argument("--heuristic-check-games", type=int, default=100)
     ap.add_argument("--no-search-check", action="store_true",
                     help="check against the heuristic without search only (by default also with the one-turn lookahead)")
+    ap.add_argument("--vs", nargs="+", metavar="NAME=CKPT[@STYLE]",
+                    help="fixed opponents (pikapro only): frozen networks that never leave, e.g. exploiters, or for an "
+                         "exploiter the bot it is to beat; with @STYLE one brings only teams of that style "
+                         "(vgcbot.styles)")
+    ap.add_argument("--vs-frac", type=float, default=0.25, help="share of the games against the --vs opponents (1: all)")
+    ap.add_argument("--own-style", default=None, help="the learner brings only teams of this style")
+    ap.add_argument("--stop-win-rate", type=float, default=None,
+                    help="stop once the --vs opponents are beaten this often, averaged over 5 iterations")
     ap.add_argument("--league-size", type=int, default=8)
     ap.add_argument("--snapshot-every", type=int, default=10)
     ap.add_argument("--magnet-coef", type=float, default=0.0,
@@ -551,6 +607,11 @@ def main(argv=None):
                     help="workers keep this share of the decisions of network-against-network games as "
                          "(observation, truth) rows for the belief model, in <out>/belief (0: off)")
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--lr-end", type=float, default=None,
+                    help="the learning rate goes geometrically from --lr to this over --lr-decay-iters iterations "
+                         "after iteration --lr-decay-from")
+    ap.add_argument("--lr-decay-from", type=int, default=0)
+    ap.add_argument("--lr-decay-iters", type=int, default=500)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--minibatch", type=int, default=1024)
     ap.add_argument("--clip", type=float, default=0.2)
@@ -669,6 +730,17 @@ def main(argv=None):
         league.add("init", model, args.init)
     learner = InferenceBatcher(model, max_batch=args.max_batch)
 
+    if args.vs and args.engine != "pikapro":
+        raise SystemExit("--vs needs --engine pikapro")
+    fixed = []  # the --vs opponents, as league members that never leave
+    for name, path, _ in parse_vs(args.vs):
+        m = load_checkpoint(path, device)[0].eval()
+        for p in m.parameters():
+            p.requires_grad_(False)
+        fixed.append((name, InferenceBatcher(m, max_batch=args.max_batch)))
+    styles = {name: style for name, _, style in parse_vs(args.vs) if style}
+    if args.own_style:
+        styles["learner"] = args.own_style
     teams, _ = split_pool(load_pool(args.teams), args.holdout_teams)
     procs, learner_agent, builtin, workers = [], None, {}, None
     population = None
@@ -688,12 +760,18 @@ def main(argv=None):
         if args.workers > 0:
             from .workers import RolloutWorkers
 
-            workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix), concurrency=args.concurrency,
+            workers = RolloutWorkers(args.workers, model, teams, mix=full_mix(args), concurrency=args.concurrency,
                                      device=str(pick_device(args.worker_device)), max_batch=args.max_batch,
-                                     branch=branch_settings(args, start), remote=args.remote_inference,
+                                     branch=branch_settings(args, start), remote=args.remote_inference, styles=styles,
                                      **belief_log_args(args, out))
         else:
+            from .styles import style_teams
+
             learner_agent = sim.make_agent("neural", learner, record=True, name="learner")
+            learner_agent.teams = style_teams(teams, styles.get("learner"))
+            for name, b in fixed:
+                builtin[name] = sim.make_agent("neural", b, name=name)
+                builtin[name].teams = style_teams(teams, styles.get(name))
     else:
         if args.branch_frac > 0 or args.search_frac > 0:
             raise SystemExit("--branch-frac and --search-frac need --engine pikapro (battles are forked in the engine)")
@@ -719,7 +797,7 @@ def main(argv=None):
         state = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
         if serve_learner is not learner:
             serve_learner.model.load_state_dict(state)
-        members = list(league.members)
+        members = league.members + fixed
         serve = {"learner": serve_learner, **dict(members)} if args.remote_inference else None
         seeds = [iteration_seed(args.seed, i, k) for k in range(w.n)]
         pool = population.pool() if population is not None else None
@@ -735,15 +813,20 @@ def main(argv=None):
     try:
         ent_end = args.ent_coef
         for it in range(start, args.iters + 1):
+            if stop_reached(args, out / "log.jsonl"):
+                print(f"iteration {it - 1}: win rate {args.stop_win_rate} reached, stopping", flush=True)
+                break
+            for g in opt.param_groups:
+                g["lr"] = lr_at(args, it)
             if args.ent_coef_start is not None:
                 f = min(1.0, (it - 1) / max(args.ent_decay_iters, 1))
                 args.ent_coef = args.ent_coef_start + f * (ent_end - args.ent_coef_start)
             if it == args.search_start and it != start and args.search_frac > 0 and workers is not None:
                 print(f"iteration {it}: search on ({args.search_mode})", flush=True)
                 workers.close()
-                workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
+                workers = RolloutWorkers(args.workers, model, teams, mix=full_mix(args),
                                          concurrency=args.concurrency, device=str(pick_device(args.worker_device)),
-                                         max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference,
+                                         max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference, styles=styles,
                                      **belief_log_args(args, out))
             t0 = time.time()
             learner.stats.forward_passes = learner.stats.decisions = 0
@@ -840,6 +923,7 @@ def main(argv=None):
                 "win_rate": {k: round(w / max(n, 1), 3) for k, (w, n) in results.items()},
                 **extra,
                 **{k: round(v, 4) for k, v in stats.items()},
+                "lr": float(f"{lr_at(args, it):.4g}"),
                 "ent_coef": round(args.ent_coef, 5),
                 "za_coef": round(za_used, 6),
                 "za_preview_coef": round(zap_used, 6),
@@ -863,10 +947,10 @@ def main(argv=None):
                             if pending is not None:
                                 pending[1].exception()  # let the battles under way finish first
                             workers.close()
-                            workers = RolloutWorkers(args.workers, model, teams, mix=parse_mix(args.mix),
+                            workers = RolloutWorkers(args.workers, model, teams, mix=full_mix(args),
                                                      concurrency=args.concurrency,
                                                      device=str(pick_device(args.worker_device)),
-                                                     max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference,
+                                                     max_batch=args.max_batch, branch=branch_settings(args, it), remote=args.remote_inference, styles=styles,
                                      **belief_log_args(args, out))
                 elif it % args.heuristic_check_every == 0:
                     row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it,
