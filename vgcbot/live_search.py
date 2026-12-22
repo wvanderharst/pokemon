@@ -25,6 +25,7 @@ import time
 
 from poke_env.data.normalize import to_id_str
 
+from . import commentary
 from .batcher import InferenceBatcher
 from .counted import CountedLookahead
 from .sim import ROLES, Game, SimStats, _Match, make_agent
@@ -120,6 +121,7 @@ class LiveSearch:
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth, seed=seed, **kw)
         self.searched = self.mismatched = self.changed = 0
         self.seconds = 0.0
+        self.comment: list[str] = []  # the latest decision in words (vgcbot.commentary)
 
     def choose(self, text: str, live) -> tuple[int, int] | None:
         t0 = time.perf_counter()
@@ -132,6 +134,7 @@ class LiveSearch:
         return self._search(m, t0)
 
     def _search(self, m, t0: float) -> tuple[int, int] | None:
+        self.comment = []
         look = CountedLookahead([self.agent], **self.opts)
         look(0, m)
         look.after()
@@ -139,6 +142,7 @@ class LiveSearch:
         if len(look.log) != 1:
             return None
         self.searched += 1
+        self.comment = commentary.lines(m.b.turn, *look.last)
         _, first, best = look.log[-1]
         self.changed += tuple(best) != tuple(first)
         return int(best[0]), int(best[1])

@@ -1,0 +1,83 @@
+"""What the bot considered in a turn, in words for the battle chat (vgcbot.play --search).
+
+Posted once the turn has been played (NeuralPlayer._comment), so it gives nothing away.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+import numpy as np
+
+from . import belief as B
+from . import damage as D
+from .actions import decode_action
+
+SLOT, REVEALED = 3, 7  # encoder._mon_features: active in slot 0, slot 1; seen in battle
+LIMIT = 290  # the server cuts a message at 300
+
+
+def _species(obs: dict, k: int) -> str:
+    sp = B.species_name(int(obs["species"][k]))
+    return D.species_entry(sp).get("name", sp) if sp else "?"
+
+
+def _active(obs: dict, foe: bool, slot: int) -> str:
+    if not foe:
+        k = int(obs["own_active_idx"][slot])
+        return _species(obs, k) if k >= 0 else "?"
+    k = [k for k in range(6, 12) if obs["present"][k] and obs["mon_x"][k, SLOT + slot] > 0.5]
+    return _species(obs, k[0]) if k else "an empty slot"
+
+
+def action(obs: dict, a: int, slot: int, hide: bool = True) -> str | None:
+    """One Pokémon's action; hide: do not name a switch-in the opponent has not seen."""
+    d = decode_action(int(a))
+    if d["kind"] == "pass":
+        return None
+    who = _active(obs, False, slot)
+    if d["kind"] == "switch":
+        k = d["team_index"]
+        to = _species(obs, k) if not hide or obs["mon_x"][k, REVEALED] > 0.5 else "a Pokémon in the back"
+        return f"{who} switches to {to}"
+    mv = B.move_name(int(obs["moves"][int(obs["own_active_idx"][slot]), d["move"]]))
+    out = f"{who} {D.move_entry(mv).get('name', mv) if mv else '?'}"
+    if d["gimmick"]:
+        out += {1: " (Mega)", 4: " (Tera)"}.get(d["gimmick"], "")
+    t = d["target"]
+    if t > 0:
+        out += f" on {_active(obs, True, t - 1)}"
+    elif t < 0 and -t - 1 != slot:
+        out += f" on its partner {_active(obs, False, -t - 1)}"
+    return out
+
+
+def pair(obs: dict, c, hide: bool = True) -> str:
+    return " + ".join(x for x in (action(obs, a, s, hide) for s, a in enumerate(c)) if x) or "nothing"
+
+
+@lru_cache(maxsize=1024)
+def _pct(p: float) -> str:
+    return "<1%" if p < 0.005 else f"{round(100 * p)}%"
+
+
+def _line(head: str, items: list[tuple[str, float]]) -> str:
+    out = head
+    for i, (text, p) in enumerate(items):
+        more = f"{' ' if i == 0 else '; '}{i + 1}) {_pct(p)} {text}"
+        if len(out) + len(more) > LIMIT:
+            break
+        out += more
+    return out
+
+
+def lines(turn: int, node, best: int, top: int = 3) -> list[str]:
+    """The chat lines for a searched decision (counted._Node, the candidate played)."""
+    obs, names = node.obs, [pair(node.obs, c) for c in node.cands]
+    before = [(names[i], float(node.prior[i])) for i in range(len(names))][:top]
+    order = np.argsort([-s for s in node.scores], kind="stable")[:top]
+    theirs = [(pair(node.opp_obs, c, hide=False), p) for c, p in node.opp][:top]
+    return [f"Turn {turn}, I played: {names[best]}"[:LIMIT],
+            _line("Before search (how likely):", before),
+            _line("After search (my score):", [(names[i], node.scores[i]) for i in order]),
+            _line("I expected you to:", theirs)]

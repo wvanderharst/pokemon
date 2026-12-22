@@ -141,7 +141,8 @@ def main(argv=None):
     ap.add_argument("--n", type=int, default=None, help="challenges to accept (default: no limit locally, 10 elsewhere)")
     ap.add_argument("--concurrent", type=int, default=1)
     ap.add_argument("--quiet", action="store_true",
-                    help="local: do not post the win chances (the bot's and yours) in the battle chat each turn")
+                    help="local: do not post the win chances (the bot's and yours) and, with --search, what it "
+                         "considered (after each turn) in the battle chat")
     ap.add_argument("--accept-ots", action=argparse.BooleanOptionalAction, default=None,
                     help="accept open team sheets (default: on for a local server)")
     ap.add_argument("--search", action="store_true",

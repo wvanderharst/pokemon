@@ -53,6 +53,7 @@ class NeuralPlayer(Player):
         self.search = search  # vgcbot.live_search.LiveSearch: search each turn (local server only)
         self.search_errors = 0
         self.search_from_view = False  # search a rebuild from the view, not the local server's input log
+        self._comments: dict[str, list[str]] = {}  # battle -> what it considered, to post after the turn
         self._sheets: dict[str, dict[str, str]] = {}
         self.batcher = batcher
         self.record = record
@@ -88,6 +89,7 @@ class NeuralPlayer(Player):
 
     async def _choose(self, battle: AbstractBattle) -> BattleOrder:
         assert isinstance(battle, DoubleBattle), "this bot plays doubles"
+        await self._comment(battle)
         obs = encode_battle(battle)
         a1, a2, logp, value = await self.batcher.act(obs)
         if not any(battle.force_switch):  # once per turn
@@ -96,6 +98,8 @@ class NeuralPlayer(Player):
                 found = await self._searched(battle)
                 if found is not None:
                     a1, a2 = found
+                    if self.say_win_chance:
+                        self._comments[battle.battle_tag] = list(self.search.comment)
         return self._locked_moves(battle, self.order_for(battle, obs, a1, a2, logp, value))
 
     # A choice the server refuses is not worth repeating: take its default at once.
@@ -128,6 +132,10 @@ class NeuralPlayer(Player):
         for m in split_messages:
             if len(m) > 3 and m[1] == "showteam":
                 self._sheets.setdefault(split_messages[0][0].lstrip(">"), {})[m[2]] = "|".join(m[3:])
+        if any(len(m) > 1 and m[1] in ("win", "tie") for m in split_messages):
+            battle = self._battles.get(split_messages[0][0].lstrip(">"))
+            if battle is not None:  # before the bot leaves the room
+                await self._comment(battle)
         return await super()._handle_battle_message(split_messages)
 
     def view_teams(self, battle: DoubleBattle) -> list[str] | None:
@@ -183,6 +191,14 @@ class NeuralPlayer(Player):
             self.search_errors += 1
             self.logger.warning("search failed: %s: %s", type(e).__name__, e)
             return None
+
+    async def _comment(self, battle: AbstractBattle) -> None:
+        """Post what the search considered in the turn just played (vgcbot.commentary)."""
+        for line in self._comments.pop(battle.battle_tag, []):
+            try:
+                await self.ps_client.send_message(f"/vgcbotsay {line}", room=battle.battle_tag)
+            except Exception:
+                pass
 
     async def _say(self, battle: AbstractBattle, value: float) -> None:
         """Both players' chances as the network sees them (they add up to 100%, ties aside)."""

@@ -141,6 +141,7 @@ class _Node:
     value: float = 0.0  # the best candidate's score
     prior: object = None  # the network's probabilities of the candidates
     table: object = None  # [candidates, opp]: the win probability of every pairing
+    opp_obs: object = None  # what the opponent sees in the copy
     mix: object = None  # Robust: our equilibrium mix over the candidates
 
 
@@ -330,7 +331,9 @@ class Counted:
             return
         k, o = (self.k, self.o) if level == 1 else (self.k2, self.o2)
         mine = expand(self.batcher, [n.obs for n in nodes], k)
-        theirs = expand(self.batcher, [encode_battle(n.m.feeders[1 - n.side].battle) for n in nodes], o, absolute=True)
+        for n in nodes:
+            n.opp_obs = encode_battle(n.m.feeders[1 - n.side].battle)
+        theirs = expand(self.batcher, [n.opp_obs for n in nodes], o, absolute=True)
         for i, n in enumerate(nodes):
             n.cands = cands[i] if cands is not None else mine[i][0]
             n.prior = mine[i][1] if cands is None else np.full(len(n.cands), 1.0 / max(len(n.cands), 1))
@@ -513,6 +516,7 @@ class CountedLookahead:
         self.decisions = self.changed = 0
         self.copies = 0
         self.log: list = []
+        self.last = None  # (the node, the candidate played) of the latest decision
 
     def _greedy(self, agent: Agent) -> Agent:
         if id(agent) not in self._models:
@@ -576,6 +580,7 @@ class CountedLookahead:
                 self.decisions += 1
                 self.changed += best != 0
                 self.log.append((n.obs, n.cands[0], n.cands[best]))
+                self.last = n, best
                 try:
                     m.planned[s] = _forced_message(Option("best", a1=n.cands[best][0], a2=n.cands[best][1]),
                                                    m.feeders[s].battle)

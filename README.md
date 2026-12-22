@@ -550,6 +550,10 @@ The network's own choice stays unless another scores 0.05 more, and options with
 the one chosen are mixed. `--reply prior` uses the network's guess of the reply instead. Not
 taken over: search at team preview, the opponent record and endgame rollouts.
 
+After each turn, `vgcbot.play --search` posts in the battle chat what it considered
+(`vgcbot/commentary.py`): its likeliest moves before the search, their scores after it, and
+the replies it expected. It waits until the turn is over, so it gives nothing away.
+
 Search when playing on Showdown (`vgcbot.play`) is not there yet: the bot has no engine
 copy of a Showdown battle to search on.
 
