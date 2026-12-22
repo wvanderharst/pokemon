@@ -23,6 +23,8 @@ import json
 import re
 import time
 
+from poke_env.data.normalize import to_id_str
+
 from .batcher import InferenceBatcher
 from .counted import CountedLookahead
 from .sim import ROLES, Game, SimStats, _Match, make_agent
@@ -127,6 +129,9 @@ class LiveSearch:
         if m.over or m.stats.fallbacks or f.pending is None or not same_view(f.battle, live):
             self.mismatched += 1
             return None
+        return self._search(m, t0)
+
+    def _search(self, m, t0: float) -> tuple[int, int] | None:
         look = CountedLookahead([self.agent], **self.opts)
         look(0, m)
         look.after()
@@ -137,3 +142,25 @@ class LiveSearch:
         _, first, best = look.log[-1]
         self.changed += tuple(best) != tuple(first)
         return int(best[0]), int(best[1])
+
+    def choose_view(self, teams: list[str], live) -> tuple[int, int] | None:
+        """As choose, from the battle rebuilt from the live view (vgcbot.view_rebuild):
+        `teams` [p1, p2] packed, ours exact and the opponent's open team sheet."""
+        from .view_rebuild import ViewRebuild, matches
+
+        t0 = time.perf_counter()
+        side = ROLES.index(live.player_role)
+        vr = ViewRebuild(teams, self.agent, self.opponent, side, seed=self.searched)
+        brought = None
+        req = getattr(live, "last_request", None) or {}
+        try:
+            brought = [vr.index(side, to_id_str(p["ident"].split(": ", 1)[1])) for p in req["side"]["pokemon"]]
+        except (KeyError, TypeError):
+            pass
+        m = vr.build(live._replay_data, brought)
+        vr.sync_view(m, live)
+        f = m.feeders[side]
+        if m.over or f.pending is None or not matches(f.battle, live):
+            self.mismatched += 1
+            return None
+        return self._search(m, t0)

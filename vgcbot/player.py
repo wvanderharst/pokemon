@@ -46,6 +46,8 @@ class NeuralPlayer(Player):
         super().__init__(**kwargs)
         self.search = search  # vgcbot.live_search.LiveSearch: search each turn (local server only)
         self.search_errors = 0
+        self.search_from_view = False  # search a rebuild from the view, not the local server's input log
+        self._sheets: dict[str, dict[str, str]] = {}
         self.batcher = batcher
         self.record = record
         self.say_win_chance = say_win_chance  # post the network's win probability in the battle chat
@@ -90,6 +92,35 @@ class NeuralPlayer(Player):
                     a1, a2 = found
         return self.order_for(battle, obs, a1, a2, logp, value)
 
+    # The battle as the search rebuilds it without the server's help (vgcbot.view_rebuild):
+    # the exact team sent, and the open team sheets the server shows.
+    @property
+    def next_team(self):
+        team = super().next_team
+        if team:
+            self._sent_teams = (getattr(self, "_sent_teams", []) + [team])[-8:]
+        return team
+
+    async def _handle_battle_message(self, split_messages):
+        for m in split_messages:
+            if len(m) > 3 and m[1] == "showteam":
+                self._sheets.setdefault(split_messages[0][0].lstrip(">"), {})[m[2]] = "|".join(m[3:])
+        return await super()._handle_battle_message(split_messages)
+
+    def view_teams(self, battle: DoubleBattle) -> list[str] | None:
+        """[p1, p2] packed teams for vgcbot.view_rebuild: ours as sent, the opponent's sheet."""
+        sheets = self._sheets.get(battle.battle_tag, {})
+        opp, mine = sheets.get(battle.opponent_role), sheets.get(battle.player_role)
+        if not opp or not mine:
+            return None
+        names = [x.split("|")[0] or x.split("|")[1] for x in mine.split("]")]
+        # the team sent for this battle: the last one sent whose Pokémon the sheet shows
+        own = next((t for t in reversed(getattr(self, "_sent_teams", []))
+                    if [x.split("|")[0] or x.split("|")[1] for x in t.split("]")] == names), None)
+        if own is None:
+            return None
+        return [own, opp] if battle.player_role == "p1" else [opp, own]
+
     async def _searched(self, battle: DoubleBattle) -> tuple[int, int] | None:
         """The counted search's pair of actions (vgcbot.live_search), or None. Asks the
         local server for the battle's input log first (/vgcbotinputlog)."""
@@ -97,6 +128,17 @@ class NeuralPlayer(Player):
         import os
         import tempfile
 
+        if self.search_from_view:
+            try:
+                teams = self.view_teams(battle)
+                if teams is None:
+                    return None
+                loop = asyncio.get_running_loop()
+                return await loop.run_in_executor(None, self.search.choose_view, teams, battle)
+            except Exception as e:
+                self.search_errors += 1
+                self.logger.warning("search failed: %s: %s", type(e).__name__, e)
+                return None
         path = os.path.join(tempfile.gettempdir(), f"vgcbot-{battle.battle_tag}-{battle.turn}.log")
         try:
             if os.path.exists(path):
