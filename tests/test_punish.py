@@ -30,7 +30,7 @@ def _play(rule, monkeypatch, fake=None):
     monkeypatch.setattr(punish, "rescore", spy)
     if fake:
         monkeypatch.setattr(punish, "scan", fake)
-    hook = counted.CountedLookahead([a], candidates=3, opponent_options=3, robust=counted.Robust(), punish=rule, seed=1)
+    hook = counted.CountedLookahead([a], candidates=3, opponent_options=3, robust=counted.Robust(other=0), punish=rule, seed=1)
     _, st = sim.play([sim.Game(a, sim.make_agent("neural", a.batcher))] * 2, sim.usable_teams(load_pool("data/teams_tournament.packed")[:60]),
                      concurrency=2, seed=3, hook=hook)
     assert st.errors == 0 and nodes
@@ -123,6 +123,17 @@ def test_only_the_networks_own_choice_may_hit_the_partner():
     cands, p = punish.spare_partner(obs, [foe, hit, help_, hit2, puff], [0.4, 0.3, 0.1, 0.1, 0.1], 3)
     assert cands == [foe, help_, puff] and p.sum() == pytest.approx(1) and p[0] == pytest.approx(4 / 6)
     assert punish.spare_partner(obs, [hit, foe], [0.6, 0.4], 6)[0] == [hit, foe]
+
+
+def test_every_pokemon_gets_an_alternative():
+    c = [(9, x) for x in range(20, 28)] + [(1, 20), (2, 21), (3, 20)]
+    keep = [c[i] for i in punish.varied(c, list(range(len(c))), 6, 2)]
+    assert keep == c[:6] + [(1, 20), (2, 21)]
+    c = [(9, 20), (9, 21), (9, 22), (9, 23), (1, 20), (2, 20), (3, 20)]
+    keep = [c[i] for i in punish.varied(c, list(range(len(c))), 6, 2)]
+    assert keep == c[:6]  # both have two already
+    c = [(9, x) for x in range(20, 30)]
+    assert punish.varied(c, list(range(10)), 6, 2) == list(range(6))  # it has nothing else
 
 
 def test_off_by_default():

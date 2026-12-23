@@ -44,11 +44,28 @@ def hits_partner(obs: dict, a: int, slot: int) -> bool:
     return d["target"] == -(2 - slot) and mon >= 0 and _damaging(int(obs["moves"][mon, d["move"]]))
 
 
-def spare_partner(obs: dict, cands: list, prior, k: int):
+def varied(cands: list, ok: list[int], k: int, other: int) -> list[int]:
+    """The first k of `ok`, and after them the likeliest pairs it takes to have `other` (where
+    there are any) in which a Pokémon does something else than in the first: with the likeliest
+    pairs alone, an action the network is sure of (Protect against Fake Out) is in all of them
+    and never questioned."""
+    keep = ok[:k]
+    for s in (0, 1):
+        top = cands[ok[0]][s]
+        for i in ok[k:]:
+            if sum(cands[j][s] != top for j in keep) >= other:
+                break
+            if cands[i][s] != top and i not in keep:
+                keep.append(i)
+    return keep
+
+
+def spare_partner(obs: dict, cands: list, prior, k: int, other: int = 0):
     """The first k candidates without attacks on our own partner, but always the network's own
     choice; and their priors. In a nearly won position every option scores the same, and the
-    search would play one now and then."""
-    keep = [i for i, c in enumerate(cands) if i == 0 or not any(hits_partner(obs, a, s) for s, a in enumerate(c))][:k]
+    search would play one now and then. other: see `varied`."""
+    ok = [i for i, c in enumerate(cands) if i == 0 or not any(hits_partner(obs, a, s) for s, a in enumerate(c))]
+    keep = varied(cands, ok, k, other)
     p = np.asarray(prior)[keep]
     return [cands[i] for i in keep], p / p.sum()
 

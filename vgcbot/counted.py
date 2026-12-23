@@ -93,6 +93,7 @@ class Robust:
     window: float = 0.02  # play a mix of the options scoring within this of the best; 0: always the best
     likely: float = 0.01  # mix in only options the network itself gives this chance
     iterations: int = 1000
+    other: int = 2  # of our candidates, add some until this many are ones where a Pokémon does not do what the network likes best
 
     def __post_init__(self):
         if self.reply not in ("regret", "prior"):
@@ -398,11 +399,11 @@ class Counted:
             return
         k, o = (self.k, self.o) if level == 1 else (self.k2, self.o2)
         spare = self.robust is not None and level == 1
-        mine = expand(self.batcher, [n.obs for n in nodes], 3 * k if spare else k)
+        mine = expand(self.batcher, [n.obs for n in nodes], 128 if spare else k)
         if spare:
             from .punish import spare_partner
 
-            mine = [(*spare_partner(n.obs, c, p, k), v) for n, (c, p, v) in zip(nodes, mine)]
+            mine = [(*spare_partner(n.obs, c, p, k, self.robust.other), v) for n, (c, p, v) in zip(nodes, mine)]
         for n in nodes:
             if n.raw is None:
                 n.opp_obs = encode_battle(n.m.feeders[1 - n.side].battle)
