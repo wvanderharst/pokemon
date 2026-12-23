@@ -270,3 +270,25 @@ def test_smolgen_starts_as_the_same_network_and_learns(tmp_path):
     assert torch.allclose(h2[:, seen], h3[:, seen], atol=1e-5)
     save_checkpoint(tmp_path / "m.pt", model)
     assert torch.equal(load_checkpoint(tmp_path / "m.pt")[0].eval().encode(obs)[0], h2)
+
+
+def test_upgrade_training_with_smolgen_keeps_every_moment():
+    """form_net stands between the old parameters and the smolgen module: each moment has to
+    stay with its own parameter."""
+    from vgcbot.model import ModelConfig, build_model, resume_smolgen, upgrade_training
+
+    model = build_model(ModelConfig(d_model=32, n_layers=1, n_heads=2, d_ff=64, smolgen=16))
+    names = [k for k, _ in model.named_parameters()]
+    old = [k for k in names if not k.startswith("form_net.")]
+    params = dict(model.named_parameters())
+    sd = {k: v for k, v in model.state_dict().items() if not k.startswith("form_net.")}
+    saved = {"state": {i: {"step": torch.tensor(1.0), "exp_avg": torch.full_like(params[k], float(i)),
+                           "exp_avg_sq": torch.full_like(params[k], float(i))} for i, k in enumerate(old)},
+             "param_groups": [{"lr": 1e-4, "params": list(range(len(old)))}]}
+    w, m = resume_smolgen(*upgrade_training(sd, saved, model), model)
+    model.load_state_dict(w)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    opt.load_state_dict({**opt.state_dict(), "state": m["state"], "param_groups": [{**opt.state_dict()["param_groups"][0], **m["param_groups"][0]}]})
+    for i, k in enumerate(old):
+        assert (opt.state[params[k]]["exp_avg"] == float(i)).all(), k
+    assert not any(opt.state.get(params[k]) for k in names if k.startswith("form_net."))

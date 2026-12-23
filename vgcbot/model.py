@@ -545,12 +545,14 @@ def upgrade_training(sd: dict, opt_sd: dict, model: VGCTransformer) -> tuple[dic
              "dmg_f": sd["move_net.0.weight"].shape[1] - cfg.d_move - MOVE_F}
     names = [k for k, _ in model.named_parameters() if not k.startswith("smolgen") or k in sd]
     old = [k for k in names if k not in new]
-    assert names[: len(old)] == old, "new parameters come last"
+    assert len(opt_sd["param_groups"][0]["params"]) == len(old), "the optimizer's parameters are the network's"
     state = {i: dict(st) for i, st in opt_sd["state"].items()}
     for key in ("exp_avg", "exp_avg_sq"):
         got = upgrade_state_dict({old[i]: st[key] for i, st in state.items()}, cfg, feats)
         for i in state:
             state[i][key] = got[old[i]]
+    at = {k: i for i, k in enumerate(names)}  # form_net stands before the smolgen module
+    state = {at[old[i]]: st for i, st in state.items()}
     group = {**opt_sd["param_groups"][0], "params": list(range(len(names)))}
     return with_forms(upgrade_state_dict(sd, cfg, feats), model), {"state": state, "param_groups": [group]}
 
