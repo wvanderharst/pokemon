@@ -250,6 +250,7 @@ struct Node {
     seeds: Vec<u64>,
     uncertain: usize,
     min_weight: f64,
+    average: bool, // without counting: average damage and no luck, instead of the seed's dice
 }
 
 impl Node {
@@ -345,7 +346,7 @@ impl Pairing {
     fn go(&mut self, nodes: &[Node], t: &VgcTables) {
         let n = &nodes[self.node];
         if self.jobs.is_empty() {
-            let fate = n.view.is_some().then_some([[0; 6]; 2]);
+            let fate = (n.view.is_some() || n.average).then_some([[0; 6]; 2]);
             let j = Job::new(n, &n.ours[self.ours], &n.theirs[self.theirs], n.seed(self.ours, self.theirs), fate);
             self.jobs.push((1.0, j));
             self.copies += 1;
@@ -472,8 +473,9 @@ impl VgcSearch {
 
     /// A position where `side` (0, 1) chooses among `ours` (choice strings) and the
     /// opponent among `theirs`. seeds: one, or one per pairing [ours x theirs]. count:
-    /// play the outcomes the knockout chances ask for, instead of each pairing once.
-    #[pyo3(signature = (battle, belief1, belief2, side, ours, theirs, seeds, *, count = true, uncertain = 2, min_weight = 0.02))]
+    /// play the outcomes the knockout chances ask for, instead of each pairing once
+    /// (average: with average damage, every move hitting and no luck).
+    #[pyo3(signature = (battle, belief1, belief2, side, ours, theirs, seeds, *, count = true, uncertain = 2, min_weight = 0.02, average = false))]
     #[allow(clippy::too_many_arguments)]
     fn add(
         &mut self,
@@ -487,6 +489,7 @@ impl VgcSearch {
         count: bool,
         uncertain: usize,
         min_weight: f64,
+        average: bool,
     ) -> PyResult<usize> {
         if side > 1 || seeds.is_empty() || ours.is_empty() || theirs.is_empty() || self.started {
             return Err(PyValueError::new_err("side 0 or 1, options for both, a seed, and before the first step"));
@@ -502,7 +505,7 @@ impl VgcSearch {
         self.tera = belief[side].tera();
         let view = count.then(|| shown.observe(&game, SIDES[side], t));
         let read = game.battle.events().len();
-        let node = Node { k: Known { game, shown, belief, read: [read; 2] }, side, view, ours, theirs, seeds, uncertain, min_weight };
+        let node = Node { k: Known { game, shown, belief, read: [read; 2] }, side, view, ours, theirs, seeds, uncertain, min_weight, average };
         let i = self.nodes.len();
         for c in 0..node.ours.len() {
             for o in 0..node.theirs.len() {

@@ -84,6 +84,10 @@ def make_bot(args, batcher: InferenceBatcher) -> NeuralPlayer:
 
                 opts = dict(candidates=6, opponent_options=6,
                             robust=Robust(reply="prior" if args.search_style == "robust-prior" else "regret"))
+            if args.search_punish:
+                from .counted import Punish
+
+                opts["punish"] = Punish(seconds=args.search_punish)
             if args.search_preview:
                 opts["preview"] = {}  # vgcbot.preview_search's defaults
             search = LiveSearch(batcher.model, depth=args.search_depth, **opts)
@@ -153,6 +157,9 @@ def main(argv=None):
     ap.add_argument("--search-style", choices=["average", "robust", "robust-prior"], default="average",
                     help="with --search: score a move by its average against the likely replies, or also by its worst "
                          "plausible one (counted.Robust), with the reply mix solved (robust) or guessed (robust-prior)")
+    ap.add_argument("--search-punish", type=float, default=0, metavar="SECONDS",
+                    help="with --search-style robust: also try every legal reply to its best moves, for at most about "
+                         "this long a turn, and avoid moves that a reply it did not expect punishes (vgcbot.punish)")
     ap.add_argument("--search-preview", action="store_true",
                     help="with --search: also search which four to bring and lead with (vgcbot.preview_search)")
     ap.add_argument("--belief-model", default=None, help="with --search: a belief model (vgcbot.belief_model) for its guesses")

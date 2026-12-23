@@ -72,9 +72,12 @@ def test_same_tables(teams, monkeypatch):
     assert len(r["turn"]) == 16 and len(r["preview"]) == 4
     outcomes = 0
     for (x, cx), (y, cy) in r["turn"]:
-        assert x.cands == y.cands and [c for c, _ in x.opp] == [c for c, _ in y.opp]
-        assert np.allclose(x.table, y.table, atol=1e-4)
-        assert np.allclose(x.scores, y.scores, atol=1e-4)
+        # an untrained network has ties, and rounding decides their order
+        theirs = [c for c, _ in x.opp], [c for c, _ in y.opp]
+        assert sorted(x.cands) == sorted(y.cands) and sorted(theirs[0]) == sorted(theirs[1])
+        row, col = [y.cands.index(a) for a in x.cands], [theirs[1].index(a) for a in theirs[0]]
+        assert np.allclose(x.table, y.table[np.ix_(row, col)], atol=1e-4)
+        assert np.allclose(x.scores, np.array(y.scores)[row], atol=1e-4)
         assert cx == cy
         outcomes += cx - x.table.size
     assert outcomes > 20  # knockout chances asked for copies of their own

@@ -99,6 +99,18 @@ class Robust:
             raise ValueError(f"reply is regret or prior, not {self.reply!r}")
 
 
+@dataclass(frozen=True)
+class Punish:
+    """How to look for replies that punish our candidates (vgcbot.punish)."""
+    weight: float = 0.5  # the share of a drop taken off a candidate's score
+    top: int = 3  # replies per candidate that are checked again
+    candidates: int = 4  # how many of ours to look at: the network's own choice, then the best scores
+    guesses: int = 2  # new guesses of what is hidden for that check
+    drop: float = 0.1  # ignore drops in win chance below this: mostly noise
+    trust: float = 0.7  # the real drop per drop found
+    seconds: float | None = None  # start no new candidate after this long
+
+
 def regret_matching(p, iterations: int = 1000) -> tuple[np.ndarray, np.ndarray]:
     """Solves zero-sum matrix games: p [..., rows, columns] is what the row player wins.
     Regret matching+ (Tammelin 2014), both sides at once, linear averaging.
@@ -178,6 +190,7 @@ class _Node:
     opp_obs: object = None  # what the opponent sees in the copy
     raw: tuple | None = None  # in Rust: both sides' observations (ours, theirs) with what a choice needs
     mix: object = None  # Robust: our equilibrium mix over the candidates
+    danger: object = None  # Punish: per candidate, (a reply the network does not expect, what it costs us) or None
 
 
 def _resolve(jobs: list[_Job], batcher: InferenceBatcher) -> None:
@@ -347,8 +360,10 @@ class Counted:
 
     def __init__(self, batcher: InferenceBatcher, *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, uncertain: int = 2, min_weight: float = 0.02,
-                 seed: int = 0, robust: Robust | None = None, rust: bool | None = None, threads: int | None = None):
+                 seed: int = 0, robust: Robust | None = None, rust: bool | None = None, threads: int | None = None,
+                 punish: Punish | None = None):
         self.batcher = batcher
+        self.punish = punish  # with robust, in Rust: look for replies the network does not think of
         self.rust = available() if rust is None else rust
         self.threads = threads  # in Rust; None: as many as torch uses
         self.robust = robust  # on the first turn searched
@@ -424,6 +439,11 @@ class Counted:
                     for r, a, b in zip(rows, u, x):
                         n.scores[r], n.mix[r] = float(a), b
             n.value = max(n.scores) if n.scores else 0.0
+        if self.punish is not None and self.robust and self.rust and level == 1:
+            from .punish import rescore
+
+            for n in nodes:
+                rescore(self, n, self.punish)
 
     def _play_rust(self, nodes: list[_Node], level: int) -> list[tuple]:
         """_play in Rust."""
@@ -581,7 +601,7 @@ class CountedLookahead:
     def __init__(self, agents: list[Agent], *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, min_weight: float = 0.02, margin: float = 0.0,
                  seed: int = 0, mix: tuple[float, float] | None = None, robust: Robust | None = None, preview: dict | None = None, turns: bool = True,
-                 rust: bool | None = None, threads: int | None = None, **_):
+                 rust: bool | None = None, threads: int | None = None, punish: Punish | None = None, **_):
         """preview: also search at team preview (vgcbot.preview_search.PreviewSearch's options);
         turns: search the turns; rust: in Rust (None: where pikapro has it), on `threads`."""
         self.fast = available() if rust is None else rust  # sim.play: no poke-env battles needed
@@ -589,7 +609,7 @@ class CountedLookahead:
         self.mix = mix  # (alpha, beta): play vgcbot.search.search_policy's mix
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth,
                          candidates2=candidates2, opponent_options2=opponent_options2,
-                         min_weight=min_weight, robust=robust, rust=self.fast, threads=threads)
+                         min_weight=min_weight, robust=robust, rust=self.fast, threads=threads, punish=punish)
         self.threads = threads
         self.robust = robust
         self.margin = margin

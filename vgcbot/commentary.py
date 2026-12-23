@@ -105,4 +105,16 @@ def lines(turn: int, node, best: int, top: int = 3) -> list[str]:
     return [f"Turn {turn}, I played: {names[best]}"[:LIMIT],
             _line("Before search (how likely):", before),
             _line("After search (my score):", [(names[i], node.scores[i]) for i in order]),
-            _line("I expected you to:", theirs)]
+            _line("I expected you to:", theirs)] + _danger(node, best, names)
+
+
+def _danger(node, best: int, names: list[str]) -> list[str]:
+    """What could punish our move (vgcbot.punish), and the move we left for that reason."""
+    if getattr(node, "danger", None) is None:
+        return []
+    say = lambda d: f"{pair(node.opp_obs, d[0], hide=False)} (costs me about {_pct(d[1])})"  # noqa: E731
+    out = [f"A surprise that would punish me: {say(node.danger[best])}" if node.danger[best]
+           else "I found no surprise that would punish my move."]
+    if best != 0 and node.danger[0]:
+        out.append(f"I liked {names[0]}, but it is punished by {say(node.danger[0])}")
+    return [x[:LIMIT] for x in out]

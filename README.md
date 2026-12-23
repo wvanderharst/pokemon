@@ -563,6 +563,14 @@ from 1.42 s to 0.24 s on one CPU core and takes 0.12 s on four; 85% of that is n
 The Python search stays as the reference: `tests/test_rust_search.py` holds the two to the same
 options, copies and win chances. `VGC_PY_SEARCH=1` switches back to it.
 
+`--search-punish 14` (off by default, only in play) looks for moves the network likes but a
+reply it does not expect punishes (`vgcbot/punish.py`). For each of the four best moves it lets
+the opponent know the move and tries every legal reply, one copy each with average damage.
+Replies that cost at least 0.1 of win chance are checked again with two new guesses of the
+hidden stats; half of what is left comes off the move's score. The number is the time in seconds
+after which it starts on no further move. Flagged replies played out to the end with real dice:
+drops of 0.2 or more were real in 10 of 10 cases, those of 0.05 to 0.1 often not.
+
 After each turn, `vgcbot.play --search` posts in the battle chat what it considered
 (`vgcbot/commentary.py`): its likeliest moves before the search, their scores after it, and
 the replies it expected. It waits until the turn is over, so it gives nothing away.
