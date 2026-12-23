@@ -8,8 +8,11 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 import time
 import traceback
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -26,9 +29,36 @@ def team_info(packed: str) -> dict:
     mons = []
     for m in packed.split("]"):
         f = m.split("|")
-        mons.append({"name": f[1] or f[0], "item": f[2], "ability": f[3], "moves": f[4].split(","),
-                     "mega": to_id(f[2]) in stones})
+        mons.append({"name": f[1] or f[0], "item": f[2], "ability": f[3], "moves": f[4].split(","), "mega": to_id(f[2]) in stones})
     return {"packed": packed, "mons": mons}
+
+
+# a link to a paste -> its plain text; only these two sites are ever fetched
+PASTES = ((re.compile(r"(?:https?://)?(?:www\.)?pokepast\.es/([0-9a-f]{8,32})(?:/(?:raw|json)?)?/?", re.I), "https://pokepast.es/{}/raw"),
+          (re.compile(r"(?:https?://)?(?:www\.)?pastebin\.com/(?:raw/)?([0-9a-z]{6,12})/?", re.I), "https://pastebin.com/raw/{}"))
+
+
+def fetch(url: str) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read(MAX_BODY).decode("utf-8", "replace")
+
+
+def team_text(text: str) -> str:
+    """The team in the box: as pasted, or behind a PokePaste or Pastebin link."""
+    text = text.strip()
+    for link, raw in PASTES:
+        if m := link.fullmatch(text):
+            try:
+                return fetch(raw.format(m[1])).replace("\r", "")
+            except urllib.error.HTTPError as e:
+                raise BoardError("There is no paste at this link." if e.code == 404
+                                 else f"The site refused this link ({e.code}). Copy the team's text instead.") from e
+            except OSError as e:
+                raise BoardError("I can't reach that site right now. Copy the team's text instead.") from e
+    if re.match(r"(https?://|www\.)\S+$", text):
+        raise BoardError("I can only open links to pokepast.es and pastebin.com. Copy the team's text instead.")
+    return text
 
 
 def handler(analyst: Analyst, pool: list[str], port: int):
@@ -79,7 +109,11 @@ def handler(analyst: Analyst, pool: list[str], port: int):
                 if not isinstance(d, dict):
                     raise BoardError("I can't read this request.")
                 if self.path == "/api/team":
-                    self._json(200, team_info(pack(str(d.get("text") or ""))))
+                    text = team_text(str(d.get("text") or ""))
+                    out = team_info(pack(text))
+                    if re.search(r"EVs:.*\b(3[3-9]|[4-9]\d|\d{3})\b", text):
+                        out["note"] = "This team was written with old EVs; I turned them into Champions stat points (252 is 32)."
+                    self._json(200, out)
                 elif self.path == "/api/analyse":
                     t = time.perf_counter()
                     out = analyst.analyse(d)

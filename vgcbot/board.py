@@ -166,10 +166,33 @@ def pack(team: str) -> str:
         raise BoardError("There is no team here.")
     try:
         out = team if "|" in team and "\n" not in team else ConstantTeambuilder(team).yield_team()
-        pikapro.Battle(FORMAT, [out, out], seed=0)
+        if "champions" in FORMAT:
+            out = stat_points(out)
+        b = pikapro.Battle(FORMAT, [out, out], seed=0)
     except Exception as e:
         raise BoardError(f"This team can't be played: {e}") from e
-    return out
+    # names as they are written ("Choice Scarf"), not as an export packs ("choicescarf"), and no nicknames
+    mons = [m.split("|") for m in out.split("]")]
+    for q in b.state().sides[0].team:
+        f = mons[q.id]
+        f[0], f[1], f[2] = str(q.species), "", str(q.item) if q.item is not None else ""
+        f[4] = ",".join(str(getattr(v, "move", getattr(v, "id", v))) for v in q.moves)
+    return "]".join("|".join(f) for f in mons)
+
+
+def old_evs(team: str) -> bool:
+    """Whether a packed team is written with EVs (up to 252), not Champions' stat points (up to 32)."""
+    return any(int(x or 0) > 32 for m in team.split("]") for x in m.split("|")[6].split(","))
+
+
+def stat_points(team: str) -> str:
+    """A packed team as Champions counts: EVs as stat points (252 is 32, 4 is 1), and no IVs."""
+    old, mons = old_evs(team), [m.split("|") for m in team.split("]")]
+    for f in mons:
+        if old:
+            f[6] = ",".join(str((int(x or 0) + 4) // 8 or "") for x in f[6].split(","))
+        f[8] = ""
+    return "]".join("|".join(f) for f in mons)
 
 
 def species(team: str) -> list[str]:

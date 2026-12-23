@@ -441,7 +441,7 @@ changed 2 of 4,178 decisions.
 
     python -m vgcbot.board --ckpt checkpoints/base.pt     # then open http://localhost:8100
 
-As in chess: fill in both teams (paste them, or take a random tournament team), who is on
+As in chess: fill in both teams (paste them or a pokepast.es or pastebin.com link, or take a random tournament team), who is on
 the field and on the bench, HP, status, stat stages, used items, Mega Evolution, each
 Pokémon's last move, weather, terrain, Trick Room, Tailwind and screens. It shows the move
 to play, the mix that keeps you from being read, your win chance against an opponent who

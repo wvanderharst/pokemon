@@ -196,3 +196,40 @@ def test_page_and_advice(analyst):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_links_to_pastes(monkeypatch):
+    from vgcbot import board_server as srv
+
+    asked = []
+    monkeypatch.setattr(srv, "fetch", lambda url: asked.append(url) or "a team\r\n")
+    for link in ("https://pokepast.es/0123456789abcdef", "pokepast.es/0123456789abcdef/raw", "https://pastebin.com/AbCd1234",
+                 "https://pastebin.com/raw/AbCd1234 "):
+        assert srv.team_text(link) == "a team\n"
+    assert asked == ["https://pokepast.es/0123456789abcdef/raw"] * 2 + ["https://pastebin.com/raw/AbCd1234"] * 2
+    for link in ("https://example.com/AbCd1234", "http://localhost:8000/x", "https://pastebin.com.evil.example/AbCd1234"):
+        with pytest.raises(BoardError, match="only open links"):
+            srv.team_text(link)
+    assert srv.team_text(US) == US and len(asked) == 4
+
+
+def test_a_pasted_export():
+    from vgcbot.board_server import team_info
+
+    out = []
+    for m in US.split("]"):
+        f = m.split("|")
+        out.append(f"Nick ({f[0]}) (M) @ {f[2]}\nAbility: {f[3]}\nLevel: 50\n{f[5]} Nature\n" + "\n".join(f"- {x}" for x in f[4].split(",")))
+    got = team_info(board.pack("\n\n".join(out)))["mons"]
+    want = team_info(US)["mons"]
+    assert [(m["name"], m["item"], m["moves"], m["mega"]) for m in got] == [(m["name"], m["item"], m["moves"], m["mega"]) for m in want]
+
+
+def test_old_evs_become_stat_points():
+    first = US.split("]")[0].split("|")
+    first[6], first[8] = "4,252,,,,252", ",0,,,,"
+    team = "]".join(["|".join(first), *US.split("]")[1:]])
+    assert board.old_evs(team) and not board.old_evs(US)
+    f = board.pack(team).split("]")[0].split("|")
+    assert (f[6], f[8]) == ("1,32,,,,32", "")
+    assert board.pack(US) == US
