@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
+import socket
+import secrets
+import ipaddress
 import random
 import re
 import time
@@ -78,10 +82,38 @@ def team_text(text: str) -> str:
     return text
 
 
-def handler(analyst: Analyst, pool: list[str], port: int):
-    hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+def home_address() -> str | None:
+    """This computer's address on the home network (nothing is sent), or None."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(("192.0.2.1", 9))
+            ip = ipaddress.ip_address(s.getsockname()[0])
+        except OSError:
+            return None
+    return str(ip) if ip.is_private and not ip.is_loopback and not ip.is_link_local else None
+
+
+def home_code(path: Path) -> str:
+    """The code in the link for other devices, made once and kept in `path`."""
+    if path.exists() and len(code := path.read_text().strip()) >= 16:
+        return code
+    code = secrets.token_urlsafe(12)
+    path.write_text(code)
+    return code
+
+
+def handler(analyst: Analyst, pool: list[str], port: int, home: str | None = None, code: str = ""):
+    """home: the address other devices use; they need `code`, which the link http://home:port/code gives them."""
+    if home and not code:
+        raise ValueError("other devices need a code")
+    hosts = {f"{home}:{port}"} if home else {f"localhost:{port}", f"127.0.0.1:{port}"}
+
+    def same(given: str) -> bool:
+        return secrets.compare_digest(given.encode("utf-8", "replace"), code.encode())
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30  # a connection that says nothing is dropped
+
         def log_message(self, *_):
             pass
 
@@ -97,12 +129,24 @@ def handler(analyst: Analyst, pool: list[str], port: int):
             self._send(code, json.dumps(d).encode(), "application/json")
 
         def _ours(self) -> bool:  # not another website talking to this port through the browser
-            if self.headers.get("Host") in hosts:
-                return True
-            self._json(403, {"error": "Open this page as localhost."})
-            return False
+            if self.headers.get("Host") not in hosts:
+                self._json(403, {"error": "Open this page as localhost."})
+                return False
+            if home:
+                given = [x.strip()[6:] for x in (self.headers.get("Cookie") or "").split(";") if x.strip().startswith("board=")]
+                if not any(same(x) for x in given):
+                    self._json(403, {"error": "Open the board with its full link, including the code at the end."})
+                    return False
+            return True
 
         def do_GET(self):
+            if home and self.headers.get("Host") in hosts and same(self.path.strip("/")):
+                self.send_response(303)
+                self.send_header("Location", "/")
+                self.send_header("Set-Cookie", f"board={code}; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             if not self._ours():
                 return
             if self.path == "/":
@@ -152,8 +196,8 @@ def handler(analyst: Analyst, pool: list[str], port: int):
     return Handler
 
 
-def serve(analyst: Analyst, pool: list[str], port: int) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer(("127.0.0.1", port), handler(analyst, pool, port))
+def serve(analyst: Analyst, pool: list[str], port: int, home: str | None = None, code: str = "") -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((home or "127.0.0.1", port), handler(analyst, pool, port, home, code))
 
 
 def main(argv=None) -> None:
@@ -166,11 +210,22 @@ def main(argv=None) -> None:
     ap.add_argument("--port", type=int, default=8100)
     ap.add_argument("--teams", default=str(ROOT / "data" / "teams_tournament.packed"), help="the teams the page can fill in")
     ap.add_argument("--device", default="auto")
+    ap.add_argument("--home", action="store_true", help="also open it to your home network, for your phone; the link has a secret code")
+    ap.add_argument("--code-file", default=str(ROOT / "board.code"), help="where that code is kept")
     args = ap.parse_args(argv)
     model, _ = load_checkpoint(args.ckpt, pick_device(args.device))
     model.eval()
-    server = serve(Analyst(model), load_pool(args.teams), args.port)
+    analyst, pool = Analyst(model), load_pool(args.teams)
+    server = serve(analyst, pool, args.port)
     print(f"The analysis board is at http://localhost:{args.port}  (Ctrl+C stops it)", flush=True)
+    if args.home:
+        ip = home_address()
+        if ip is None:
+            print("I found no home network, so other devices can't open it.", flush=True)
+        else:
+            code = home_code(Path(args.code_file))
+            threading.Thread(target=serve(analyst, pool, args.port, ip, code).serve_forever, daemon=True).start()
+            print(f"On your phone, on the same Wi-Fi: http://{ip}:{args.port}/{code}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

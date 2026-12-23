@@ -296,3 +296,37 @@ def test_whole_battles_play_out(analyst):
         analyst.options({"pos": "nothing"})
     with pytest.raises(BoardError, match="over"):
         analyst.play({"pos": p["pos"], "choices": [[0, 0], [0, 0]]})
+
+
+def test_other_devices_need_the_code(analyst, tmp_path):
+    import http.client
+    import threading
+
+    from vgcbot.board_server import handler, home_code, serve
+
+    code = home_code(tmp_path / "code")
+    assert len(code) >= 16 and home_code(tmp_path / "code") == code
+    with pytest.raises(ValueError):
+        handler(analyst, [US], 1, "127.0.0.1")
+    srv = serve(analyst, [US], 0, "127.0.0.1", code)
+    port = srv.server_address[1]
+    srv.RequestHandlerClass = handler(analyst, [US], port, "127.0.0.1", code)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def ask(path, method="GET", **headers):
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        c.request(method, path, body="{}" if method == "POST" else None, headers={"Content-Type": "application/json", **headers})
+        r = c.getresponse()
+        r.read()
+        return r
+
+    try:
+        for path, method in (("/", "GET"), ("/wrong", "GET"), ("/api/sample", "GET"), ("/api/options", "POST")):
+            assert ask(path, method).status == 403
+            assert ask(path, method, Cookie="board=wrong").status == 403
+        assert ask("/" + code, Host="evil.example").status == 403
+        r = ask("/" + code)
+        cookie = r.getheader("Set-Cookie").split(";")[0]
+        assert r.status == 303 and ask("/", Cookie=cookie).status == 200 and ask("/api/sample", Cookie="a=b; " + cookie).status == 200
+    finally:
+        srv.shutdown()

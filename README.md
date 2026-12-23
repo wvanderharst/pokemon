@@ -454,6 +454,9 @@ move of either side, play on, or go a step back and try something else. Played-o
 positions are the engine's own, so they do count hazards and Substitute; changing the
 board by hand starts again from what the board shows.
 
+**On your phone:** add `--home` and open the printed link on a phone on the same Wi-Fi. The link
+has a secret code, kept in `board.code`; delete that file and restart for a new one.
+
 `vgcbot/board.py` plays a short quiet history that ends in the position, because the
 network reads the log of a battle. On positions from real games the board shows the network
 the same Pokémon, items and possible moves (`tests/test_board.py`). Not on the board: hazards, a
