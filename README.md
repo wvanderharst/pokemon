@@ -437,6 +437,23 @@ Both have had 150 PPO iterations, win about 72% against the heuristic and are ev
 against each other. `base.pt` is stored in float16 (`python -m vgcbot.export`), which
 changed 2 of 4,178 decisions.
 
+### The analysis board: put in a position, see the best move
+
+    python -m vgcbot.board --ckpt checkpoints/base.pt     # then open http://localhost:8100
+
+As in chess: fill in both teams (paste them, or take a random tournament team), who is on
+the field and on the bench, HP, status, stat stages, used items, Mega Evolution, each
+Pokémon's last move, weather, terrain, Trick Room, Tailwind and screens. It shows the move
+to play, the mix that keeps you from being read, your win chance against an opponent who
+knows it, and the answers to fear. With nobody on the field it says which four to bring.
+
+`vgcbot/board.py` plays a short quiet history that ends in the position, because the
+network reads the log of a battle. On positions from real games the board shows the network
+the same Pokémon, items and possible moves (`tests/test_board.py`). Not on the board: hazards, a
+move being charged, Encore, Substitute, Perish Song's count, moves before the last turn,
+and a Mega Evolved Pokémon that has just come back in. It is for studying, not for use
+during a game against someone else.
+
 ### On a phone, free: GitHub Codespaces
 
 A codespace is a computer at GitHub that you open in the browser, a phone's included.

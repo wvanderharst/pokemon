@@ -1,0 +1,443 @@
+"""An analysis board, as in chess: put in a position, see the best move.
+
+    python -m vgcbot.board            # then open http://localhost:8100
+
+A position is a dict (`Board.from_dict`): both teams, for each side its active
+Pokémon and bench, HP, status, stat stages, used items and Mega Evolutions, the
+field and the turn. `build` makes a pikapro battle of it, `analyse` searches it
+with vgcbot.secure and says what to play, or at team preview what to bring.
+
+The network has only ever seen battles that were played, and reads the log (who
+has been on the field, since when Trick Room is up). So the board is not written
+into a fresh battle: a short quiet history is played that ends in it. Pokémon
+that fainted or were seen on the bench come in first and leave as they left, a
+condition with 3 of its 5 turns left started 2 turns ago, nobody's moves do
+anything (pikapro's fate), and at the end everything is set to what the board says.
+
+What it leaves out: moves used before the last turn, hazards, and effects on one
+Pokémon such as Encore, Substitute or Perish Song's count.
+
+For studying positions. Not for use during a game against someone else.
+"""
+
+from __future__ import annotations
+
+import itertools
+import json
+import random
+import threading
+from dataclasses import dataclass, field
+
+from .sim import FORMAT, ROLES, Game, SimStats, _Match, make_agent
+from .view_rebuild import BOOSTS, STATUSES, _max_hp
+
+LASTS = {"weather": 5, "terrain": 5, "trickroom": 5, "tailwind": 4, "reflect": 5, "lightscreen": 5, "auroraveil": 5}
+LONGER = {"weather": 8, "terrain": 8, "reflect": 8, "lightscreen": 8, "auroraveil": 8}  # with the item for it
+SIDE = ("tailwind", "reflect", "lightscreen", "auroraveil")
+WEATHERS = ("sun", "rain", "sand", "snow")
+TERRAINS = ("electric", "grassy", "misty", "psychic")
+
+
+class BoardError(ValueError):
+    """A position that cannot be, in words for the person who put it in."""
+
+
+@dataclass
+class Mon:
+    hp: float = 100.0  # percent; 0: fainted
+    status: str = ""
+    boosts: dict = field(default_factory=dict)
+    item: bool = True  # it still has its item
+    mega: bool = False
+    seen: bool = False  # on the bench: has been on the field
+    fresh: bool = False  # came in since the last turn began (Fake Out works)
+    last: int | None = None  # on the field: the move it used last turn (0-3), if known
+
+
+@dataclass
+class Side:
+    team: str  # packed
+    active: list  # two team indices; None: an empty slot
+    bench: list  # team indices of the others brought; for the opponent only the ones known
+    mons: dict = field(default_factory=dict)  # team index -> Mon
+    conditions: dict = field(default_factory=dict)  # of SIDE: turns left
+
+    def mon(self, i: int) -> Mon:
+        return self.mons.setdefault(i, Mon())
+
+
+@dataclass
+class Board:
+    sides: list  # [ours, theirs]
+    turn: int = 1
+    weather: tuple = (None, 0)
+    terrain: tuple = (None, 0)
+    trickroom: int = 0
+
+    @property
+    def preview(self) -> bool:
+        return all(a is None for s in self.sides for a in s.active)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Board":
+        try:
+            sides = []
+            for s in d["sides"]:
+                mons = {int(k): Mon(hp=float(v.get("hp", 100)), status=v.get("status") or "",
+                                    boosts={b: int(n) for b, n in (v.get("boosts") or {}).items() if int(n)},
+                                    **{k2: bool(v[k2]) for k2 in ("item", "mega", "seen", "fresh") if k2 in v},
+                                    last=None if v.get("last") in (None, "") else int(v["last"]))
+                        for k, v in (s.get("mons") or {}).items()}
+                num = lambda x: None if x in (None, "") else int(x)  # noqa: E731
+                active = ([num(x) for x in s.get("active") or []] + [None, None])[:2]
+                sides.append(Side(pack(s["team"]), active, [int(x) for x in s.get("bench") or [] if x not in (None, "")], mons,
+                                  {k: int(v) for k, v in (s.get("conditions") or {}).items() if int(v or 0)}))
+            timed = lambda v: ((v[0] or None), int(v[1] or 0)) if v and v[0] else (None, 0)  # noqa: E731
+            b = cls(sides, int(d.get("turn") or 1), timed(d.get("weather")), timed(d.get("terrain")), int(d.get("trickroom") or 0))
+        except (KeyError, TypeError, AttributeError, IndexError) as e:
+            raise BoardError(f"I can't read this board ({type(e).__name__}: {e})") from e
+        except ValueError as e:
+            raise e if isinstance(e, BoardError) else BoardError(f"I can't read this board ({e})") from e
+        if len(b.sides) != 2:
+            raise BoardError("A board has two sides.")
+        b.check()
+        return b
+
+    def check(self) -> None:
+        if self.preview:
+            return
+        for s, who in zip(self.sides, ("Your side", "The opponent")):
+            names = species(s.team)
+            out = [i for i in s.active if i is not None]
+            brought = out + s.bench
+            if any(not 0 <= i < len(names) for i in brought):
+                raise BoardError(f"{who} has a Pokémon that is not on its team.")
+            if len(set(brought)) != len(brought):
+                raise BoardError(f"{who} has the same Pokémon in two places.")
+            if len(brought) > 4:
+                raise BoardError(f"{who} has more than four Pokémon in this battle.")
+            if not out:
+                raise BoardError(f"{who} has no Pokémon on the field.")
+            if who == "Your side" and len(brought) < min(4, len(names)):
+                raise BoardError("Your side needs all four Pokémon you brought; mark the ones that fainted.")
+            for i in brought:
+                m = s.mon(i)
+                if not 0 <= m.hp <= 100:
+                    raise BoardError(f"{names[i]}'s HP is not between 0 and 100%.")
+                if m.last is not None and not 0 <= m.last < len(moves(s.team, i)):
+                    raise BoardError(f"{names[i]} does not have that move.")
+                if m.fresh and m.mega and i in out:
+                    raise BoardError(f"{names[i]} can't be both Mega Evolved and just in on this board; leave out one.")
+                if m.status and m.status not in STATUSES:
+                    raise BoardError(f"I don't know the status {m.status}.")
+                if any(k not in BOOSTS or not -6 <= v <= 6 for k, v in m.boosts.items()):
+                    raise BoardError(f"{names[i]}'s stat stages must be between -6 and +6.")
+            if any(s.mon(i).hp == 0 for i in out):
+                raise BoardError(f"{who} has a fainted Pokémon on the field; put it on the bench.")
+            if None in s.active:
+                alive = [i for i in s.bench if s.mon(i).hp > 0]
+                if alive or len(brought) < 4:
+                    raise BoardError(f"{who} has an empty slot, but may still have a Pokémon to send in.")
+            if sum(s.mon(i).mega for i in brought) > 1:
+                raise BoardError(f"{who} has Mega Evolved twice.")
+            left = sum(s.mon(i).hp == 0 or s.mon(i).seen for i in s.bench)
+            if self.turn > 1 and sum(s.mon(i).fresh for i in out) > left:
+                raise BoardError(f"{who} has a Pokémon that just came in, but nobody on the bench who left the field: "
+                                 "mark the one it came in for as seen or fainted.")
+            for k, v in s.conditions.items():
+                if k not in SIDE or not 0 <= v <= LONGER.get(k, LASTS[k]):
+                    raise BoardError(f"{who}: {k} can't have {v} turns left.")
+        for name, (what, left), known in (("weather", self.weather, WEATHERS), ("terrain", self.terrain, TERRAINS)):
+            if what is not None and (what not in known or not 1 <= left <= LONGER[name]):
+                raise BoardError(f"The {name} can't be {what} with {left} turns left.")
+        if not 0 <= self.trickroom <= 5:
+            raise BoardError("Trick Room lasts at most 5 turns.")
+        if not 1 <= self.turn <= 50:
+            raise BoardError("The turn must be between 1 and 50.")
+
+
+def pack(team: str) -> str:
+    """A team as Showdown exports it, or packed already, as a packed team pikapro can play."""
+    import pikapro
+    from poke_env.teambuilder import ConstantTeambuilder
+
+    team = team.strip()
+    if not team:
+        raise BoardError("There is no team here.")
+    try:
+        out = team if "|" in team and "\n" not in team else ConstantTeambuilder(team).yield_team()
+        pikapro.Battle(FORMAT, [out, out], seed=0)
+    except Exception as e:
+        raise BoardError(f"This team can't be played: {e}") from e
+    return out
+
+
+def species(team: str) -> list[str]:
+    return [f[1] or f[0] for f in (m.split("|") for m in team.split("]"))]
+
+
+def moves(team: str, i: int) -> list[str]:
+    return [x for x in team.split("]")[i].split("|")[4].split(",") if x]
+
+
+# ------------------------------------------------------------------ the history
+def _script(side: Side, later: bool) -> tuple[list[list[int]], list[dict[int, tuple]], int]:
+    """How a side's two slots get to the board: the Pokémon that stand in each slot in order, what
+    happens there per turn (("mega" | "switch" | "faint"), Pokémon), and the first turn on
+    which the board can stand. later: it is not the first turn."""
+    gone = [i for i in side.bench if side.mon(i).hp == 0]
+    back = [i for i in side.bench if side.mon(i).hp > 0 and (side.mon(i).seen or side.mon(i).mega)]
+    seq: list[list[int]] = [[], []]
+    empty = next((k for k in (0, 1) if side.active[k] is None), None)
+    if empty is not None:
+        seq[empty].append(gone.pop())
+    first = 0 if empty is None else 1 - empty
+    # a slot whose Pokémon just came in needs one that left before it
+    order = sorted((0, 1), key=lambda k: (not (side.active[k] is not None and side.mon(side.active[k]).fresh), k != first))
+    for n, i in enumerate(gone + back):
+        seq[order[n % 2]].append(i)
+    if empty is not None and len(seq[empty]) > 1:
+        seq[empty].reverse()
+    plans: list[dict[int, tuple]] = []
+    ready = 1
+    for k in (0, 1):
+        t, plan = 1, {}
+        for i in seq[k]:
+            if side.mon(i).mega:
+                plan[t] = ("mega", i)
+                t += 1
+            plan[t] = ("faint" if side.mon(i).hp == 0 else "switch", i)
+            t += 1
+        a = side.active[k]
+        if a is not None and side.mon(a).mega:
+            plan[t] = ("mega", a)
+            t += 1
+        elif a is not None and later and not side.mon(a).fresh:
+            t += 1  # it has been in for a turn
+        plans.append(plan)
+        ready = max(ready, t)
+    return seq, plans, ready
+
+
+def _late(side: Side, plans, seq, turn: int) -> None:
+    """Moves a slot's last change to the turn before the board: a Pokémon that just came in, and
+    the faint that leaves a slot empty (before the others are out, someone could still replace it)."""
+    for k in (0, 1):
+        a = side.active[k]
+        if a is not None and side.mon(a).mega or not plans[k]:
+            continue
+        if a is None or side.mon(a).fresh:
+            last = max(plans[k])
+            plans[k][turn - 1] = plans[k].pop(last)
+
+
+def build(board: Board, agent, opponent, seed: int = 0) -> _Match:
+    """The battle that shows `board`, with its first side to decide as p1."""
+    rng = random.Random(seed)
+    m = _Match(Game(agent, opponent), 0, [s.team for s in board.sides], rng.randrange(2**62), SimStats())
+    if board.preview:
+        return m
+    later = board.turn > 1 or any(s.mon(i).hp == 0 or s.mon(i).seen for s in board.sides for i in s.bench)
+    scripts = [_script(s, later) for s in board.sides]
+    timed = {("weather", None): board.weather[1], ("terrain", None): board.terrain[1], ("trickroom", None): board.trickroom}
+    timed |= {(c, s): v for s in (0, 1) for c, v in board.sides[s].conditions.items()}
+    lasts = {k: LONGER[k[0]] if v > LASTS[k[0]] else LASTS[k[0]] for k, v in timed.items() if v}
+    ago = {k: n - timed[k] for k, n in lasts.items()}
+    turn = max([board.turn, *(x[2] for x in scripts), *(1 + a for a in ago.values())])
+    for s in (0, 1):
+        _late(board.sides[s], scripts[s][1], scripts[s][0], turn)
+        side = board.sides[s]
+        lead = [scripts[s][0][k][0] if scripts[s][0][k] else side.active[k] for k in (0, 1)]
+        order = lead + [i for i in [*side.active, *side.bench] if i is not None and i not in lead]
+        rest = [i for i in range(len(species(side.team))) if i not in order]
+        rng.shuffle(rest)  # the opponent's unknown back: the search guesses it anew
+        if s == 0:
+            for i in (order + rest)[:4]:  # as the player that picked them marks them
+                list(m.feeders[s].battle.team.values())[i]._selected_in_teampreview = True
+        m.b.submit(s, "team " + ", ".join(str(i + 1) for i in (order + rest)[:4]))
+    m.resolved = True
+    m.advance()
+
+    def begin(t: int) -> None:
+        for key, n in lasts.items():
+            if turn - ago[key] == t:
+                _condition(m, board, key, n)
+
+    for t in range(1, turn):
+        begin(t)
+        _quiet_turn(m, board, scripts, t, last=t == turn - 1)
+        if m.b.over or m.b.turn != t + 1:
+            raise BoardError("I can't get to this position in a battle.")
+    begin(turn)
+    _finish(m, board)
+    return m
+
+
+def _condition(m: _Match, board: Board, key: tuple, turns: int) -> None:
+    name, side = key
+    if name == "weather":
+        m.b.set_weather(board.weather[0] if turns else None, turns)
+    elif name == "terrain":
+        m.b.set_terrain(board.terrain[0] if turns else None, turns)
+    elif name == "trickroom":
+        m.b.set_trick_room(turns)
+    else:
+        m.b.set_side_condition(side, name, turns)
+
+
+def _show(m: _Match, side: int, i: int, mon: Mon) -> None:
+    eng = next((x for x in m.b.state().sides[side].team if x.id == i), None)
+    if eng is None or eng.hp == 0:
+        return
+    kw = {} if mon.item else {"item": ""}
+    if mon.item and eng.item is None and (own := m.teams[side].split("]")[i].split("|")[2]):
+        kw["item"] = own
+    m.b.show_mon(side, i, hp=max(1, round(mon.hp / 100 * _max_hp(eng))), status=mon.status,
+                 boosts=[int(mon.boosts.get(k, 0)) for k in BOOSTS], **kw)
+
+
+def _place(m: _Match, side: int, i: int) -> int:
+    return next(k for k, x in enumerate(m.b.state().sides[side].team) if x.id == i)
+
+
+def _quiet_turn(m: _Match, board: Board, scripts, t: int, last: bool) -> None:
+    m.b.set_fate([[2] * 6] * 2)
+    now = [[scripts[s][1][k].get(t) for k in (0, 1)] for s in (0, 1)]
+    doom = [[False] * 6, [False] * 6]
+    acts = [[255] * 6, [255] * 6]  # they did something, but what it was is not on the board
+    try:
+        for s in (0, 1):
+            side, req = board.sides[s], json.loads(m.b.request_json(s))
+            for slot, x in enumerate(m.b.state().sides[s].active):  # nothing on the way hurts them
+                if x is None or slot > 1:
+                    continue
+                i = m.b.state().sides[s].team[x].id
+                act = now[s][slot]
+                if last and i in side.active and side.mon(i).last is not None:
+                    acts[s][i] = side.mon(i).last + 1
+                if act and act[0] == "faint":
+                    doom[s][i] = True
+                    if not side.mon(i).item:
+                        m.b.show_mon(s, i, item="")
+                elif act and act[0] == "switch":
+                    _show(m, s, i, side.mon(i))
+                else:
+                    m.b.show_mon(s, i, hp=60000, status="")
+            m.b.set_fate_doom(doom)  # before the last choice, which plays the turn
+            m.b.set_fate_act(acts)
+            per = [_options(m, s, slot, now[s][slot], scripts[s][0][slot], board.sides[s].active[slot], req) for slot in (0, 1)]
+            _submit(m, s, per)
+        for _ in range(4):
+            m.advance()
+            asked = [s for s in (0, 1) if not m.b.over and m.b.request_kind(s) == "force_switch"]
+            if not asked:
+                break
+            for s in asked:
+                need = json.loads(m.b.request_json(s)).get("forceSwitch", [False, False])
+                per = []
+                for slot in (0, 1):
+                    nxt = _next(now[s][slot], scripts[s][0][slot], board.sides[s].active[slot]) if need[slot] else None
+                    per.append(["pass"] if nxt is None else [f"switch {_place(m, s, nxt) + 1}"])
+                _submit(m, s, per)
+    finally:
+        m.b.set_fate(None)
+    for s in (0, 1):
+        for act in now[s]:
+            if act and act[0] == "faint" and any(x.id == act[1] and x.hp > 0 for x in m.b.state().sides[s].team):
+                raise BoardError(f"I can't make {species(m.teams[s])[act[1]]} faint on this board.")
+
+
+def _next(act, seq: list[int], final) -> int | None:
+    if act is None or act[0] == "mega":
+        return None
+    at = seq.index(act[1]) + 1
+    return seq[at] if at < len(seq) else final
+
+
+def _options(m: _Match, s: int, slot: int, act, seq, final, req: dict) -> list[str]:
+    if m.b.state().sides[s].active[slot] is None:
+        return ["pass"]
+    if act and act[0] == "switch":
+        return [f"switch {_place(m, s, _next(act, seq, final)) + 1}"]
+    end = " mega" if act and act[0] == "mega" else ""
+    n = len(req["active"][slot].get("moves", []))
+    return [f"move {k + 1}{to}{end}" for k in range(n) for to in ("", " 1", " 2", " -1", " -2")]
+
+
+def _submit(m: _Match, s: int, per: list[list[str]]) -> None:
+    for combo in itertools.islice(itertools.product(*per), 400):
+        try:
+            m.resolved |= bool(m.b.submit(s, ", ".join(combo)))
+            return
+        except ValueError:
+            continue
+    raise BoardError("I can't get to this position in a battle (is a Pokémon trapped, or does it not hold its Mega Stone?).")
+
+
+def _finish(m: _Match, board: Board) -> None:
+    timed = {("weather", None): board.weather[1], ("terrain", None): board.terrain[1], ("trickroom", None): board.trickroom}
+    timed |= {(c, s): board.sides[s].conditions.get(c, 0) for s in (0, 1) for c in SIDE}
+    for key, left in timed.items():
+        _condition(m, board, key, left)
+    for s, side in enumerate(board.sides):
+        for i in [x for x in side.active if x is not None] + side.bench:
+            _show(m, s, i, side.mon(i))
+    m._update()
+    m._requests()
+    m._owed()
+
+
+# ------------------------------------------------------------------ the search
+class Analyst:
+    """Analyses boards with one network. `analyse(dict)` -> what the page shows."""
+
+    def __init__(self, model):
+        from .batcher import InferenceBatcher
+
+        batcher = InferenceBatcher(model, greedy=True)
+        self.me = make_agent("neural", batcher, name="me")
+        self.them = make_agent("neural", batcher, name="them")
+        self.lock = threading.Lock()
+
+    def analyse(self, d: dict, seed: int = 0) -> dict:
+        board = Board.from_dict(d)
+        with self.lock:
+            m = build(board, self.me, self.them, seed)
+            return self._preview(m, seed) if board.preview else self._turn(m, seed)
+
+    def _preview(self, m: _Match, seed: int) -> dict:
+        from . import commentary
+        from .counted import CountedLookahead
+
+        look = CountedLookahead([self.me], preview={}, turns=False, seed=seed)
+        look(0, m)
+        look.after()
+        n, best = look.last_preview
+        moves = [{"move": commentary.lineup(n.obs, c), "play": float(i == best), "first": float(n.prior[i]), "win": float(n.scores[i])}
+                 for i, c in enumerate(n.cands)]
+        moves.sort(key=lambda x: (-x["play"], -x["win"]))
+        return {"kind": "preview", "turn": 0, "win": float(n.scores[best]), "moves": moves,
+                "answers": [{"move": commentary.lineup(n.opp_obs, c), "weight": float(p)} for c, p in n.opp[:5]]}
+
+    def _turn(self, m: _Match, seed: int) -> dict:
+        from . import commentary
+        from .counted import CountedLookahead, Secure
+
+        look = CountedLookahead([self.me], secure=Secure(), seed=seed)
+        look(0, m)
+        look.after()
+        if look.last is None:
+            return {"kind": "turn", "turn": m.b.turn, "win": None, "moves": [], "answers": [],
+                    "note": "There is only one thing you can do here."}
+        n, _ = look.last
+        moves = [{"move": commentary.pair(n.obs, c, hide=False), "play": float(n.mix[i]), "first": float(n.prior[i]), "win": float(n.scores[i])}
+                 for i, c in enumerate(n.cands)]
+        moves.sort(key=lambda x: (-x["play"], -x["win"]))
+        return {"kind": "turn", "turn": m.b.turn, "win": n.value, "moves": moves,
+                "answers": [{"move": commentary.pair(n.opp_obs, c, hide=False), "weight": float(p)} for c, p in n.opp[:5]]}
+
+
+if __name__ == "__main__":
+    from .board_server import main
+
+    main()

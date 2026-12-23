@@ -1,0 +1,124 @@
+"""The web page of the analysis board (vgcbot.board), on this machine only.
+
+    python -m vgcbot.board --ckpt runs/.../latest.pt     # http://localhost:8100
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .board import Analyst, BoardError, pack
+from .vocab import default_vocab, to_id
+from .teams import load_pool
+
+PAGE = Path(__file__).with_name("board.html")
+MAX_BODY = 200_000
+
+
+def team_info(packed: str) -> dict:
+    stones = default_vocab().mega_stones
+    mons = []
+    for m in packed.split("]"):
+        f = m.split("|")
+        mons.append({"name": f[1] or f[0], "item": f[2], "ability": f[3], "moves": f[4].split(","),
+                     "mega": to_id(f[2]) in stones})
+    return {"packed": packed, "mons": mons}
+
+
+def handler(analyst: Analyst, pool: list[str], port: int):
+    hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def _send(self, code: int, body: bytes, kind: str) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, code: int, d: dict) -> None:
+            self._send(code, json.dumps(d).encode(), "application/json")
+
+        def _ours(self) -> bool:  # not another website talking to this port through the browser
+            if self.headers.get("Host") in hosts:
+                return True
+            self._json(403, {"error": "Open this page as localhost."})
+            return False
+
+        def do_GET(self):
+            if not self._ours():
+                return
+            if self.path == "/":
+                self._send(200, PAGE.read_bytes(), "text/html; charset=utf-8")
+            elif self.path == "/api/sample":
+                self._json(200, team_info(pack(random.choice(pool))))
+            else:
+                self._json(404, {"error": "There is nothing here."})
+
+        def do_POST(self):
+            if not self._ours():
+                return
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > MAX_BODY or self.headers.get("Content-Type") != "application/json":
+                    raise BoardError("I can't read this request.")
+                try:
+                    d = json.loads(self.rfile.read(n))
+                except ValueError as e:
+                    raise BoardError("I can't read this request.") from e
+                if not isinstance(d, dict):
+                    raise BoardError("I can't read this request.")
+                if self.path == "/api/team":
+                    self._json(200, team_info(pack(str(d.get("text") or ""))))
+                elif self.path == "/api/analyse":
+                    t = time.perf_counter()
+                    out = analyst.analyse(d)
+                    self._json(200, {**out, "seconds": round(time.perf_counter() - t, 1)})
+                else:
+                    self._json(404, {"error": "There is nothing here."})
+            except BoardError as e:
+                self._json(400, {"error": str(e)})
+            except Exception as e:  # a bug: say so, and keep the server up
+                traceback.print_exc()
+                self._json(500, {"error": f"Something went wrong here ({type(e).__name__}: {e})."})
+
+    return Handler
+
+
+def serve(analyst: Analyst, pool: list[str], port: int) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer(("127.0.0.1", port), handler(analyst, pool, port))
+
+
+def main(argv=None) -> None:
+    from .arena import pick_device
+    from .model import load_checkpoint
+    from .play import DEFAULT_CKPT, ROOT
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ckpt", default=str(DEFAULT_CKPT), help="the network (default: checkpoints/base.pt)")
+    ap.add_argument("--port", type=int, default=8100)
+    ap.add_argument("--teams", default=str(ROOT / "data" / "teams_tournament.packed"), help="the teams the page can fill in")
+    ap.add_argument("--device", default="auto")
+    args = ap.parse_args(argv)
+    model, _ = load_checkpoint(args.ckpt, pick_device(args.device))
+    model.eval()
+    server = serve(Analyst(model), load_pool(args.teams), args.port)
+    print(f"The analysis board is at http://localhost:{args.port}  (Ctrl+C stops it)", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

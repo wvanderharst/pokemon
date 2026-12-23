@@ -26,54 +26,17 @@ index cc77b87..97bbb43 100644
 +#[cfg(feature = "python")]
 +mod vgcbot_search;
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
-index 7e75729..14789c5 100644
+index 7e75729..6854bcd 100644
 --- a/crates/pikapro-py/src/python.rs
 +++ b/crates/pikapro-py/src/python.rs
-@@ -1261,6 +1261,21 @@ impl PyBattle {
-         self.game.with_view(side, |view| crate::view::view_dict(py, view, format)).map_err(err)?
+@@ -1060,6 +1060,70 @@ pub(crate) fn int_arg(v: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<i64>>
      }
+ }
  
-+    /// vgcbot's observation of `side` (`vgcbot.encoder.encode_battle`'s
-+    /// dict), from the player's view; `sheets`: open team sheets.
-+    #[pyo3(signature = (side, tables, sheets = true))]
-+    fn vgc_obs<'py>(
-+        &self,
-+        py: Python<'py>,
-+        side: &Bound<'py, PyAny>,
-+        tables: &Bound<'py, crate::vgcbot_obs::VgcTables>,
-+        sheets: bool,
-+    ) -> PyResult<Bound<'py, PyDict>> {
-+        let side = side_arg(side)?;
-+        let o = self.vgc_observe(side, tables.get(), sheets).map_err(err)?;
-+        crate::vgcbot_obs::obs_dict(py, &o)
-+    }
-+
-     /// Parses a Showdown choice string against the current request.
-     fn parse_choice(&self, side: &Bound<'_, PyAny>, choice: &str) -> PyResult<PyChoice> {
-         let side = side_arg(side)?;
-@@ -1302,6 +1317,136 @@ impl PyBattle {
-         PyBattle { game: self.game.clone() }
-     }
- 
-+    /// Gives Pokémon `id` (its index in the registered team) of `side` the stat
-+    /// points `points` (HP, Atk, Def, SpA, SpD, Spe; Champions points, 0 to 32)
-+    /// and `nature`, keeping its HP fraction. For a search's copy of a battle.
-+    fn respec(&mut self, side: &Bound<'_, PyAny>, id: u8, points: [u8; 6], nature: &str) -> PyResult<bool> {
-+        let side = side_arg(side)?;
-+        let nature = pikapro_data::Nature::from_name(nature)
-+            .ok_or_else(|| PyValueError::new_err(format!("unknown nature {nature}")))?;
-+        let evs = pikapro_data::Stats(points.map(pikapro::stats::stat_points_to_evs));
-+        Ok(self.game.battle.respec(side, id, evs, nature))
-+    }
-+
-+    /// Sets what a player's view shows of Pokémon `id` of `side` (for a battle
-+    /// rebuilt from that view): `hp` (kept above 0), `status` ("", "brn",
-+    /// "par", "psn", "tox", "slp", "frz"), `boosts` (Atk, Def, SpA, SpD,
-+    /// Spe, accuracy, evasion stages) and `item` ("" for none). None leaves a
-+    /// part as it is. A status it already has keeps its counters. False when
-+    /// `id` is not on the team or has fainted.
-+    #[pyo3(signature = (side, id, hp=None, status=None, boosts=None, item=None))]
-+    fn patch(
++impl PyBattle {
++    /// `patch` and `show_mon`.
++    #[allow(clippy::too_many_arguments)]
++    fn patch_as(
 +        &mut self,
 +        side: &Bound<'_, PyAny>,
 +        id: u8,
@@ -81,6 +44,7 @@ index 7e75729..14789c5 100644
 +        status: Option<&str>,
 +        boosts: Option<[i8; 7]>,
 +        item: Option<&str>,
++        shown: bool,
 +    ) -> PyResult<bool> {
 +        use pikapro::state::{Boosts, Status};
 +        let side = side_arg(side)?;
@@ -125,7 +89,136 @@ index 7e75729..14789c5 100644
 +                    .ok_or_else(|| PyValueError::new_err(format!("unknown item {name}")))?,
 +            )),
 +        };
-+        Ok(self.game.battle.patch_mon(side, id, hp, status, boosts, item))
++        Ok(if shown {
++            self.game.battle.show_mon(side, id, hp, status, boosts, item)
++        } else {
++            self.game.battle.patch_mon(side, id, hp, status, boosts, item)
++        })
++    }
++}
++
+ #[pymethods]
+ impl PyBattle {
+     #[new]
+@@ -1261,6 +1325,21 @@ impl PyBattle {
+         self.game.with_view(side, |view| crate::view::view_dict(py, view, format)).map_err(err)?
+     }
+ 
++    /// vgcbot's observation of `side` (`vgcbot.encoder.encode_battle`'s
++    /// dict), from the player's view; `sheets`: open team sheets.
++    #[pyo3(signature = (side, tables, sheets = true))]
++    fn vgc_obs<'py>(
++        &self,
++        py: Python<'py>,
++        side: &Bound<'py, PyAny>,
++        tables: &Bound<'py, crate::vgcbot_obs::VgcTables>,
++        sheets: bool,
++    ) -> PyResult<Bound<'py, PyDict>> {
++        let side = side_arg(side)?;
++        let o = self.vgc_observe(side, tables.get(), sheets).map_err(err)?;
++        crate::vgcbot_obs::obs_dict(py, &o)
++    }
++
+     /// Parses a Showdown choice string against the current request.
+     fn parse_choice(&self, side: &Bound<'_, PyAny>, choice: &str) -> PyResult<PyChoice> {
+         let side = side_arg(side)?;
+@@ -1302,6 +1381,169 @@ impl PyBattle {
+         PyBattle { game: self.game.clone() }
+     }
+ 
++    /// Gives Pokémon `id` (its index in the registered team) of `side` the stat
++    /// points `points` (HP, Atk, Def, SpA, SpD, Spe; Champions points, 0 to 32)
++    /// and `nature`, keeping its HP fraction. For a search's copy of a battle.
++    fn respec(&mut self, side: &Bound<'_, PyAny>, id: u8, points: [u8; 6], nature: &str) -> PyResult<bool> {
++        let side = side_arg(side)?;
++        let nature = pikapro_data::Nature::from_name(nature)
++            .ok_or_else(|| PyValueError::new_err(format!("unknown nature {nature}")))?;
++        let evs = pikapro_data::Stats(points.map(pikapro::stats::stat_points_to_evs));
++        Ok(self.game.battle.respec(side, id, evs, nature))
++    }
++
++    /// Sets what a player's view shows of Pokémon `id` of `side` (for a battle
++    /// rebuilt from that view): `hp` (kept above 0), `status` ("", "brn",
++    /// "par", "psn", "tox", "slp", "frz"), `boosts` (Atk, Def, SpA, SpD,
++    /// Spe, accuracy, evasion stages) and `item` ("" for none). None leaves a
++    /// part as it is. A status it already has keeps its counters. False when
++    /// `id` is not on the team or has fainted.
++    #[pyo3(signature = (side, id, hp=None, status=None, boosts=None, item=None))]
++    fn patch(
++        &mut self,
++        side: &Bound<'_, PyAny>,
++        id: u8,
++        hp: Option<u16>,
++        status: Option<&str>,
++        boosts: Option<[i8; 7]>,
++        item: Option<&str>,
++    ) -> PyResult<bool> {
++        self.patch_as(side, id, hp, status, boosts, item, false)
++    }
++
++    /// `patch`, and both players see it (`Battle::show_mon`): an active
++    /// Pokémon's changes are in the log.
++    #[pyo3(signature = (side, id, hp=None, status=None, boosts=None, item=None))]
++    fn show_mon(
++        &mut self,
++        side: &Bound<'_, PyAny>,
++        id: u8,
++        hp: Option<u16>,
++        status: Option<&str>,
++        boosts: Option<[i8; 7]>,
++        item: Option<&str>,
++    ) -> PyResult<bool> {
++        self.patch_as(side, id, hp, status, boosts, item, true)
++    }
++
++    /// The weather ("sun", "rain", "sand", "snow" or None) and its turns left.
++    fn set_weather(&mut self, weather: Option<&str>, turns: u8) -> PyResult<()> {
++        use pikapro::state::Weather as W;
++        let w = match weather {
++            None => None,
++            Some("sun") => Some(W::Sun),
++            Some("rain") => Some(W::Rain),
++            Some("sand") => Some(W::Sand),
++            Some("snow") => Some(W::Snow),
++            Some(other) => return Err(PyValueError::new_err(format!("unknown weather {other}"))),
++        };
++        self.game.battle.set_weather(w.map(|w| (w, turns)));
++        Ok(())
++    }
++
++    /// The terrain ("electric", "grassy", "misty", "psychic" or None) and its turns left.
++    fn set_terrain(&mut self, terrain: Option<&str>, turns: u8) -> PyResult<()> {
++        use pikapro::state::Terrain as T;
++        let t = match terrain {
++            None => None,
++            Some("electric") => Some(T::Electric),
++            Some("grassy") => Some(T::Grassy),
++            Some("misty") => Some(T::Misty),
++            Some("psychic") => Some(T::Psychic),
++            Some(other) => return Err(PyValueError::new_err(format!("unknown terrain {other}"))),
++        };
++        self.game.battle.set_terrain(t.map(|t| (t, turns)));
++        Ok(())
++    }
++
++    /// Trick Room's turns left (0: none).
++    fn set_trick_room(&mut self, turns: u8) {
++        self.game.battle.set_trick_room(turns);
++    }
++
++    /// A side's Tailwind, Reflect, Light Screen or Aurora Veil: turns left (0: none).
++    fn set_side_condition(&mut self, side: &Bound<'_, PyAny>, condition: &str, turns: u8) -> PyResult<()> {
++        use pikapro::state::SideCondition as C;
++        let side = side_arg(side)?;
++        let c = match condition {
++            "tailwind" => C::Tailwind,
++            "reflect" => C::Reflect,
++            "lightscreen" => C::LightScreen,
++            "auroraveil" => C::AuroraVeil,
++            other => return Err(PyValueError::new_err(format!("unknown side condition {other}"))),
++        };
++        self.game.battle.set_side_condition(side, c, turns);
++        Ok(())
 +    }
 +
 +    /// Puts the set registered as Pokémon `id` of `side` (its index in the team
@@ -163,6 +256,17 @@ index 7e75729..14789c5 100644
 +        self.game.battle.set_fate_order(order, skip);
 +    }
 +
++    /// With a fate on: the Pokémon that faint when their move would come.
++    fn set_fate_doom(&mut self, doom: [[bool; 6]; 2]) {
++        self.game.battle.set_fate_doom(doom);
++    }
++
++    /// With a fate on: the Pokémon that act without effect: the move slot used
++    /// (1 to 4), 255: not known, 0: as usual.
++    fn set_fate_act(&mut self, act: [[u8; 6]; 2]) {
++        self.game.battle.set_fate_act(act);
++    }
++
 +    /// With a fate on: `miss[side][id]` bit `target_side * 6 + target_id`
 +    /// makes that Pokémon's moves miss that target this turn.
 +    fn set_fate_miss(&mut self, miss: [[u16; 6]; 2]) {
@@ -188,7 +292,7 @@ index 7e75729..14789c5 100644
      fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyBattle {
          self.__copy__()
      }
-@@ -2234,6 +2379,11 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -2234,6 +2476,11 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_class::<PyChoice>()?;
      m.add_class::<PyActionSpace>()?;
      m.add_class::<PyBattle>()?;
@@ -251,10 +355,18 @@ index 4695f12..fb69509 100644
              mon.ability = AbilityState::Known(a);
          }
 diff --git a/crates/pikapro/src/battle.rs b/crates/pikapro/src/battle.rs
-index ee52c2c..6d1b70e 100644
+index ee52c2c..abd3296 100644
 --- a/crates/pikapro/src/battle.rs
 +++ b/crates/pikapro/src/battle.rs
-@@ -89,6 +89,38 @@ pub enum Progress {
+@@ -1,6 +1,6 @@
+ //! [`Battle`]: the public entry point to the simulator.
+ 
+-use pikapro_data::{GenderRule, Stat, Stats};
++use pikapro_data::{BoostId, GenderRule, Stat, Stats};
+ 
+ use crate::choice::{Choice, ChoiceError};
+ use crate::event::{Actor, BattleEvent, EventLog};
+@@ -89,6 +89,45 @@ pub enum Progress {
  ///    [`Battle::submit`]. When the last required choice arrives the battle
  ///    resolves synchronously and issues the next requests.
  /// 3. Repeat until [`Battle::result`] is `Some`.
@@ -274,6 +386,13 @@ index ee52c2c..6d1b70e 100644
 +    pub order: [[u8; 6]; 2],
 +    /// `skip[side][id]`: that Pokémon's move does nothing (it did not act).
 +    pub skip: [[bool; 6]; 2],
++    /// `doom[side][id]`: that Pokémon faints when its move would come (a board
++    /// someone set up, on which it has fainted).
++    pub doom: [[bool; 6]; 2],
++    /// `act[side][id]`: that Pokémon acts, but nothing comes of it: 1 to 4 it
++    /// uses that move slot (shown, paid for, locked in by a Choice item), 255
++    /// it is not known what it did; 0 leaves its move as it is.
++    pub act: [[u8; 6]; 2],
 +    /// `script[side][id][k]`: the HP, in thousandths of its max HP, that the
 +    /// k-th hit of a move this turn leaves that Pokémon at (0: knocked out),
 +    /// for `script_len[side][id]` hits; later hits follow `outcome`.
@@ -293,7 +412,7 @@ index ee52c2c..6d1b70e 100644
  #[derive(Clone, Debug)]
  pub struct Battle {
      pub(crate) format: Format,
-@@ -153,6 +185,8 @@ pub struct Battle {
+@@ -153,6 +192,8 @@ pub struct Battle {
      /// Legal actions for each side's current request, computed once per
      /// request (see [`Battle::refresh_legal`]).
      pub(crate) legal: [LegalActions; 2],
@@ -302,7 +421,7 @@ index ee52c2c..6d1b70e 100644
  }
  
  impl Battle {
-@@ -210,6 +244,7 @@ impl Battle {
+@@ -210,6 +251,7 @@ impl Battle {
              handler_calls: 0,
              fresh_speeds: 0,
              legal: [LegalActions::default(); 2],
@@ -310,7 +429,7 @@ index ee52c2c..6d1b70e 100644
              format,
          };
          // Showdown builds p1's Pokémon, then p2's (`setPlayer`), drawing a
-@@ -269,6 +304,105 @@ impl Battle {
+@@ -269,6 +311,232 @@ impl Battle {
          &self.state
      }
  
@@ -387,6 +506,133 @@ index ee52c2c..6d1b70e 100644
 +        true
 +    }
 +
++    /// [`Battle::patch_mon`], and both players see it: for an active Pokémon the
++    /// changes are in the log (`-sethp`, `-status`, `-setboost`, `-enditem`), so
++    /// that views built from the log show them too. For a board someone set up.
++    pub fn show_mon(
++        &mut self,
++        side: SideId,
++        id: u8,
++        hp: Option<u16>,
++        status: Option<crate::state::Status>,
++        boosts: Option<crate::state::Boosts>,
++        item: Option<Option<pikapro_data::ItemId>>,
++    ) -> bool {
++        use crate::event::ItemEndNote;
++        let Some(old) = self.state.side(side).team.iter().find(|m| m.id == id).copied() else { return false };
++        if !self.patch_mon(side, id, hp, status, boosts, item) {
++            return false;
++        }
++        let pos = self.state.side(side).position_of(id).expect("found above");
++        if self.state.side(side).is_active(pos as u8) {
++            let new = self.state.side(side).team[pos];
++            let target = resolve::actor(self, Position::new(side, pos as u8));
++            let kind = |s: &crate::state::Status| std::mem::discriminant(s);
++            if kind(&old.status) != kind(&new.status) {
++                if old.status != crate::state::Status::None {
++                    self.emit(BattleEvent::CureStatus { target, status: old.status, from_move: None });
++                }
++                if new.status != crate::state::Status::None {
++                    self.emit(BattleEvent::StatusStart { target, status: new.status, from_move: None });
++                }
++            }
++            if old.hp != new.hp {
++                self.emit(BattleEvent::SetHp { target, hp: new.hp, max_hp: new.max_hp(), status: new.status, silent: false });
++            }
++            let (a, b) = (old.boosts, new.boosts);
++            for (stat, was, stage) in [
++                (BoostId::Atk, a.atk, b.atk),
++                (BoostId::Def, a.def, b.def),
++                (BoostId::SpA, a.spa, b.spa),
++                (BoostId::SpD, a.spd, b.spd),
++                (BoostId::Spe, a.spe, b.spe),
++                (BoostId::Accuracy, a.accuracy, b.accuracy),
++                (BoostId::Evasion, a.evasion, b.evasion),
++            ] {
++                if was != stage {
++                    self.emit(BattleEvent::SetBoost { target, stat, stage, move_id: pikapro_data::gen9::moves::BELLY_DRUM });
++                }
++            }
++            if let (Some(item), None) = (old.item, new.item) {
++                self.emit(BattleEvent::ItemEnd { actor: target, item, note: ItemEndNote::None, from: None, of: None });
++            }
++        }
++        self.masks_cached = resolve::events::Cached::No;
++        self.conditions_changed();
++        self.refresh_legal();
++        true
++    }
++
++    /// Sets the weather and the turns it has left (`None`: clear), for a board
++    /// someone set up. Its start or end is in the log; other turns alone are not.
++    pub fn set_weather(&mut self, weather: Option<(crate::state::Weather, u8)>) {
++        let old = self.state.field.weather;
++        self.state.field.weather = weather.map(|w| w.0);
++        self.state.field.weather_turns = weather.map_or(0, |w| w.1);
++        self.state.field.weather_source = None;
++        if old != self.state.field.weather {
++            self.emit(BattleEvent::Weather { weather: self.state.field.weather, upkeep: false });
++        }
++        self.field_was_set();
++    }
++
++    /// As [`Battle::set_weather`], for the terrain.
++    pub fn set_terrain(&mut self, terrain: Option<(crate::state::Terrain, u8)>) {
++        use crate::event::FieldEffect;
++        let old = self.state.field.terrain;
++        self.state.field.terrain = terrain.map(|t| t.0);
++        self.state.field.terrain_turns = terrain.map_or(0, |t| t.1);
++        if old != self.state.field.terrain {
++            match (old, self.state.field.terrain) {
++                (_, Some(t)) => self.emit(BattleEvent::FieldStart { effect: FieldEffect::Terrain(t), of: None }),
++                (Some(t), None) => self.emit(BattleEvent::FieldEnd { effect: FieldEffect::Terrain(t) }),
++                (None, None) => {}
++            }
++        }
++        self.field_was_set();
++    }
++
++    /// As [`Battle::set_weather`], for Trick Room (0 turns: none).
++    pub fn set_trick_room(&mut self, turns: u8) {
++        use crate::event::FieldEffect;
++        use crate::state::PseudoWeather::TrickRoom;
++        let old = std::mem::replace(&mut self.state.field.trick_room_turns, turns);
++        if (old > 0) != (turns > 0) {
++            self.state.field.pseudo_order.retain(|&p| p != TrickRoom);
++            self.state.field.pseudo_targeted &= !(1 << TrickRoom as u8);
++            if turns > 0 {
++                self.state.field.pseudo_order.push(TrickRoom);
++                self.emit(BattleEvent::FieldStart { effect: FieldEffect::TrickRoom, of: None });
++            } else {
++                self.emit(BattleEvent::FieldEnd { effect: FieldEffect::TrickRoom });
++            }
++        }
++        self.field_was_set();
++    }
++
++    /// As [`Battle::set_weather`], for a side condition: turns left, or the
++    /// layers of a hazard (0: none).
++    pub fn set_side_condition(&mut self, side: SideId, condition: crate::state::SideCondition, turns: u8) {
++        let conditions = &mut self.state.side_mut(side).conditions;
++        let old = std::mem::replace(conditions.turns_mut(condition), turns);
++        if (old > 0) != (turns > 0) {
++            conditions.order.retain(|&c| c != condition);
++            if turns > 0 {
++                conditions.order.push(condition);
++                self.emit(BattleEvent::SideStart { side, condition });
++            } else {
++                self.emit(BattleEvent::SideEnd { side, condition });
++            }
++        }
++        self.field_was_set();
++    }
++
++    fn field_was_set(&mut self) {
++        self.masks_cached = resolve::events::Cached::No;
++        self.conditions_changed();
++        self.refresh_legal();
++    }
++
 +    /// Puts `set`, built as the battle would have built it with stable id `id`,
 +    /// in place of the Pokémon with stable id `out` of `side`: one on the bench
 +    /// that has not been on the field, so the other player cannot tell them
@@ -416,7 +662,7 @@ index ee52c2c..6d1b70e 100644
      /// The seed of the battle's current random stream: the one it was
      /// created with ([`BattleOptions::seed`]) or, for a [`Battle::fork`],
      /// the fork's. Replaying a battle takes its format, teams, choices and
-@@ -470,6 +604,7 @@ impl Battle {
+@@ -470,6 +738,7 @@ impl Battle {
              handler_calls,
              fresh_speeds,
              legal,
@@ -424,20 +670,30 @@ index ee52c2c..6d1b70e 100644
          } = self;
          Battle {
              format: format.clone(),
-@@ -496,9 +631,54 @@ impl Battle {
+@@ -496,7 +765,62 @@ impl Battle {
              handler_calls: *handler_calls,
              fresh_speeds: *fresh_speeds,
              legal: *legal,
 +            fate: *fate,
-         }
-     }
- 
++        }
++    }
++
 +    /// Sets or clears (`None`) a search's control over chance; see [`Fate`].
 +    /// With a fate on (`set_fate`), the order of this turn's moves and the
 +    /// Pokémon whose moves do nothing (see [`Fate`]).
 +    pub fn set_fate_order(&mut self, order: [[u8; 6]; 2], skip: [[bool; 6]; 2]) {
 +        self.fate.order = order;
 +        self.fate.skip = skip;
++    }
++
++    /// With a fate on: the Pokémon that faint when their move would come (see [`Fate`]).
++    pub fn set_fate_doom(&mut self, doom: [[bool; 6]; 2]) {
++        self.fate.doom = doom;
++    }
++
++    /// With a fate on: the Pokémon that act without effect (see [`Fate`]).
++    pub fn set_fate_act(&mut self, act: [[u8; 6]; 2]) {
++        self.fate.act = act;
 +    }
 +
 +    /// With a fate on: the targets each Pokémon's moves miss this turn (see [`Fate`]).
@@ -451,7 +707,7 @@ index ee52c2c..6d1b70e 100644
 +        let (s, i) = (side.index(), id as usize);
 +        if i >= 6 {
 +            return;
-+        }
+         }
 +        let n = hits.len().min(8);
 +        self.fate.indirect[s][i][..n].copy_from_slice(&hits[..n]);
 +        self.fate.indirect_len[s][i] = n as u8;
@@ -474,11 +730,9 @@ index ee52c2c..6d1b70e 100644
 +            Some(outcome) => Fate { active: true, outcome, ..Fate::default() },
 +            None => Fate::default(),
 +        };
-+    }
-+
+     }
+ 
      /// Appends an event, first flushing any traced RNG draws so they appear
-     /// where they happened.
-     #[inline]
 diff --git a/crates/pikapro/src/format.rs b/crates/pikapro/src/format.rs
 index 17bd030..385f36c 100644
 --- a/crates/pikapro/src/format.rs
@@ -523,23 +777,57 @@ index f41ac71..82277ab 100644
          miss => {
              // A `smartTarget` move's first miss is silent and
              // turns `smartTarget` off.
+diff --git a/crates/pikapro/src/resolve/items/held.rs b/crates/pikapro/src/resolve/items/held.rs
+index cb07f71..8436e7e 100644
+--- a/crates/pikapro/src/resolve/items/held.rs
++++ b/crates/pikapro/src/resolve/items/held.rs
+@@ -639,6 +639,17 @@ fn choice_lock_before_move(battle: &mut Battle, ev: &mut EventCtx<'_>, h: &Handl
+     None
+ }
+ 
++/// Locks a Choice item's holder into `move_id`, for a move that did nothing
++/// (`moves::act_without_effect`).
++pub(crate) fn lock_choice(battle: &mut Battle, pos: Position, move_id: pikapro_data::MoveId) {
++    if holds_choice(battle, pos) {
++        if let Some(m) = battle.state.at_mut(pos) {
++            m.volatiles.add(Volatiles::CHOICE_LOCK);
++            m.volatile_counters.choice_lock = move_id;
++        }
++    }
++}
++
+ /// `choicelock`'s `onDisableMove`: without a Choice item or the locked
+ /// move the lock ends; otherwise every other move is disabled (unless the
+ /// item is suppressed).
 diff --git a/crates/pikapro/src/resolve/mod.rs b/crates/pikapro/src/resolve/mod.rs
-index fa181f5..31483c8 100644
+index fa181f5..6076125 100644
 --- a/crates/pikapro/src/resolve/mod.rs
 +++ b/crates/pikapro/src/resolve/mod.rs
-@@ -309,6 +309,11 @@ fn run_action(battle: &mut Battle, action: Action) {
+@@ -309,7 +309,22 @@ fn run_action(battle: &mut Battle, action: Action) {
              // A Pokémon that fainted or left the field loses its move, and
              // Showdown skips the end-of-action processing entirely.
              let Some(user) = mon.and_then(|m| active_position(battle, m)) else { return };
-+            if battle.fate.active
-+                && mon.is_some_and(|m| battle.fate.skip[m.side.index()].get(m.id as usize).copied().unwrap_or(false))
+-            moves::run_move(battle, user, move_id, target_loc, order::RunMoveOptions::of(&action));
++            let marked = |on: &[[bool; 6]; 2]| {
++                mon.is_some_and(|m| on[m.side.index()].get(m.id as usize).copied().unwrap_or(false))
++            };
++            if battle.fate.active && marked(&battle.fate.doom) {
++                faint(battle, user); // Battle::set_fate_doom
++            } else if let Some(act) = mon
++                .filter(|_| battle.fate.active)
++                .and_then(|m| battle.fate.act[m.side.index()].get(m.id as usize).copied())
++                .filter(|&a| a > 0)
 +            {
++                moves::act_without_effect(battle, user, act); // Battle::set_fate_act
++            } else if battle.fate.active && marked(&battle.fate.skip) {
 +                return; // a rebuilt battle's Pokémon that did not act (Battle::set_fate_order)
++            } else {
++                moves::run_move(battle, user, move_id, target_loc, order::RunMoveOptions::of(&action));
 +            }
-             moves::run_move(battle, user, move_id, target_loc, order::RunMoveOptions::of(&action));
          }
          ActionKind::Terastallize => {
-@@ -1146,6 +1151,20 @@ pub(crate) fn spread_damage(
+             if let Some(pos) = mon.and_then(|m| active_position(battle, m)) {
+@@ -1146,6 +1161,20 @@ pub(crate) fn spread_damage(
          return None;
      }
      let mut amount = if amount != 0 { amount.max(1) } else { 0 };
@@ -561,10 +849,33 @@ index fa181f5..31483c8 100644
      if let events::Effect::Weather(w) = effect
          && field::weather_immune(battle, pos, w)
 diff --git a/crates/pikapro/src/resolve/moves.rs b/crates/pikapro/src/resolve/moves.rs
-index 1161087..0276145 100644
+index 1161087..cc4ac05 100644
 --- a/crates/pikapro/src/resolve/moves.rs
 +++ b/crates/pikapro/src/resolve/moves.rs
-@@ -1648,7 +1648,8 @@ fn roll_damage_inner(
+@@ -43,6 +43,22 @@ pub(super) fn run_move(
+     pledges::forget(battle, user.side, combo);
+ }
+ 
++/// A Pokémon's action on a board someone set up (`Fate::act`): it has acted, and
++/// what that leaves behind is there, but the move does nothing.
++pub(crate) fn act_without_effect(battle: &mut Battle, user: Position, act: u8) {
++    let Some(mon) = battle.state.at_mut(user) else { return };
++    mon.active_move_actions = mon.active_move_actions.saturating_add(1);
++    let Some(move_id) = (act as usize).checked_sub(1).and_then(|i| mon.moves.get(i)).map(|s| s.id) else { return };
++    mon.last_move = Some(move_id);
++    order::deduct_pp(battle, user, move_id);
++    let user_actor = super::actor(battle, user);
++    battle.emit(BattleEvent::Move { user: user_actor, move_id, target: None, from: None });
++    super::items::held::lock_choice(battle, user, move_id);
++    if super::protect::handles(move_id) {
++        super::protect::on_hit(battle, user, move_id);
++    }
++}
++
+ fn run_move_inner(
+     battle: &mut Battle,
+     user: Position,
+@@ -1648,7 +1664,8 @@ fn roll_damage_inner(
          None,
      );
      let crit_ratio = ratio.min(4) as usize;
@@ -574,7 +885,7 @@ index 1161087..0276145 100644
      if crit {
          // `runEvent('CriticalHit', target, null, move)`: Battle Armor and
          // Shell Armor stop it.
-@@ -1759,7 +1760,8 @@ fn roll_damage_inner(
+@@ -1759,7 +1776,8 @@ fn roll_damage_inner(
          // Showdown truncates here rather than rounding.
          d = d * 3 / 2;
      }
@@ -584,7 +895,7 @@ index 1161087..0276145 100644
      // STAB. Types changed by moves (Soak, Forest's Curse, Roost) count.
      // `if (type !== '???')`: neither Struggle nor a typeless Revelation
      // Dance (after Burn Up or Double Shock) gets STAB or a Stellar boost.
-@@ -1823,13 +1825,42 @@ fn roll_damage_inner(
+@@ -1823,13 +1841,42 @@ fn roll_damage_inner(
          battle.emit_for(target_actor, |target| BattleEvent::ZBroken { target });
      }
      // `tr(baseDamage, 16)`, which custom games skip (`Math.trunc`).
