@@ -16,7 +16,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .board import Analyst, BoardError, pack
+from .board import Analyst, BoardError, old_evs, pack, packed
 from .vocab import default_vocab, to_id
 from .teams import load_pool
 
@@ -33,9 +33,15 @@ def team_info(packed: str) -> dict:
     return {"packed": packed, "mons": mons}
 
 
-# a link to a paste -> its plain text; only these two sites are ever fetched
-PASTES = ((re.compile(r"(?:https?://)?(?:www\.)?pokepast\.es/([0-9a-f]{8,32})(?:/(?:raw|json)?)?/?", re.I), "https://pokepast.es/{}/raw"),
-          (re.compile(r"(?:https?://)?(?:www\.)?pastebin\.com/(?:raw/)?([0-9a-z]{6,12})/?", re.I), "https://pastebin.com/raw/{}"))
+# a link to a shared team -> where its text is; only these sites are ever fetched
+SITE = r"(?:https?://)?(?:www\.)?"
+LINKS = (
+    (SITE + r"pokepast\.es/([0-9a-f]{8,32})(?:/(?:raw|json)?)?/?", "https://pokepast.es/{}/raw"),
+    (SITE + r"pastebin\.com/(?:raw/)?([0-9a-z]{6,12})/?", "https://pastebin.com/raw/{}"),
+    # Showdown's Share button, with the password of a private team
+    (r"(?:<<view-team-|" + SITE + r"(?:psim\.us/(?:t/|view-team-)|play\.pokemonshowdown\.com/(?:t/|view-team-)|teams\.pokemonshowdown\.com/view/))"
+     r"(\d+)(?:-([0-9a-z]+))?/?(?:>>)?", "https://teams.pokemonshowdown.com/api/getteam?teamid={}&password={}"),
+)
 
 
 def fetch(url: str) -> str:
@@ -45,19 +51,30 @@ def fetch(url: str) -> str:
 
 
 def team_text(text: str) -> str:
-    """The team in the box: as pasted, or behind a PokePaste or Pastebin link."""
+    """The team in the box: as pasted, or behind a PokePaste, Pastebin or Showdown link."""
     text = text.strip()
-    for link, raw in PASTES:
-        if m := link.fullmatch(text):
-            try:
-                return fetch(raw.format(m[1])).replace("\r", "")
-            except urllib.error.HTTPError as e:
-                raise BoardError("There is no paste at this link." if e.code == 404
-                                 else f"The site refused this link ({e.code}). Copy the team's text instead.") from e
-            except OSError as e:
-                raise BoardError("I can't reach that site right now. Copy the team's text instead.") from e
+    for link, raw in LINKS:
+        m = re.fullmatch(link, text, re.I)
+        if not m:
+            continue
+        try:
+            out = fetch(raw.format(*(x or "" for x in m.groups())))
+        except urllib.error.HTTPError as e:
+            raise BoardError("There is no team at this link." if e.code == 404
+                             else f"The site refused this link ({e.code}). Copy the team's text instead.") from e
+        except OSError as e:
+            raise BoardError("I can't reach that site right now. Copy the team's text instead.") from e
+        if "getteam" not in raw:
+            return out
+        try:  # "]" and then JSON
+            team = json.loads(out.lstrip("]")).get("team")
+        except (ValueError, AttributeError):
+            team = None
+        if not team:
+            raise BoardError("Showdown does not show me this team: it is gone, or private (then use the link with its password).")
+        return team
     if re.match(r"(https?://|www\.)\S+$", text):
-        raise BoardError("I can only open links to pokepast.es and pastebin.com. Copy the team's text instead.")
+        raise BoardError("I can only open links from Showdown, pokepast.es and pastebin.com. Copy the team's text instead.")
     return text
 
 
@@ -111,7 +128,7 @@ def handler(analyst: Analyst, pool: list[str], port: int):
                 if self.path == "/api/team":
                     text = team_text(str(d.get("text") or ""))
                     out = team_info(pack(text))
-                    if re.search(r"EVs:.*\b(3[3-9]|[4-9]\d|\d{3})\b", text):
+                    if old_evs(packed(text)):
                         out["note"] = "This team was written with old EVs; I turned them into Champions stat points (252 is 32)."
                     self._json(200, out)
                 elif self.path == "/api/analyse":

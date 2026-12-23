@@ -205,12 +205,21 @@ def test_links_to_pastes(monkeypatch):
     monkeypatch.setattr(srv, "fetch", lambda url: asked.append(url) or "a team\r\n")
     for link in ("https://pokepast.es/0123456789abcdef", "pokepast.es/0123456789abcdef/raw", "https://pastebin.com/AbCd1234",
                  "https://pastebin.com/raw/AbCd1234 "):
-        assert srv.team_text(link) == "a team\n"
+        assert srv.team_text(link).strip() == "a team"
     assert asked == ["https://pokepast.es/0123456789abcdef/raw"] * 2 + ["https://pastebin.com/raw/AbCd1234"] * 2
     for link in ("https://example.com/AbCd1234", "http://localhost:8000/x", "https://pastebin.com.evil.example/AbCd1234"):
         with pytest.raises(BoardError, match="only open links"):
             srv.team_text(link)
     assert srv.team_text(US) == US and len(asked) == 4
+    asked.clear()
+    monkeypatch.setattr(srv, "fetch", lambda url: asked.append(url) or "]" + json.dumps({"team": US}))
+    for link in ("https://psim.us/t/123", "https://play.pokemonshowdown.com/t/123", "<<view-team-123>>", "https://teams.pokemonshowdown.com/view/123"):
+        assert srv.team_text(link) == US
+    assert srv.team_text("psim.us/t/123-ab12") == US
+    assert [u.split("?")[1] for u in asked] == ["teamid=123&password="] * 4 + ["teamid=123&password=ab12"]
+    monkeypatch.setattr(srv, "fetch", lambda url: ']{"actionerror": "no"}')
+    with pytest.raises(BoardError, match="private"):
+        srv.team_text("psim.us/t/123")
 
 
 def test_a_pasted_export():
@@ -220,9 +229,14 @@ def test_a_pasted_export():
     for m in US.split("]"):
         f = m.split("|")
         out.append(f"Nick ({f[0]}) (M) @ {f[2]}\nAbility: {f[3]}\nLevel: 50\n{f[5]} Nature\n" + "\n".join(f"- {x}" for x in f[4].split(",")))
-    got = team_info(board.pack("\n\n".join(out)))["mons"]
-    want = team_info(US)["mons"]
-    assert [(m["name"], m["item"], m["moves"], m["mega"]) for m in got] == [(m["name"], m["item"], m["moves"], m["mega"]) for m in want]
+    text, want = "\n\n".join(out), team_info(US)["mons"]
+    name = "=== [gen9championsvgc2026regmd] My team ===\n\n"
+    for t in (text, name + text + "\n\n\n", text.replace("\n", "  \r\n"), "gen9championsvgc2026regmd]My team|" + US):
+        assert board.pack(t) == board.pack(t.strip())
+        got = team_info(board.pack(t))["mons"]
+        assert [(m["name"], m["item"], m["moves"], m["mega"]) for m in got] == [(m["name"], m["item"], m["moves"], m["mega"]) for m in want]
+    with pytest.raises(BoardError, match="more than one team"):
+        board.pack(name + text + "\n\n" + name + text)
 
 
 def test_old_evs_become_stat_points():

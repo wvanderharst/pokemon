@@ -25,6 +25,7 @@ from __future__ import annotations
 import itertools
 import json
 import random
+import re
 import threading
 from dataclasses import dataclass, field
 
@@ -156,16 +157,32 @@ class Board:
             raise BoardError("The turn must be between 1 and 50.")
 
 
-def pack(team: str) -> str:
-    """A team as Showdown exports it, or packed already, as a packed team pikapro can play."""
-    import pikapro
+def packed(team: str) -> str:
+    """A team as Showdown exports it (also a backup of one team, with its header), or packed already, as a
+    packed team."""
     from poke_env.teambuilder import ConstantTeambuilder
 
-    team = team.strip()
+    team = "\n".join(x.rstrip() for x in team.replace("\ufeff", "").splitlines()).strip()
+    if "|" in team and "\n" not in team:
+        return re.sub(r"^[a-z0-9]*\][^|\]]*\|(?=[^|]*\|[^|]*\|[^|]*\|)", "", team) if re.match(r"gen\d", team) else team
+    headers = re.findall(r"^===.*===$", team, re.M)
+    if len(headers) > 1:
+        raise BoardError("There is more than one team here; paste one at a time.")
+    team = re.sub(r"^===.*===$", "", team, flags=re.M).strip()
     if not team:
         raise BoardError("There is no team here.")
     try:
-        out = team if "|" in team and "\n" not in team else ConstantTeambuilder(team).yield_team()
+        return ConstantTeambuilder(re.sub(r"\n{3,}", "\n\n", team)).yield_team()
+    except Exception as e:
+        raise BoardError("I can't read this team. Copy it from Showdown's teambuilder with Import/Export.") from e
+
+
+def pack(team: str) -> str:
+    """`packed`, as a team pikapro can play, with names as they are written."""
+    import pikapro
+
+    out = packed(team)
+    try:
         if "champions" in FORMAT:
             out = stat_points(out)
         b = pikapro.Battle(FORMAT, [out, out], seed=0)

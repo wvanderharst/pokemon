@@ -77,7 +77,7 @@ function drawSide(s) {
   const fill = async (f) => { err.textContent = ""; try { setTeam(s, await f()) } catch (e) { err.textContent = e.message } };
   head.append($("button", { textContent:"Random tournament team", onclick:() => fill(() => post("/api/sample")) }));
   if (!S.team) {
-    const t = $("textarea", { placeholder:"Paste a team from Showdown's teambuilder (Export), or a pokepast.es or pastebin.com link" }); t.setAttribute("aria-label", who + ": team");
+    const t = $("textarea", { placeholder:"Paste a team from Showdown (Import/Export), or a link: Showdown's Share link, pokepast.es or pastebin.com" }); t.setAttribute("aria-label", who + ": team");
     el.append(t, $("div", { className:"row" }, $("button", { textContent:"Use this team", onclick:() => fill(() => post("/api/team", { text:t.value })) })), err); return }
   head.append($("button", { textContent:"Other team", onclick:() => { S.team = null; S.mons = []; save(); draw() } }));
   if (S.team.note) el.append($("p", { className:"dim", textContent:S.team.note }));
