@@ -582,6 +582,8 @@ and may do anything legal; the bot draws from the mix whose worst answer costs i
 For training there is the same opponent (`vgcbot/abuser.py`, `train_ppo --abuse-frac 0.1`): it
 reads how likely the learner is to play what this turn, and plays the best answer to that. It
 needs no training of its own. The network of iteration 1455 won 12 of 48 games against it.
+`--league-old 4` adds four past versions from the whole run to the opponents, next to the
+latest eight, so that beating last hour's self is not enough.
 
 After each turn, `vgcbot.play --search` posts in the battle chat what it considered
 (`vgcbot/commentary.py`): its likeliest moves before the search, their scores after it, and

@@ -65,3 +65,24 @@ def test_workers_play_it(teams, remote):
     assert {r.label for r in res} == {"self", "abuse"} and all(r.error is None for r in res)
     n = sum(r.label == "abuse" for r in res)
     assert len(eps) == 2 * (12 - n) + n
+
+
+def test_old_opponents_come_from_the_whole_run(tmp_path):
+    from types import SimpleNamespace
+
+    from vgcbot.train_ppo import Old
+
+    for i in range(3, 33, 3):
+        (tmp_path / f"iter_{i:05d}.pt").touch()
+    league = SimpleNamespace(members=[(f"iter_{i}", None) for i in (27, 30)])
+    old, seen = Old(3, tmp_path, lambda p: p.name), set()
+    for _ in range(200):
+        old.draw(league)
+        names = [n for n, _ in old.members]
+        assert len(names) <= 3 and len(set(names)) == len(names) and not {"iter_27", "iter_30"} & set(names)
+        assert all(b == f"iter_{int(n[5:]):05d}.pt" for n, b in old.members)
+        seen |= set(names)
+    assert seen == {f"iter_{i}" for i in range(3, 27, 3)}
+    none = Old(0, tmp_path, None)
+    none.draw(league)
+    assert none.members == []

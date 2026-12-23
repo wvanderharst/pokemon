@@ -491,6 +491,25 @@ class League:
         return self.agents[name]
 
 
+class Old:
+    """Opponents from the whole run, next to the league's latest: `size` of the snapshots saved in
+    `folder` that have left the league, drawn evenly over the run; `draw` replaces the longest
+    staying one. A way of playing that beat the learner long ago stays in the games this way."""
+
+    def __init__(self, size: int, folder, load):
+        self.size, self.folder, self.load = size, folder, load
+        self.members: list[tuple[str, InferenceBatcher]] = []
+
+    def draw(self, league: League) -> None:
+        now = {name for name, _ in league.members + self.members}
+        saved = {f"iter_{int(p.stem[5:])}": p for p in self.folder.glob("iter_*.pt") if p.stem[5:].isdigit()}
+        rest = [n for n in saved if n not in now]
+        if self.size < 1 or not rest:
+            return
+        name = random.choice(rest)
+        self.members = [*self.members, (name, self.load(saved[name]))][-self.size :]
+
+
 def sim_rollouts(args, learner_agent, league: League, teams: list[str], it: int, builtin: dict):
     """One iteration's battles on pikapro, in this process; returns what rollouts() does, plus the sim stats
     and the branch records and stats (empty without --branch-frac)."""
@@ -600,6 +619,9 @@ def main(argv=None):
     ap.add_argument("--stop-window", type=int, default=5)
     ap.add_argument("--stop-vs", default=None, metavar="NAME", help="--stop-win-rate looks at this --vs opponent only")
     ap.add_argument("--league-size", type=int, default=8)
+    ap.add_argument("--league-old", type=int, default=0,
+                    help="workers: this many opponents more, from all of the run's saved snapshots (one is replaced "
+                         "with every new snapshot)")
     ap.add_argument("--snapshot-every", type=int, default=10)
     ap.add_argument("--magnet-coef", type=float, default=0.0,
                     help="pull toward a frozen earlier copy of the policy (the magnet): KL(policy || magnet) on "
@@ -760,12 +782,18 @@ def main(argv=None):
         raise SystemExit("--abuse-frac needs --engine pikapro and --workers, without --branch-frac and --search-frac")
     if args.vs and args.engine != "pikapro":
         raise SystemExit("--vs needs --engine pikapro")
-    fixed = []  # the --vs opponents, as league members that never leave
-    for name, path, _ in parse_vs(args.vs):
+    def frozen_opponent(path):
         m = opponent(path).eval()
         for p in m.parameters():
             p.requires_grad_(False)
-        fixed.append((name, InferenceBatcher(m, max_batch=args.max_batch)))
+        return InferenceBatcher(m, max_batch=args.max_batch)
+
+    old = Old(args.league_old, out, frozen_opponent)
+    for _ in range(args.league_old):
+        old.draw(league)
+    fixed = []  # the --vs opponents, as league members that never leave
+    for name, path, _ in parse_vs(args.vs):
+        fixed.append((name, frozen_opponent(path)))
     styles = {name: style for name, _, style in parse_vs(args.vs) if style}
     if args.own_style:
         styles["learner"] = args.own_style
@@ -825,7 +853,7 @@ def main(argv=None):
         state = {k: v.detach().to("cpu", copy=True) for k, v in model.state_dict().items()}
         if serve_learner is not learner:
             serve_learner.model.load_state_dict(state)
-        members = league.members + fixed
+        members = league.members + old.members + fixed
         serve = {"learner": serve_learner, **dict(members)} if args.remote_inference else None
         seeds = [iteration_seed(args.seed, i, k) for k in range(w.n)]
         pool = population.pool() if population is not None else None
@@ -989,6 +1017,7 @@ def main(argv=None):
                 snap = out / f"iter_{it:05d}.pt"
                 save_checkpoint(snap, model, stage="ppo", iter=it, format=args.format)
                 league.add(f"iter_{it}", model, snap)
+                old.draw(league)
             atomic_save({"iter": it, "model": model.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
                          "za": za.state(), "za_preview": za_preview.state(), "mix": args.mix,
                          "magnet": magnet_state,
