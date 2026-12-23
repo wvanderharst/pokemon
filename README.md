@@ -443,14 +443,21 @@ changed 2 of 4,178 decisions.
 
 As in chess: fill in both teams (paste them from Showdown, or a Showdown share, pokepast.es or pastebin.com link, or take a random tournament team), who is on
 the field and on the bench, HP, status, stat stages, used items, Mega Evolution, each
-Pokémon's last move, weather, terrain, Trick Room, Tailwind and screens. It shows the move
+Pokémon's last move, Encore, Disable and Perish Song's count, weather, terrain, Trick Room, Tailwind and screens. It shows the move
 to play, the mix that keeps you from being read, your win chance against an opponent who
 knows it, and the answers to fear. With nobody on the field it says which four to bring.
+
+**Play it out:** choose the moves of both sides (or click a move in the advice to fill it in)
+and the board becomes the position after the turn, with average luck: what has a chance of
+50% or more happens, the rest does not, damage is the middle roll. Then ask for the best
+move of either side, play on, or go a step back and try something else. Played-out
+positions are the engine's own, so they do count hazards and Substitute; changing the
+board by hand starts again from what the board shows.
 
 `vgcbot/board.py` plays a short quiet history that ends in the position, because the
 network reads the log of a battle. On positions from real games the board shows the network
 the same Pokémon, items and possible moves (`tests/test_board.py`). Not on the board: hazards, a
-move being charged, Encore, Substitute, Perish Song's count, moves before the last turn,
+move being charged, Substitute, Taunt, moves before the last turn,
 and a Mega Evolved Pokémon that has just come back in. It is for studying, not for use
 during a game against someone else.
 

@@ -16,7 +16,7 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .board import Analyst, BoardError, old_evs, pack, packed
+from .board import Analyst, BoardError, Gone, old_evs, pack, packed
 from .vocab import default_vocab, to_id
 from .teams import load_pool
 
@@ -130,7 +130,13 @@ def handler(analyst: Analyst, pool: list[str], port: int):
                     out = team_info(pack(text))
                     if old_evs(packed(text)):
                         out["note"] = "This team was written with old EVs; I turned them into Champions stat points (252 is 32)."
+                    elif not any(m.split("|")[6].strip(",") for m in packed(text).split("]")):
+                        out["note"] = "This team has no stat points, so played-out turns count it as having none."
                     self._json(200, out)
+                elif self.path == "/api/options":
+                    self._json(200, analyst.options(d))
+                elif self.path == "/api/play":
+                    self._json(200, analyst.play(d))
                 elif self.path == "/api/analyse":
                     t = time.perf_counter()
                     out = analyst.analyse(d)
@@ -138,7 +144,7 @@ def handler(analyst: Analyst, pool: list[str], port: int):
                 else:
                     self._json(404, {"error": "There is nothing here."})
             except BoardError as e:
-                self._json(400, {"error": str(e)})
+                self._json(410 if isinstance(e, Gone) else 400, {"error": str(e)})
             except Exception as e:  # a bug: say so, and keep the server up
                 traceback.print_exc()
                 self._json(500, {"error": f"Something went wrong here ({type(e).__name__}: {e})."})

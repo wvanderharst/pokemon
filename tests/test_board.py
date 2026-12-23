@@ -12,7 +12,6 @@ pikapro = pytest.importorskip("pikapro")
 
 from vgcbot import board, sim  # noqa: E402
 from vgcbot.batcher import InferenceBatcher  # noqa: E402
-from vgcbot.belief import base_species  # noqa: E402
 from vgcbot.board import Analyst, Board, BoardError, build  # noqa: E402
 from vgcbot.model import ModelConfig, build_model  # noqa: E402
 from vgcbot.teams import load_pool  # noqa: E402
@@ -99,7 +98,7 @@ def test_positions_of_real_games_look_the_same(analyst):
         def __call__(self, i, m):
             if m.b.turn < 1 or not all(m.b.request_kind(s) == "move" for s in (0, 1)):
                 return
-            d = _of(m)
+            d = board.to_dict(m)
             if any(x.get("mega") and x.get("fresh") for s in d["sides"] for x in s["mons"].values()):
                 return  # refused (see Board.check)
             k = build(Board.from_dict(d), analyst.me, analyst.them)
@@ -118,33 +117,6 @@ def test_positions_of_real_games_look_the_same(analyst):
     assert len(seen) >= 10 and len(wrong) <= 0.1 * len(seen), wrong
 
 
-def _of(m) -> dict:
-    """The board of a running battle."""
-    st, sides = m.b.state(), []
-    for s in (0, 1):
-        x, shown = st.sides[s], sim.seen_species(m, 1 - s)
-        act = [x.team[p].id if p is not None else None for p in x.active[:2]]
-        mons = {}
-        for q in x.team:
-            on = q.id in act
-            status = {"Burn": "brn", "Paralysis": "par", "Poison": "psn", "Toxic": "tox", "Sleep": "slp", "Freeze": "frz"}.get(
-                str(getattr(q.status, "_variant", q.status)), "")
-            names = [str(getattr(v, "move", getattr(v, "id", v))) for v in q.moves]
-            mega = "-Mega" in str(q.species)
-            mons[q.id] = {"hp": 100 * q.hp / board._max_hp(q), "status": status if q.hp else "", "mega": mega,
-                          "boosts": {b: getattr(q.boosts, b) for b in board.BOOSTS} if on else {},
-                          "item": q.item is not None or not m.teams[s].split("]")[q.id].split("|")[2],
-                          "seen": base_species(q.species) in shown, "fresh": on and q.active_turns == 1 and m.b.turn > 1,
-                          "last": names.index(str(q.last_move)) if on and q.active_turns > 1 and str(q.last_move) in names else None}
-        c = x.conditions
-        sides.append({"team": m.teams[s], "active": act, "bench": [q.id for q in x.team if q.id not in act], "mons": mons,
-                      "conditions": {"tailwind": c.tailwind, "reflect": c.reflect, "lightscreen": c.light_screen, "auroraveil": c.aurora_veil}})
-    f = st.field
-    low = lambda v: str(v).lower() if v else None  # noqa: E731
-    return {"sides": sides, "turn": m.b.turn, "weather": [low(f.weather), f.weather_turns], "terrain": [low(f.terrain), f.terrain_turns],
-            "trickroom": f.trick_room_turns}
-
-
 @pytest.mark.parametrize("change, says", [
     (lambda d: d["sides"][0].update(bench=[2]), "all four"),
     (lambda d: d["sides"][0].update(bench=[2, 0]), "two places"),
@@ -154,6 +126,8 @@ def _of(m) -> dict:
     (lambda d: d["sides"][0]["mons"].update({0: {"boosts": {"atk": 9}}}), "stages"),
     (lambda d: d["sides"][0].update(team="nonsense"), "can't be played"),
     (lambda d: d.update(weather=["fog", 3]), "weather"),
+    (lambda d: d["sides"][0]["mons"].update({0: {"encore": [1, 9]}}), "Encore"),
+    (lambda d: d["sides"][0]["mons"].update({0: {"disable": [1, 2], "fresh": True}, 2: {"seen": True}}), "just came in"),
     (lambda d: d.pop("sides"), "can't read"),
 ])
 def test_impossible_boards_are_explained(analyst, change, says):
@@ -247,3 +221,78 @@ def test_old_evs_become_stat_points():
     f = board.pack(team).split("]")[0].split("|")
     assert (f[6], f[8]) == ("1,32,,,,32", "")
     assert board.pack(US) == US
+
+
+def test_encore_disable_and_perish_count(analyst):
+    d = _dict()
+    d["sides"][0]["mons"] = {0: {"encore": [1, 2], "perish": 2}, 1: {"disable": [3, 1], "perish": 1}}
+    p = analyst.options(d)
+    mine = p["board"]["sides"][0]["mons"]
+    assert mine[0]["encore"] == [1, 2] and mine[0]["perish"] == 2 and mine[1]["disable"] == [3, 1]
+    used = [{x["label"] for x in row if "switches" not in x["label"]} for row in p["options"][0]]
+    assert used[0] == {"Garchomp Earthquake"} and not any("Flare Blitz" in x for x in used[1])
+    p = _play(analyst, p, [["Garchomp Earthquake", "Incineroar Protect"], ["Garchomp Dragon Claw on Garchomp", "Incineroar Protect"]])
+    assert p["kind"] == "replace" and "Your Incineroar fainted." in p["log"] and "Your Garchomp: Perish count 1." in p["log"]
+    assert p["board"]["sides"][0]["mons"][0]["encore"] == [1, 1]
+
+
+def _play(analyst, p, labels):
+    ids = [None if o is None else [next(x["id"] for x in row if x["label"] == want) for row, want in zip(o, w)]
+           for o, w in zip(p["options"], labels)]
+    return analyst.play({"pos": p["pos"], "choices": ids})
+
+
+def test_a_turn_with_average_luck(analyst):
+    d = _dict()
+    d["sides"][1]["bench"] = [2]
+    p = analyst.options(d)
+    turn = [["Garchomp Rock Slide", "Incineroar Protect"], ["Garchomp Dragon Claw on Garchomp", "Incineroar switches to Kingambit"]]
+    a, b = _play(analyst, p, turn), _play(analyst, p, turn)
+    assert a["log"] == b["log"] and a["board"] == b["board"] and a["board"]["turn"] == 4  # always the same
+    assert "Their Kingambit came in (100%)." in a["log"] and not any("missed" in x or "flinched" in x or "critical" in x for x in a["log"])
+    assert a["board"]["sides"][1]["active"] == [0, 5]
+    # a second Protect in a row fails: a third is less than a half
+    c = _play(analyst, a, [["Garchomp Rock Slide", "Incineroar Protect"], ["Garchomp Dragon Claw on Incineroar", "Kingambit Protect"]])
+    assert "But it failed." in c["log"]
+    # advice for both sides, there and on the first board again
+    for pos, side in ((a["pos"], 0), (a["pos"], 1), (p["pos"], 0)):
+        out = analyst.analyse({"pos": pos, "side": side})
+        assert out["side"] == side and out["moves"] and all(len(x["actions"]) == 2 for x in out["moves"] + out["answers"])
+
+
+def test_the_opponents_back_is_chosen_until_four_were_seen(analyst):
+    d = _dict()
+    d["sides"][1]["bench"] = [2]
+    p = analyst.options(d)
+    names = lambda p: {x["label"].split(" to ")[1] for x in p["options"][1][0] if "switches" in x["label"]}  # noqa: E731
+    assert names(p) == {"Charizard", "Farigiraf", "Whimsicott", "Kingambit"} and set(p["board"]["sides"][1]["mons"]) == {0, 1, 2}
+    p = _play(analyst, p, [["Garchomp Rock Slide", "Incineroar Protect"], ["Garchomp switches to Whimsicott", "Incineroar Protect"]])
+    assert names(p) == {"Garchomp", "Charizard"} and p["board"]["sides"][1]["active"][0] == 4
+
+
+def test_whole_battles_play_out(analyst):
+    import random
+
+    r, ends = random.Random(2), 0
+    for g in range(4):
+        d = _dict(turn=1)
+        d["sides"][1]["bench"] = []
+        p = analyst.options({**d, "begin": True})
+        assert any("Intimidate" in x for x in p["log"]) and p["board"]["sides"][0]["mons"][0]["boosts"] == {"atk": -1}
+        for _ in range(120):
+            if p["kind"] == "over":
+                ends += 1
+                break
+            for _ in range(60):
+                try:
+                    p = analyst.play({"pos": p["pos"], "choices": [o and [r.choice(row)["id"] for row in o] for o in p["options"]]})
+                    break
+                except BoardError as e:
+                    assert "together" in str(e) or "four" in str(e)
+            else:
+                raise AssertionError(p["options"])
+    assert ends == 4
+    with pytest.raises(board.Gone):
+        analyst.options({"pos": "nothing"})
+    with pytest.raises(BoardError, match="over"):
+        analyst.play({"pos": p["pos"], "choices": [[0, 0], [0, 0]]})

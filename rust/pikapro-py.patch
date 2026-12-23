@@ -26,7 +26,7 @@ index cc77b87..97bbb43 100644
 +#[cfg(feature = "python")]
 +mod vgcbot_search;
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
-index 7e75729..6854bcd 100644
+index 7e75729..2d78c24 100644
 --- a/crates/pikapro-py/src/python.rs
 +++ b/crates/pikapro-py/src/python.rs
 @@ -1060,6 +1060,70 @@ pub(crate) fn int_arg(v: &Bound<'_, PyAny>, what: &str) -> PyResult<Option<i64>>
@@ -122,7 +122,7 @@ index 7e75729..6854bcd 100644
      /// Parses a Showdown choice string against the current request.
      fn parse_choice(&self, side: &Bound<'_, PyAny>, choice: &str) -> PyResult<PyChoice> {
          let side = side_arg(side)?;
-@@ -1302,6 +1381,169 @@ impl PyBattle {
+@@ -1302,6 +1381,191 @@ impl PyBattle {
          PyBattle { game: self.game.clone() }
      }
  
@@ -199,6 +199,28 @@ index 7e75729..6854bcd 100644
 +        };
 +        self.game.battle.set_terrain(t.map(|t| (t, turns)));
 +        Ok(())
++    }
++
++    /// Average luck from here on, or chance again (`Battle::set_average`).
++    fn set_average(&mut self, on: bool) {
++        self.game.battle.set_average(on);
++    }
++
++    /// On an active Pokémon: "encore" or "disable" with a move slot (0 to 3), or
++    /// "perishsong", and the turns left.
++    #[pyo3(signature = (side, id, what, turns, slot=None))]
++    fn set_volatile(&mut self, side: &Bound<'_, PyAny>, id: u8, what: &str, turns: u8, slot: Option<usize>) -> PyResult<bool> {
++        use pikapro::state::Volatiles as V;
++        let side = side_arg(side)?;
++        let v = match what {
++            "encore" => V::ENCORE,
++            "disable" => V::DISABLE,
++            "perishsong" => V::PERISH_SONG,
++            other => return Err(PyValueError::new_err(format!("unknown condition {other}"))),
++        };
++        let team = &self.game.battle.state().side(side).team;
++        let m = slot.and_then(|k| team.iter().find(|m| m.id == id).and_then(|m| m.moves.get(k)).map(|s| s.id));
++        Ok(self.game.battle.set_volatile(side, id, v, m, turns))
 +    }
 +
 +    /// Trick Room's turns left (0: none).
@@ -292,7 +314,7 @@ index 7e75729..6854bcd 100644
      fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyBattle {
          self.__copy__()
      }
-@@ -2234,6 +2476,11 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -2234,6 +2498,11 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_class::<PyChoice>()?;
      m.add_class::<PyActionSpace>()?;
      m.add_class::<PyBattle>()?;
@@ -355,7 +377,7 @@ index 4695f12..fb69509 100644
              mon.ability = AbilityState::Known(a);
          }
 diff --git a/crates/pikapro/src/battle.rs b/crates/pikapro/src/battle.rs
-index ee52c2c..abd3296 100644
+index ee52c2c..0d9d893 100644
 --- a/crates/pikapro/src/battle.rs
 +++ b/crates/pikapro/src/battle.rs
 @@ -1,6 +1,6 @@
@@ -429,7 +451,7 @@ index ee52c2c..abd3296 100644
              format,
          };
          // Showdown builds p1's Pokémon, then p2's (`setPlayer`), drawing a
-@@ -269,6 +311,232 @@ impl Battle {
+@@ -269,6 +311,285 @@ impl Battle {
          &self.state
      }
  
@@ -556,6 +578,9 @@ index ee52c2c..abd3296 100644
 +            if let (Some(item), None) = (old.item, new.item) {
 +                self.emit(BattleEvent::ItemEnd { actor: target, item, note: ItemEndNote::None, from: None, of: None });
 +            }
++            if self.state.turn > 0 {
++                resolve::disable_moves(self, Position::new(side, pos as u8)); // a Choice item gone unlocks its holder
++            }
 +        }
 +        self.masks_cached = resolve::events::Cached::No;
 +        self.conditions_changed();
@@ -627,6 +652,56 @@ index ee52c2c..abd3296 100644
 +        self.field_was_set();
 +    }
 +
++    /// Average luck from here on, or (`false`) chance again: median damage, no
++    /// random critical hits, moves hit, and of the rest what has a chance of a
++    /// half or more happens. For playing out a board someone set up.
++    pub fn set_average(&mut self, on: bool) {
++        self.fate = Fate { active: on, ..Fate::default() };
++        self.rng.set_average(on);
++    }
++
++    /// Encore into `move_id`, Disable of it, or Perish Song's count (`turns`
++    /// left) on the active Pokémon with stable id `id`, for a board someone set
++    /// up. Returns false (changing nothing) when it is not active or does not
++    /// have the move.
++    pub fn set_volatile(&mut self, side: SideId, id: u8, volatile: u128, move_id: Option<pikapro_data::MoveId>, turns: u8) -> bool {
++        use crate::event::Volatile;
++        use crate::state::Volatiles;
++        let Some(slot) = self.state.side(side).position_of(id) else { return false };
++        let pos = Position::new(side, slot as u8);
++        if turns == 0 || !self.state.side(side).is_active(pos.slot) {
++            return false;
++        }
++        let target = resolve::actor(self, pos);
++        let Some(mon) = self.state.at_mut(pos) else { return false };
++        if volatile == Volatiles::PERISH_SONG {
++            mon.volatile_counters.perish_song = turns;
++            mon.volatiles.add(volatile);
++            for count in (turns..=3).rev() {
++                self.emit(BattleEvent::PerishCount { actor: target, count, silent: false });
++            }
++            return true;
++        }
++        let Some(m) = move_id.filter(|&m| mon.moves.iter().any(|s| s.id == m)) else { return false };
++        let (what, named) = if volatile == Volatiles::ENCORE {
++            mon.volatile_counters.encore = turns;
++            mon.volatile_counters.encore_move = m;
++            mon.last_move = Some(m);
++            (Volatile::Encore, None)
++        } else if volatile == Volatiles::DISABLE {
++            mon.volatile_counters.disable = turns;
++            mon.volatile_counters.disable_move = m;
++            (Volatile::Disable, Some(m))
++        } else {
++            return false;
++        };
++        mon.volatiles.add(volatile);
++        self.emit(BattleEvent::VolatileStart { actor: target, volatile: what, move_id: named });
++        resolve::disable_moves(self, pos);
++        self.field_was_set();
++        true
++    }
++
 +    fn field_was_set(&mut self) {
 +        self.masks_cached = resolve::events::Cached::No;
 +        self.conditions_changed();
@@ -662,7 +737,7 @@ index ee52c2c..abd3296 100644
      /// The seed of the battle's current random stream: the one it was
      /// created with ([`BattleOptions::seed`]) or, for a [`Battle::fork`],
      /// the fork's. Replaying a battle takes its format, teams, choices and
-@@ -470,6 +738,7 @@ impl Battle {
+@@ -470,6 +791,7 @@ impl Battle {
              handler_calls,
              fresh_speeds,
              legal,
@@ -670,7 +745,7 @@ index ee52c2c..abd3296 100644
          } = self;
          Battle {
              format: format.clone(),
-@@ -496,7 +765,62 @@ impl Battle {
+@@ -496,7 +818,62 @@ impl Battle {
              handler_calls: *handler_calls,
              fresh_speeds: *fresh_speeds,
              legal: *legal,
@@ -707,7 +782,7 @@ index ee52c2c..abd3296 100644
 +        let (s, i) = (side.index(), id as usize);
 +        if i >= 6 {
 +            return;
-         }
++        }
 +        let n = hits.len().min(8);
 +        self.fate.indirect[s][i][..n].copy_from_slice(&hits[..n]);
 +        self.fate.indirect_len[s][i] = n as u8;
@@ -718,7 +793,7 @@ index ee52c2c..abd3296 100644
 +        let (s, i) = (side.index(), id as usize);
 +        if i >= 6 {
 +            return;
-+        }
+         }
 +        let n = hits.len().min(8);
 +        self.fate.script[s][i][..n].copy_from_slice(&hits[..n]);
 +        self.fate.script_len[s][i] = n as u8;
@@ -800,10 +875,18 @@ index cb07f71..8436e7e 100644
  /// move the lock ends; otherwise every other move is disabled (unless the
  /// item is suppressed).
 diff --git a/crates/pikapro/src/resolve/mod.rs b/crates/pikapro/src/resolve/mod.rs
-index fa181f5..6076125 100644
+index fa181f5..43557a4 100644
 --- a/crates/pikapro/src/resolve/mod.rs
 +++ b/crates/pikapro/src/resolve/mod.rs
-@@ -309,7 +309,22 @@ fn run_action(battle: &mut Battle, action: Action) {
+@@ -69,6 +69,7 @@ pub(crate) mod events;
+ mod forme;
+ mod itemmoves;
+ pub(crate) use itemmoves::own_disable_move;
++pub(crate) use volatiles::disable_moves;
+ pub(crate) mod items;
+ pub(crate) use events::MoveState;
+ 
+@@ -309,7 +310,22 @@ fn run_action(battle: &mut Battle, action: Action) {
              // A Pokémon that fainted or left the field loses its move, and
              // Showdown skips the end-of-action processing entirely.
              let Some(user) = mon.and_then(|m| active_position(battle, m)) else { return };
@@ -827,7 +910,7 @@ index fa181f5..6076125 100644
          }
          ActionKind::Terastallize => {
              if let Some(pos) = mon.and_then(|m| active_position(battle, m)) {
-@@ -1146,6 +1161,20 @@ pub(crate) fn spread_damage(
+@@ -1146,6 +1162,20 @@ pub(crate) fn spread_damage(
          return None;
      }
      let mut amount = if amount != 0 { amount.max(1) } else { 0 };
@@ -961,7 +1044,7 @@ index 2bfb64d..2744c5c 100644
  
  /// Showdown's `addChoice`: resolve and append.
 diff --git a/crates/pikapro/src/resolve/secondaries.rs b/crates/pikapro/src/resolve/secondaries.rs
-index 318603a..bcb8fc7 100644
+index 318603a..7787661 100644
 --- a/crates/pikapro/src/resolve/secondaries.rs
 +++ b/crates/pikapro/src/resolve/secondaries.rs
 @@ -39,7 +39,7 @@ pub(crate) fn self_drops(battle: &mut Battle, targets: &Targets, user: Position,
@@ -991,7 +1074,7 @@ index 318603a..bcb8fc7 100644
          if roll < chance(battle, user, secondary, own)
              && let Some(b) = secondary.self_boosts
          {
-@@ -236,3 +236,9 @@ mod tests {
+@@ -236,3 +236,11 @@ mod tests {
          assert_eq!(with_self(&b, &data), 0b10);
      }
  }
@@ -999,5 +1082,60 @@ index 318603a..bcb8fc7 100644
 +/// A secondary effect's roll: 99 under a search's fate, so only effects
 +/// that always happen do.
 +fn fated_roll(battle: &mut Battle) -> u32 {
-+    if battle.fate.active { 99 } else { battle.rng.random(100) }
++    if battle.rng.is_average() {
++        49 // a chance of 50% or more comes true
++    } else if battle.fate.active { 99 } else { battle.rng.random(100) }
 +}
+diff --git a/crates/pikapro/src/rng.rs b/crates/pikapro/src/rng.rs
+index 244ee73..56ed236 100644
+--- a/crates/pikapro/src/rng.rs
++++ b/crates/pikapro/src/rng.rs
+@@ -65,6 +65,8 @@ enum Backend {
+ #[derive(Clone, Debug)]
+ pub struct BattleRng {
+     backend: Backend,
++    /// Average luck instead of draws ([`BattleRng::set_average`]).
++    average: bool,
+     /// Every `(bound, result)` drawn since the last [`take_trace`], when
+     /// tracing is enabled. A bound of 0 stands for 2^32 (a raw draw).
+     ///
+@@ -168,7 +170,18 @@ impl BattleRng {
+             }
+             Seed::Sodium(key) => Backend::Sodium(key),
+         };
+-        BattleRng { backend, trace: None }
++        BattleRng { backend, average: false, trace: None }
++    }
++
++    /// Average luck: a chance of a half or more comes true and a smaller one
++    /// does not, and other draws take the middle. Nothing is drawn meanwhile.
++    pub(crate) fn set_average(&mut self, on: bool) {
++        self.average = on;
++    }
++
++    /// Whether [`BattleRng::set_average`] is on.
++    pub(crate) fn is_average(&self) -> bool {
++        self.average
+     }
+ 
+     /// Starts recording every draw (see [`take_trace`](Self::take_trace)).
+@@ -231,6 +244,9 @@ impl BattleRng {
+     /// `floor(next * n / 2^32)`.
+     #[inline]
+     pub fn random(&mut self, n: u32) -> u32 {
++        if self.average {
++            return n / 2;
++        }
+         let x = ((self.raw() as u64 * n as u64) >> 32) as u32;
+         self.record(n, x);
+         x
+@@ -251,6 +267,9 @@ impl BattleRng {
+     /// `randomChance`.
+     #[inline]
+     pub fn chance(&mut self, numerator: u32, denominator: u32) -> bool {
++        if self.average {
++            return 2 * numerator >= denominator;
++        }
+         self.random(denominator) < numerator
+     }
+ 
