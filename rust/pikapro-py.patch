@@ -852,6 +852,18 @@ index f41ac71..82277ab 100644
          miss => {
              // A `smartTarget` move's first miss is silent and
              // turns `smartTarget` off.
+diff --git a/crates/pikapro/src/resolve/handlers.rs b/crates/pikapro/src/resolve/handlers.rs
+index 37dbd40..fe053cc 100644
+--- a/crates/pikapro/src/resolve/handlers.rs
++++ b/crates/pikapro/src/resolve/handlers.rs
+@@ -155,6 +155,7 @@ pub(crate) const fn vol(flag: u128) -> u8 {
+     flag.trailing_zeros() as u8 + 1
+ }
+ 
++#[cfg(target_pointer_width = "64")]
+ const _: () = assert!(size_of::<Handler>() <= 48 && align_of::<Handler>() == 8);
+ 
+ impl Handler {
 diff --git a/crates/pikapro/src/resolve/items/held.rs b/crates/pikapro/src/resolve/items/held.rs
 index cb07f71..8436e7e 100644
 --- a/crates/pikapro/src/resolve/items/held.rs

@@ -14,3 +14,4 @@ __pycache__/
 !data/
 .pikapro-src/
 board.code
+web/engine/target/

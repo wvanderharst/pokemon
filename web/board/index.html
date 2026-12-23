@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VGC analysis board</title>
+<meta name="claude:search" content="An analysis board for Pokémon VGC doubles (Champions). Paste two teams, set up a position, choose the moves of both sides and see the board after a turn with average luck. A simple rule-based bot suggests moves for both sides and estimates the win chance by playing the position out. Like a chess analysis board.">
+<style>
+:root { --bg:#eef1f0; --panel:#fff; --ink:#17211f; --dim:#5c6b67; --line:#cfd8d5; --us:#0f6b5c; --them:#a63d2f; --soft:#e3eeeb; --bar:#0f6b5c; }
+@media (prefers-color-scheme: dark) { :root { --bg:#121816; --panel:#1b2321; --ink:#e6edeb; --dim:#9aaba6; --line:#33403c; --us:#58c4ae; --them:#ee8b7c; --soft:#22302c; --bar:#58c4ae; } }
+:root { color-scheme:light dark } :root[data-theme=light] { color-scheme:light; --bg:#eef1f0; --panel:#fff; --ink:#17211f; --dim:#5c6b67; --line:#cfd8d5; --us:#0f6b5c; --them:#a63d2f; --soft:#e3eeeb; --bar:#0f6b5c; } :root[data-theme=dark] { color-scheme:dark; --bg:#121816; --panel:#1b2321; --ink:#e6edeb; --dim:#9aaba6; --line:#33403c; --us:#58c4ae; --them:#ee8b7c; --soft:#22302c; --bar:#58c4ae; }
+* { box-sizing:border-box }
+body { margin:0; background:var(--bg); color:var(--ink); font:15px/1.45 "Segoe UI", system-ui, sans-serif }
+header { padding:14px 20px 0; display:flex; gap:16px; align-items:baseline; flex-wrap:wrap }
+h1 { font-size:20px; margin:0 } h2 { font-size:16px; margin:0 } h3 { font-size:13px; margin:0 0 6px; color:var(--dim); font-weight:600 }
+header p { margin:0; color:var(--dim) }
+main { display:grid; grid-template-columns:minmax(0,1fr) 420px; gap:16px; padding:14px 20px 40px; align-items:start; max-width:1400px }
+@media (max-width:1000px) { main { grid-template-columns:minmax(0,1fr); padding:12px 12px 40px } button, select, input, textarea { font-size:16px } button, .plan select { min-height:40px } #side { position:static !important; max-height:none !important } }
+section { background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:14px; margin-bottom:12px }
+.head { display:flex; gap:10px; align-items:center; margin-bottom:10px; flex-wrap:wrap } .head h2 { margin-right:auto }
+.us h2 { color:var(--us) } .them h2 { color:var(--them) }
+button, select, input, textarea { font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:4px 8px }
+button { cursor:pointer } button:hover { border-color:var(--dim) }
+:focus-visible { outline:2px solid var(--us); outline-offset:1px }
+.main { background:var(--us); color:var(--panel); border-color:var(--us); font-weight:600; padding:7px 14px }
+#go, #go1 { width:100%; padding:9px 14px; margin-bottom:8px } button:disabled { opacity:.6; cursor:wait }
+.plan { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px } .plan select { width:100%; margin-bottom:6px } .them h3 { color:var(--them) } .us h3 { color:var(--us) }
+details { margin-top:10px; border-top:1px solid var(--line); padding-top:8px } summary { cursor:pointer; font-weight:600 } ol { margin:6px 0 0; padding-left:22px }
+button.move { display:block; width:100%; text-align:left; border:0; padding:4px 6px; margin:5px -6px; background:none } button.move:hover { background:var(--soft) }
+textarea { width:100%; height:150px; font:13px/1.4 Consolas, monospace }
+.mons { display:grid; grid-template-columns:repeat(auto-fill,minmax(235px,1fr)); gap:8px }
+.mon { border:1px solid var(--line); border-radius:6px; padding:8px 10px }
+.mon.field { background:var(--soft); border-color:var(--us) } .them .mon.field { border-color:var(--them) }
+.mon.home { opacity:.65 }
+.mon b { display:block } .mon small { color:var(--dim); display:block; margin-bottom:6px }
+.row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-top:6px }
+label { display:inline-flex; gap:5px; align-items:center }
+.mon input[type=number] { width:74px } .stages { display:grid; grid-template-columns:repeat(4,1fr); gap:4px; margin-top:6px }
+.stages label { flex-direction:column; gap:0; font-size:12px; color:var(--dim); align-items:stretch } .stages select { padding:2px }
+.field-row { display:flex; flex-wrap:wrap; gap:10px 18px } .turns { width:58px }
+#side { position:sticky; top:12px; max-height:calc(100vh - 24px); overflow:auto }
+.more { margin-top:8px; border:0; padding:0 } .more summary { font-weight:400; color:var(--dim) } .more.set summary { color:var(--ink); font-weight:600 }
+.big { font-size:19px; font-weight:650; margin:2px 0 4px; line-height:1.3 }
+.move { margin:9px 0 } .move div:first-child { display:flex; justify-content:space-between; gap:10px } .move span { font-variant-numeric:tabular-nums; white-space:nowrap }
+.bar { height:6px; background:var(--soft); border-radius:3px; margin-top:3px } .bar i { display:block; height:100%; background:var(--bar); border-radius:3px }
+.them-bar i { background:var(--them) } .dim { color:var(--dim) } .err { color:var(--them); font-weight:600 }
+[hidden] { display:none !important }
+</style>
+</head>
+<body>
+<header><h1>VGC analysis board</h1><p>Runs in this page, with the simple heuristic instead of the trained bot. For study, not for use during a game against someone.</p></header>
+<main>
+<div>
+  <section class="them" id="s1"></section>
+  <section><div class="head"><h2>Field</h2><button id="swap">Swap sides</button><button id="clear">New position</button></div>
+    <div class="field-row" id="field"></div></section>
+  <section class="us" id="s0"></section>
+</div>
+<div id="side"><section id="out"><button id="go" class="main">Ask the heuristic</button><div id="res" aria-live="polite"><p class="dim">Fill in both teams, then put two Pokémon of each side on the field.</p></div></section>
+<section id="play"></section></div>
+</main>
+<script src="engine.js"></script>
+<script>
+const STATS = [["atk","Atk"],["def","Def"],["spa","SpA"],["spd","SpD"],["spe","Spe"],["accuracy","Acc"],["evasion","Eva"]];
+const CONDS = [["tailwind","Tailwind",4],["reflect","Reflect",8],["lightscreen","Light Screen",8],["auroraveil","Aurora Veil",8]];
+const blankMon = () => ({ place:"home", hp:100, status:"", boosts:{}, item:true, mega:false, seen:false, fresh:false, last:"", encore:["",2], disable:["",3], perish:0 });
+const blank = () => ({ turn:1, weather:["",5], terrain:["",5], trickroom:0, sides:[0,1].map(() => ({ team:null, mons:[], conditions:{} })) });
+let B; try { B = JSON.parse(localStorage.board) || blank() } catch { B = blank() }
+// played-out battles live only as long as the page: after a reload they are built again from the board
+B.pos = B.opts = null; B.past = (B.past || []).map(p => ({ ...p, board:JSON.stringify({ ...JSON.parse(p.board), pos:null, opts:null }) }));
+const $ = (t, p = {}, ...kids) => { const e = Object.assign(document.createElement(t), p); e.append(...kids); return e };
+const save = () => { try { localStorage.board = JSON.stringify(B) } catch {} };
+// Any change by hand leaves the played-out battle: the board is built again from what it shows.
+const edited = () => { B.pos = null; B.opts = null; save(); draw() };
+const opt = (list, v, set, extra = {}) => { const s = $("select", extra); for (const [k, t] of list) s.append($("option", { value:k, textContent:t })); s.value = v; s.onchange = () => { set(s.value); edited() }; return s };
+const tick = (text, v, set) => { const c = $("input", { type:"checkbox", checked:v }); c.onchange = () => { set(c.checked); edited() }; return $("label", {}, c, text) };
+const num = (v, min, max, set, label, cls = "") => { const i = $("input", { type:"number", value:v, min, max, className:cls }); i.setAttribute("aria-label", label);
+  i.onchange = () => { set(Math.max(min, Math.min(max, +i.value || 0))); edited() }; return i };
+function setTeam(s, t) { B.sides[s].team = t; B.sides[s].mons = t.mons.map(blankMon); B.past = []; edited() }
+
+const unfolded = {};
+function drawSide(s) {
+  const el = document.getElementById("s" + s), S = B.sides[s], who = s ? "Opponent" : "You"; el.replaceChildren();
+  const head = $("div", { className:"head" }, $("h2", { textContent:who })); el.append(head);
+  const err = $("p", { className:"err" });
+  const fill = async (f) => { err.textContent = ""; try { setTeam(s, await f()) } catch (e) { err.textContent = e.message } };
+  head.append($("button", { textContent:"Random tournament team", onclick:() => fill(() => Engine.sample()) }));
+  if (!S.team) {
+    const t = $("textarea", { placeholder:"Paste a team from Showdown (Import/Export), as text (links can't be opened here)" }); t.setAttribute("aria-label", who + ": team");
+    el.append(t, $("div", { className:"row" }, $("button", { textContent:"Use this team", onclick:() => fill(() => Engine.team(t.value)) })), err); return }
+  head.append($("button", { textContent:"Other team", onclick:() => { S.team = null; S.mons = []; B.past = []; edited() } }));
+  if (S.team.note) el.append($("p", { className:"dim", textContent:S.team.note }));
+  const grid = $("div", { className:"mons" });
+  S.team.mons.forEach((m, i) => {
+    const M = S.mons[i], card = $("div", { className:"mon " + (M.place == "home" ? "home" : M.place != "bench" ? "field" : "") }), down = M.hp <= 0 && M.place != "home";
+    card.style.order = { a:0, b:1, bench:down ? 3 : 2, home:4 }[M.place];
+    card.append($("b", { textContent:m.name + (M.mega ? " (Mega)" : "") + (down ? ", fainted" : "") }), $("small", { textContent:m.item + ", " + m.moves.join(", ") }));
+    const places = [["home", s ? "Not seen" : "Not brought"],["a","On the field, left"],["b","On the field, right"],["bench", s ? "Seen, on the bench" : "On the bench"]];
+    const pl = opt(places, M.place, v => { if (v == "a" || v == "b") S.mons.forEach(o => { if (o !== M && o.place == v) o.place = "bench" }); M.place = v; if (s && v == "bench") M.seen = true }); pl.setAttribute("aria-label", m.name + ": where");
+    card.append(pl);
+    if (M.place != "home") {
+      const on = M.place != "bench";
+      card.append($("div", { className:"row" }, $("label", {}, "HP", num(M.hp, 0, 100, v => { M.hp = v; if (!v) { M.status = ""; M.boosts = {}; M.place = "bench" } }, m.name + ": HP in percent"), "%"),
+        down ? "" : opt([["","No status"],["brn","Burned"],["par","Paralysed"],["psn","Poisoned"],["tox","Badly poisoned"],["slp","Asleep"],["frz","Frozen"]], M.status, v => M.status = v)));
+      const r = $("div", { className:"row" }); if (m.item) r.append(tick("Has its item", M.item, v => M.item = v));
+      if (m.mega) r.append(tick("Mega Evolved", M.mega, v => { if (v) S.mons.forEach(o => o.mega = false); M.mega = v }));
+      if (on) { r.append(tick("Just came in", M.fresh, v => { M.fresh = v; if (v) M.last = "" }));
+        if (!M.fresh && B.turn > 1) r.append($("label", {}, "Last move", opt([["","Unknown"], ...m.moves.map((x, k) => [k, x])], M.last, v => M.last = v))) } else if (!down && !s) r.append(tick("Has been on the field", M.seen, v => M.seen = v));
+      card.append(r);
+      // stages and conditions: folded away until something is set
+      const stages = STATS.filter(([k]) => M.boosts[k]).map(([k, t]) => t + " " + (M.boosts[k] > 0 ? "+" : "") + M.boosts[k]), L = lasting(M);
+      const set = [...stages, L.encore && "Encore", L.disable && "Disable", L.perish ? "Perish " + L.perish : ""].filter(Boolean);
+      const more = $("details", { className:"more" + (set.length ? " set" : ""), open:!!unfolded[s + "-" + i] }, $("summary", { textContent:set.length ? set.join(", ") : "Stat stages, Encore, Disable, Perish" }));
+      more.ontoggle = () => { unfolded[s + "-" + i] = more.open };
+      if (on && !M.fresh && B.turn > 1) for (const [k, t, max] of [["encore","Encore",3],["disable","Disable",4]]) {
+        const v = M[k] || (M[k] = ["", 2]);
+        more.append($("div", { className:"row" }, $("label", {}, t, opt([["","No"], ...m.moves.map((x, j) => [j, x])], v[0], x => v[0] = x)), v[0] !== "" ? $("label", {}, num(v[1], 1, max, x => v[1] = x, m.name + ": " + t + ", turns left", "turns"), "turns left") : "")) }
+      if (on) more.append($("div", { className:"row" }, $("label", {}, "Perish count", opt([[0,"No"],[3,"3"],[2,"2"],[1,"1"]], M.perish || 0, v => M.perish = +v))));
+      if (on) more.prepend(more.firstChild, $("div", { className:"stages" }, ...STATS.map(([k, t]) => $("label", {}, t, opt([6,5,4,3,2,1,0,-1,-2,-3,-4,-5,-6].map(n => [n, n > 0 ? "+" + n : n]), M.boosts[k] || 0, v => M.boosts[k] = +v))))), card.append(more);
+    }
+    grid.append(card) });
+  el.append(grid, $("div", { className:"row", style:"margin-top:12px" }, ...CONDS.map(([k, t, max]) => $("label", {}, t, num(S.conditions[k] || 0, 0, max, v => S.conditions[k] = v, who + ": " + t + ", turns left", "turns"))), $("span", { className:"dim", textContent:"turns left" })), err);
+}
+// ---- playing it out
+function take(d) {  // a position from the program: the board shows it
+  d.board.sides.forEach((x, s) => { const S = B.sides[s];
+    S.mons = S.team.mons.map((_, i) => { const m = x.mons[i], M = blankMon(); if (!m) return M;
+      return Object.assign(M, m, { last:m.last ?? "", encore:m.encore || ["",2], disable:m.disable || ["",3], place:x.active[0] === i ? "a" : x.active[1] === i ? "b" : "bench" }) });
+    S.conditions = x.conditions });
+  B.turn = d.board.turn; for (const k of ["weather","terrain"]) B[k] = [d.board[k][0] || "", d.board[k][1] || 5]; B.trickroom = d.board.trickroom;
+  B.pos = d.pos; B.opts = { kind:d.kind, winner:d.winner, sides:d.options }; B.choice = [["",""],["",""]];
+  d.options.forEach((o, s) => o && o.forEach((l, k) => { if (l.length == 1) B.choice[s][k] = l[0].id })) }
+const snap = () => { const { past, ...rest } = B; return JSON.stringify(rest) };
+async function playable(begin) { if (B.pos && B.opts) return; const d = Engine.options({ ...position(), begin });
+  const before = snap(); take(d); if (begin) { B.past = [...(B.past || []), { board:before, title:"The battle begins", lines:d.log }] } save(); draw() }
+function drawPlay(message) {
+  const el = document.getElementById("play"), O = B.opts; el.replaceChildren(); el.hidden = !B.sides.every(S => S.team);
+  const err = $("p", { className:"err", textContent:message || "" }), head = $("div", { className:"head" }, $("h2", { textContent:"Play it out" })); el.append(head);
+  const run = f => async () => { err.textContent = ""; el.querySelectorAll("button").forEach(b => b.disabled = true);
+    try { await f() } catch (e) { drawPlay(e.message) } };
+  if ((B.past || []).length) head.append($("button", { textContent:"One step back", onclick:() => { const p = B.past.pop(), past = B.past; B = { ...JSON.parse(p.board), past }; save(); draw(); document.getElementById("res").replaceChildren() } }));
+  if (!O) {
+    el.append($("p", { className:"dim", textContent:"You choose the moves of both sides, and the board shows the average result: what has a chance of 50% or more happens, damage is the middle roll." }));
+    const row = $("div", { className:"row" }, $("button", { textContent:"Choose moves from here", onclick:run(() => playable(false)) })); if (B.turn == 1) row.append($("button", { textContent:"Start of the battle (with switch-in abilities)", onclick:run(() => playable(true)) }));
+    el.append(row) }
+  else if (O.kind == "over") el.append($("p", { className:"big", textContent:O.winner === 0 ? "You win." : O.winner === 1 ? "The opponent wins." : "It is a tie." }));
+  else {
+    const grid = $("div", { className:"plan" });
+    for (const s of [1, 0]) { const o = O.sides[s]; if (!o) continue; const box = $("div", { className:s ? "them" : "us" }, $("h3", { textContent:s ? "Opponent" : "You" }));
+      o.forEach((l, k) => { if (l.length == 1 && l[0].label == "Nothing") return; const c = $("select"); c.setAttribute("aria-label", (s ? "Opponent" : "You") + (k ? ": right" : ": left"));
+        c.append($("option", { value:"", textContent:"Choose…" })); l.forEach(x => c.append($("option", { value:x.id, textContent:x.label }))); c.value = B.choice[s][k]; c.onchange = () => { B.choice[s][k] = c.value; save() }; box.append(c) });
+      grid.append(box) }
+    el.append(grid, $("div", { className:"row", style:"margin-top:10px" }, $("button", { className:"main", textContent:O.kind == "replace" ? "Send in" : "Play this turn", onclick:run(async () => {
+      const before = snap(), title = O.kind == "replace" ? "Replacements" : "Turn " + B.turn, d = Engine.play({ pos:B.pos, choices:B.choice });
+      take(d); B.past = [...(B.past || []), { board:before, title, lines:d.log }]; save(); draw(); document.getElementById("res").replaceChildren($("p", { className:"dim", textContent:d.kind == "over" ? "" : d.kind == "replace" ? "Choose who comes in, or ask the heuristic." : "New position. Ask the heuristic, or choose the next moves yourself." })) }) }),
+      $("span", { className:"dim", textContent:"The heuristic's moves can be filled in from its advice." }))) }
+  el.append(err);
+  for (const p of [...(B.past || [])].reverse()) el.append($("details", { open:p === B.past.at(-1) }, $("summary", { textContent:p.title }), $("ol", {}, ...p.lines.map(x => $("li", { textContent:x })))));
+}
+function draw() {
+  drawSide(0); drawSide(1); drawPlay(); const f = document.getElementById("field"); f.replaceChildren();
+  f.append($("label", {}, "Turn", num(B.turn, 1, 50, v => B.turn = v, "Turn", "turns")));
+  const timed = (k, t, list) => f.append($("label", {}, t, opt([["","None"], ...list], B[k][0], v => B[k][0] = v), B[k][0] ? num(B[k][1], 1, 8, v => B[k][1] = v, t + ": turns left", "turns") : "", B[k][0] ? "turns left" : ""));
+  timed("weather", "Weather", [["sun","Sun"],["rain","Rain"],["sand","Sandstorm"],["snow","Snow"]]);
+  timed("terrain", "Terrain", [["electric","Electric"],["grassy","Grassy"],["misty","Misty"],["psychic","Psychic"]]);
+  f.append($("label", {}, "Trick Room", num(B.trickroom, 0, 5, v => B.trickroom = v, "Trick Room: turns left", "turns"), "turns left"));
+}
+const lasting = m => { const on = m.place != "bench" && m.hp > 0, was = on && !m.fresh && B.turn > 1; return { perish:on ? m.perish || 0 : 0,
+  encore:was && m.encore && m.encore[0] !== "" ? m.encore : null, disable:was && m.disable && m.disable[0] !== "" ? m.disable : null } };
+function position() {
+  if (B.pos) return { pos:B.pos };
+  return { turn:B.turn, weather:B.weather, terrain:B.terrain, trickroom:B.trickroom, sides:B.sides.map((S, s) => { if (!S.team) throw Error((s ? "The opponent has" : "You have") + " no team yet.");
+    const at = p => { const i = S.mons.findIndex(m => m.place == p); return i < 0 ? null : i }; const mons = {};
+    S.mons.forEach((m, i) => { if (m.place != "home") mons[i] = { hp:m.hp, status:m.status, item:m.item, mega:m.mega, seen:m.place == "bench" && (s == 1 || m.seen), fresh:m.place != "bench" && m.fresh, last:m.place == "bench" || m.fresh || B.turn == 1 ? null : m.last, ...lasting(m), boosts:m.place == "bench" ? {} : m.boosts } });
+    return { team:S.team.packed, names:S.team.mons.map(m => m.name), active:[at("a"), at("b")], bench:S.mons.flatMap((m, i) => m.place == "bench" ? [i] : []), mons, conditions:S.conditions } }) } }
+const pct = p => p > 0 && p < .005 ? "<1%" : Math.round(100 * p) + "%";
+document.getElementById("go").onclick = async e => {
+  const res = document.getElementById("res"), go = e.currentTarget; go.disabled = true; go.textContent = "Thinking…"; res.replaceChildren(); await new Promise(r => setTimeout(r, 30));
+  try {
+    await playable(false); if (B.opts.kind == "over") throw Error("This battle is over.");
+    const d = Engine.advise({ pos:B.pos }), say = x => x.map(a => a.label).filter(x => x != "Nothing").join(" + ") || "Nothing";
+    const fill = list => () => { for (const s of list) if (d.sides[s]) B.choice[s] = d.sides[s].map(a => a.id); save(); drawPlay(); document.getElementById("play").scrollIntoView({ block:"nearest" }) };
+    for (const s of [0, 1]) if (d.sides[s]) res.append($("h3", { textContent:s ? "Opponent" : "You", style:"margin-top:14px" }), $("p", { className:"big", textContent:say(d.sides[s]) }));
+    const bar = $("div", { className:"bar" }), i = $("i"); i.style.width = 100 * d.win + "%"; bar.append(i);
+    res.append($("div", { className:"row" }, ...(d.sides[0] ? [$("button", { textContent:"Fill in for me", onclick:fill([0]) })] : []), ...(d.sides[1] ? [$("button", { textContent:"For the opponent", onclick:fill([1]) })] : []), ...(d.sides[0] && d.sides[1] ? [$("button", { textContent:"For both", onclick:fill([0, 1]) })] : [])),
+      $("div", { className:"move", style:"margin-top:16px" }, $("div", {}, $("div", { textContent:"Your win chance" }), $("span", { textContent:pct(d.win) })), bar),
+      $("p", { className:"dim", textContent:`You won ${pct(d.win)} of ${d.games} games in which both sides went on like the heuristic, with normal luck. It mostly picks the strongest attack and never plans with Protect, so read this as a rough guide.` }));
+  } catch (x) { res.append($("p", { className:"err", textContent:x.message })) }
+  finally { go.disabled = false; go.textContent = "Ask the heuristic" } };
+document.getElementById("swap").onclick = () => { B.sides.reverse(); B.past = []; edited() };
+document.getElementById("clear").onclick = () => { const t = B.sides.map(s => s.team); B = blank(); t.forEach((x, i) => { if (x) { B.sides[i].team = x; B.sides[i].mons = x.mons.map(blankMon) } }); edited() };
+document.querySelector("main").inert = true;
+Engine.load().then(() => { document.querySelector("main").inert = false; draw() }, e => { document.querySelector("main").prepend($("p", { className:"err", textContent:e.message })) });
+</script>
+</body>
+</html>

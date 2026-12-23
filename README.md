@@ -457,6 +457,11 @@ board by hand starts again from what the board shows.
 **On your phone:** add `--home` and open the printed link on a phone on the same Wi-Fi. The link
 has a secret code, kept in `board.code`; delete that file and restart for a new one.
 
+**As a web page, with the heuristic:** `web/board/` is the same board without Python: the engine
+(`web/engine/`, built by `web/build.sh`) runs in the page, the heuristic gives the moves, and the
+win chance comes from playing the position out a thousand times. Serve the folder with
+`python -m http.server`, or publish it as it is.
+
 `vgcbot/board.py` plays a short quiet history that ends in the position, because the
 network reads the log of a battle. On positions from real games the board shows the network
 the same Pokémon, items and possible moves (`tests/test_board.py`). Not on the board: hazards, a

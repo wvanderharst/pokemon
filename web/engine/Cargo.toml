@@ -1,0 +1,27 @@
+# The analysis board's engine for a web page (web/board): pikapro with rust/pikapro-py.patch applied,
+# its source next to this repository as ../vgc_deps/pikapro-src2. Build: web/build.sh
+[package]
+name = "board-engine"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pikapro = { path = "../../../vgc_deps/pikapro-src2/crates/pikapro" }
+pikapro-data = { path = "../../../vgc_deps/pikapro-src2/crates/pikapro-data" }
+pikapro-protocol = { path = "../../../vgc_deps/pikapro-src2/crates/pikapro-protocol" }
+pikapro-view = { path = "../../../vgc_deps/pikapro-src2/crates/pikapro-view" }
+pikapro-rl = { path = "../../../vgc_deps/pikapro-src2/crates/pikapro-rl" }
+pikapro-py = { path = "../../../vgc_deps/pikapro-src2/crates/pikapro-py" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]
