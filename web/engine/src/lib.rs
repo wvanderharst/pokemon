@@ -223,6 +223,13 @@ fn playouts(g: &Game, games: u64, seed: u64, hidden: &[u8]) -> f64 {
         for (&o, &i) in out.iter().zip(&new) {
             b.swap_member(SideId::P2, o, &foe[i as usize], i);
         }
+        won += finish(g, b, &mut rng);
+    }
+    won / games.max(1) as f64
+}
+
+/// Plays `b` (of game `g`) to its end as the heuristic does: 1 if the first side wins, 0.5 for a tie.
+fn finish(g: &Game, mut b: Battle, rng: &mut BattleRng) -> f64 {
         let mut w = Watch::new(g);
         for _ in 0..400 {
             if b.is_over() {
@@ -230,21 +237,41 @@ fn playouts(g: &Game, games: u64, seed: u64, hidden: &[u8]) -> f64 {
             }
             for s in SideId::BOTH {
                 if !b.is_over() && b.request(s) != Request::Wait {
-                    let c = w.choose(&b, s, &mut rng);
+                    let c = w.choose(&b, s, rng);
                     if b.submit(s, c).is_err() {
-                        let c = b.legal_actions(s).sample(&mut rng);
+                        let c = b.legal_actions(s).sample(rng);
                         let _ = b.submit(s, c);
                     }
                 }
             }
         }
-        won += match b.result().and_then(|r| r.winner) {
+        match b.result().and_then(|r| r.winner) {
             Some(SideId::P1) => 1.0,
             Some(_) => 0.0,
             None => 0.5,
-        };
+        }
+}
+
+/// At team preview: for each of the first side's orders ("1, 2, 3, 4") and each of the second's, the games of
+/// `games` that the first side wins, row by row.
+fn leads(g: &Game, ours: &[&str], theirs: &[&str], games: usize, seed: u64) -> Result<Vec<f64>, String> {
+    let parse = |s: SideId, x: &[&str]| x.iter().map(|o| g.parse_choice(s, &format!("team {o}"))).collect::<Result<Vec<_>, _>>();
+    let (ours, theirs) = (parse(SideId::P1, ours)?, parse(SideId::P2, theirs)?);
+    let mut rng = BattleRng::new(Seed::fast(seed));
+    let mut out = Vec::with_capacity(ours.len() * theirs.len());
+    for &a in &ours {
+        for &c in &theirs {
+            let mut won = 0.0;
+            for _ in 0..games {
+                let mut b = g.battle.fork(Seed::fast(((rng.next_u32() as u64) << 32) | rng.next_u32() as u64));
+                b.submit(SideId::P1, a).map_err(|e| e.to_string())?;
+                b.submit(SideId::P2, c).map_err(|e| e.to_string())?;
+                won += finish(g, b, &mut rng);
+            }
+            out.push(won);
+        }
     }
-    won / games.max(1) as f64
+    Ok(out)
 }
 
 fn grid<T: Copy + Default>(x: &str, f: impl Fn(u8) -> T) -> Result<[[T; 6]; 2], String> {
@@ -340,6 +367,11 @@ pub fn run(call: &str) -> Res {
             "playouts" => {
                 let hidden: Vec<u8> = at(4).split(',').filter_map(|x| x.parse().ok()).collect();
                 Ok(playouts(g, n(at(2))?, n(at(3))?, &hidden).to_string())
+            }
+            "leads" => {
+                let orders = |k: usize| at(k).split(';').filter(|x| !x.is_empty()).collect::<Vec<_>>();
+                let w = leads(g, &orders(2), &orders(3), n(at(4))?, n(at(5))?)?;
+                Ok(format!("[{}]", w.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")))
             }
             "show" => {
                 // side, id, hp or "", status or "-", seven stages or "", item: "" none, "-" as it is

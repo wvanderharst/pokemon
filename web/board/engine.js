@@ -131,6 +131,29 @@ const Engine = (() => {
     let n = 0, won = 0; while (n < 1000 && performance.now() - t < 1200) { won += 20 * +call("playouts", pos, 20, rnd(), hidden.get(pos)); n += 20 }
     return { sides, win:won / n, games:n } }
 
+  // Which four to bring, and who leads: every choice of ours against every choice of theirs, then more games between
+  // the better ones. How often to play each is the solution of that table (regret matching): what can't be exploited.
+  function solve(M) {  // M[i][j]: our win chance; -> both sides' mix, and each choice's win chance against the other's
+    const a = M.length, b = M[0].length, ra = Array(a).fill(0), rb = Array(b).fill(0), sa = Array(a).fill(0), sb = Array(b).fill(0), norm = r => { const t = r.reduce((x, y) => x + y, 0); return t ? r.map(x => x / t) : r.map(() => 1 / r.length) };
+    const rows = y => M.map(r => r.reduce((t, v, j) => t + v * y[j], 0)), cols = x => M[0].map((_, j) => M.reduce((t, r, i) => t + r[j] * x[i], 0)), dot = (x, y) => x.reduce((t, v, i) => t + v * y[i], 0);
+    for (let t = 1; t <= 1500; t++) { const x = norm(ra), u = cols(x); let v = dot(rb, u) / (rb.reduce((p, q) => p + q, 0) || 1); if (!rb.some(Boolean)) v = dot(norm(rb), u);
+      const y = norm(rb); for (let j = 0; j < b; j++) { sb[j] += t * y[j]; rb[j] = Math.max(0, rb[j] + v - u[j]) }
+      const w = rows(norm(rb)), z = dot(x, w); for (let i = 0; i < a; i++) { sa[i] += t * x[i]; ra[i] = Math.max(0, ra[i] + w[i] - z) } }
+    const x = norm(sa), y = norm(sb); return { x, y, us:rows(y), them:cols(x).map(v => 1 - v) } }
+  async function leads(d, progress) {
+    const g = +call("new", d.sides[0].team, d.sides[1].team, rnd()), t0 = performance.now(); let games = 0, last = t0, best;
+    let top = d.sides.map(S => { const two = list => list.flatMap((a, i) => list.slice(i + 1).map(b => [a, b])), ids = S.names.map((_, i) => i);
+      return two(ids).flatMap(l => two(ids.filter(i => !l.includes(i))).map(b => ({ four:[...l, ...b] }))) });
+    const key = x => x.four.map(i => i + 1).join(", "), rounds = [[90, 2], [30, 14], [12, 120]], total = rounds.reduce((t, [k, n]) => t + k * k * n, 0);
+    try { for (const [keep, each] of rounds) {
+        top = top.map(l => l.slice(0, keep)); const M = [], foes = top[1].map(key).join(";");
+        for (const x of top[0]) { M.push(json("leads", g, key(x), foes, each, rnd()).map(w => w / each)); games += each * top[1].length;
+          if (performance.now() - last > 60) { progress(Math.min(.99, games / total)); await new Promise(r => setTimeout(r)); last = performance.now() } }
+        const { x, y, us, them } = solve(M); best = [[x, us], [y, them]];
+        top = top.map((l, s) => l.map((c, i) => ({ four:c.four, play:best[s][0][i], win:best[s][1][i] })).sort((p, q) => q.win + q.play / 4 - p.win - p.play / 4)) }
+    } finally { if (!broken) call("drop", g) }
+    return { games, seconds:(performance.now() - t0) / 1000, sides:top.map(l => l.sort((p, q) => q.play - p.play || q.win - p.win)) } }
+
   // ---- what happened, in words (vgcbot/board.py: tell)
   const STATS = { atk:"Attack", def:"Defense", spa:"Sp. Atk", spd:"Sp. Def", spe:"Speed", accuracy:"accuracy", evasion:"evasion" }, SAID = { brn:"burned", par:"paralysed", psn:"poisoned", tox:"badly poisoned", slp:"asleep", frz:"frozen" }, SKY = { RainDance:"rain", SunnyDay:"sun", Sandstorm:"a sandstorm", Snow:"snow", Snowscape:"snow" };
   function tell(lines) {
@@ -167,4 +190,4 @@ const Engine = (() => {
     const [code, pool] = await Promise.all([get("engine.wasm.txt"), get("teams.json")]);
     const bin = Uint8Array.from(atob(code.trim()), c => c.charCodeAt(0)); wasm = (await WebAssembly.instantiate(bin, {})).instance.exports;
     const list = JSON.parse(pool); Engine.sample = () => team(list[Math.floor(Math.random() * list.length)].team) }
-  return { load, team, options, play, advise } })();
+  return { load, team, options, play, advise, leads } })();

@@ -56,7 +56,7 @@ label { display:inline-flex; gap:5px; align-items:center }
     <div class="field-row" id="field"></div></section>
   <section class="us" id="s0"></section>
 </div>
-<div id="side"><section id="out"><button id="go" class="main">Ask the heuristic</button><div id="res" aria-live="polite"><p class="dim">Fill in both teams, then put two Pokémon of each side on the field.</p></div></section>
+<div id="side"><section id="out"><button id="go" class="main">Ask the heuristic</button><div id="res" aria-live="polite"><p class="dim">Fill in both teams. With nobody on the field yet, you get the leads: which four to bring.</p></div></section>
 <section id="play"></section></div>
 </main>
 <script src="engine.js"></script>
@@ -174,9 +174,22 @@ function position() {
     S.mons.forEach((m, i) => { if (m.place != "home") mons[i] = { hp:m.hp, status:m.status, item:m.item, mega:m.mega, seen:m.place == "bench" && (s == 1 || m.seen), fresh:m.place != "bench" && m.fresh, last:m.place == "bench" || m.fresh || B.turn == 1 ? null : m.last, ...lasting(m), boosts:m.place == "bench" ? {} : m.boosts } });
     return { team:S.team.packed, names:S.team.mons.map(m => m.name), active:[at("a"), at("b")], bench:S.mons.flatMap((m, i) => m.place == "bench" ? [i] : []), mons, conditions:S.conditions } }) } }
 const pct = p => p > 0 && p < .005 ? "<1%" : Math.round(100 * p) + "%";
+// who leads: puts a choice of four on the board (the opponent's back stays unseen)
+function bring(s, four) { B.sides[s].mons.forEach((m, i) => { const k = four.indexOf(i); Object.assign(m, blankMon(), { place:k == 0 ? "a" : k == 1 ? "b" : k > 1 && !s ? "bench" : "home" }) }); B.turn = 1; edited() }
+async function showLeads(res, progress) {
+  const d = await Engine.leads(position(), progress), name = (s, i) => B.sides[s].team.mons[i].name;
+  const say = (s, f) => `${name(s, f[0])} + ${name(s, f[1])}`, back = (s, f) => `back: ${name(s, f[2])}, ${name(s, f[3])}`, [me, them] = d.sides.map(x => x[0]);
+  const row = (s, x) => { const b = $("div", { className:"bar" + (s ? " them-bar" : "") }), i = $("i"); i.style.width = 100 * x.win + "%"; b.append(i);
+    return $("button", { className:"move", title:"Put on the board", onclick:() => bring(s, x.four) }, $("div", {}, $("div", {}, say(s, x.four), $("small", { className:"dim", style:"display:block", textContent:back(s, x.four) })), $("span", { textContent:x.play < .05 ? pct(x.win) : `${pct(x.win)}, play ${pct(x.play)}` })), b) };
+  res.append($("h3", { textContent:"Your leads", style:"margin-top:14px" }), $("p", { className:"big", textContent:say(0, me.four) }), $("p", { className:"dim", textContent:"In the " + back(0, me.four) }),
+    $("button", { textContent:"Put both best leads on the board", onclick:() => { bring(1, them.four); bring(0, me.four); document.getElementById("play").scrollIntoView({ block:"nearest" }) } }),
+    $("h3", { textContent:"Your best choices (win chance, how often to play it)", style:"margin-top:16px" }), ...d.sides[0].slice(0, 5).map(x => row(0, x)),
+    $("h3", { textContent:"What the opponent may lead (the same for them)", style:"margin-top:16px" }), ...d.sides[1].slice(0, 5).map(x => row(1, x)),
+    $("p", { className:"dim", textContent:`From ${d.games} games in ${d.seconds.toFixed(0)} seconds, every choice against every choice, with both sides playing like the heuristic. Choices a few percent apart are about equal. It undervalues support Pokémon, because the heuristic hardly uses them. Tap a choice to put it on the board.` })) }
 document.getElementById("go").onclick = async e => {
   const res = document.getElementById("res"), go = e.currentTarget; go.disabled = true; go.textContent = "Thinking…"; res.replaceChildren(); await new Promise(r => setTimeout(r, 30));
   try {
+    if (B.sides.every(S => S.team && S.mons.every(m => m.place == "home"))) { await showLeads(res, p => go.textContent = `Playing games… ${Math.round(100 * p)}%`); return }
     await playable(false); if (B.opts.kind == "over") throw Error("This battle is over.");
     const d = Engine.advise({ pos:B.pos }), say = x => x.map(a => a.label).filter(x => x != "Nothing").join(" + ") || "Nothing";
     const fill = list => () => { for (const s of list) if (d.sides[s]) B.choice[s] = d.sides[s].map(a => a.id); save(); drawPlay(); document.getElementById("play").scrollIntoView({ block:"nearest" }) };
