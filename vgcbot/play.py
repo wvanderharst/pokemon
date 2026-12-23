@@ -79,7 +79,11 @@ def make_bot(args, batcher: InferenceBatcher) -> NeuralPlayer:
             from .live_search import LiveSearch
 
             opts = {}
-            if args.search_style != "average":
+            if args.search_style == "secure":
+                from .counted import Secure
+
+                opts = dict(secure=Secure())
+            elif args.search_style != "average":
                 from .counted import Robust
 
                 opts = dict(candidates=6, opponent_options=6,
@@ -154,9 +158,10 @@ def main(argv=None):
     ap.add_argument("--search", action="store_true",
                     help="local: search every turn (vgcbot.counted) in a copy of the battle; a few seconds a turn")
     ap.add_argument("--search-depth", type=int, default=1, help="with --search: turns to look ahead (1 or 2)")
-    ap.add_argument("--search-style", choices=["average", "robust", "robust-prior"], default="average",
+    ap.add_argument("--search-style", choices=["average", "robust", "robust-prior", "secure"], default="average",
                     help="with --search: score a move by its average against the likely replies, or also by its worst "
-                         "plausible one (counted.Robust), with the reply mix solved (robust) or guessed (robust-prior)")
+                         "plausible one (counted.Robust), with the reply mix solved (robust) or guessed (robust-prior); secure: the "
+                         "mix that holds best against an opponent who knows it (vgcbot.secure)")
     ap.add_argument("--search-punish", type=float, default=0, metavar="SECONDS",
                     help="with --search-style robust: also try every legal reply to its best moves, for at most about "
                          "this long a turn, and avoid moves that a reply it did not expect punishes (vgcbot.punish)")

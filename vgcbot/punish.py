@@ -44,6 +44,26 @@ def hits_partner(obs: dict, a: int, slot: int) -> bool:
     return d["target"] == -(2 - slot) and mon >= 0 and _damaging(int(obs["moves"][mon, d["move"]]))
 
 
+def kind(obs: dict, c) -> tuple:
+    """What a pair of actions amounts to, per Pokémon: protecting, switching, supporting, or
+    attacking (and whom). An opponent answers these; Mega or not, or which attack, matters less."""
+    from . import belief as B
+    from . import damage as D
+
+    out = []
+    for slot, a in enumerate(c):
+        d = decode_action(int(a))
+        if d["kind"] != "move":
+            out.append(d["kind"])
+            continue
+        mon = int(obs["own_active_idx"][slot])
+        name = B.move_name(int(obs["moves"][mon, d["move"]])) if mon >= 0 else None
+        e = D.move_entry(name) if name else {}
+        out.append("protect" if e.get("stallingMove") else "support" if e.get("category") == "Status"
+                   else f"attack {d['target']}")
+    return tuple(out)
+
+
 def varied(cands: list, ok: list[int], k: int, other: int) -> list[int]:
     """The first k of `ok`, and after them the likeliest pairs it takes to have `other` (where
     there are any) in which a Pokémon does something else than in the first: with the likeliest
@@ -107,6 +127,26 @@ def scan(counted, n, ours, theirs) -> np.ndarray:
         elif r >= 0:
             out[c, o] = r
     return out
+
+
+def count(counted, n, ours, theirs) -> np.ndarray:
+    """[ours, theirs]: our win chance with the knockout chances counted; nan: not playable."""
+    from .counted import rust_search
+
+    s = rust_search(counted.batcher, lambda s: _add(s, n, ours, theirs, uncertain=counted.uncertain,
+                                                    min_weight=counted.min_weight), counted.threads)
+    counted.copies += s.copies
+    batch = s.values(both=True)
+    v = iter(np.array(counted.batcher.run_arrays("value", batch) if batch is not None else []).reshape(-1, 2))
+    tot, w = np.zeros((2, len(ours), len(theirs)))
+    for _, c, o, p, r in s.leaves():
+        if r is None:
+            a, b = next(v)
+            r = (a + 1 - b) / 2
+        if r >= 0:
+            tot[c, o] += p * r
+            w[c, o] += p
+    return np.where(w > 0, tot / np.maximum(w, 1e-12), np.nan)
 
 
 def widen(counted, n, more: int) -> None:

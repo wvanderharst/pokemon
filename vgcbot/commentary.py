@@ -99,6 +99,13 @@ def preview_lines(node, best: int, top: int = 3) -> list[str]:
 def lines(turn: int, node, best: int, top: int = 3) -> list[str]:
     """The chat lines for a searched decision (counted._Node, the candidate played)."""
     obs, names = node.obs, [pair(node.obs, c) for c in node.cands]
+    if getattr(node, "secure", False):
+        mix = sorted(((names[i], float(w)) for i, w in enumerate(node.mix) if w > 0), key=lambda x: -x[1])
+        return [f"Turn {turn}, I played: {names[best]}"[:LIMIT],
+                _line("Before search (how likely):", [(names[i], float(node.prior[i])) for i in range(len(names))][:top]),
+                _line("I drew from:", mix[: top + 1]),
+                _line("The answers I had to fear:", [(pair(node.opp_obs, c, hide=False), p) for c, p in node.opp][:top]),
+                f"If you knew that and answered best, I would win {_pct(node.value)}."]
     before = [(names[i], float(node.prior[i])) for i in range(len(names))][:top]
     order = np.argsort([-s for s in node.scores], kind="stable")[:top]
     theirs = [(pair(node.opp_obs, c, hide=False), p) for c, p in node.opp][:top]

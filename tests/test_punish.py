@@ -136,5 +136,16 @@ def test_every_pokemon_gets_an_alternative():
     assert punish.varied(c, list(range(10)), 6, 2) == list(range(6))  # it has nothing else
 
 
+def test_it_mixes_between_kinds_of_play():
+    rule = counted.Robust()
+    u, x = np.array([0.50, 0.50, 0.47, 0.40]), np.array([0.3, 0.3, 0.4, 0.0])
+    kinds = ["protect", "protect", "attack", "switch"]
+    w = counted.robust_mix(u, x, rule, None, (), kinds)
+    assert np.flatnonzero(w).tolist() == [0, 2] and w[0] == pytest.approx(0.625 / 1.05)  # one Protect, no switch
+    assert np.flatnonzero(counted.robust_mix(u, x, rule, None, {2}, kinds)).tolist() == [0]
+    w = counted.robust_mix(u + 0.48, x, rule, None, (), kinds)  # won already: no games
+    assert np.flatnonzero(w).tolist() == [0]
+
+
 def test_off_by_default():
     assert counted.CountedLookahead([]).opts["punish"] is None

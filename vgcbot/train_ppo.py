@@ -84,7 +84,15 @@ def parse_vs(specs) -> list[tuple[str, str, str | None]]:
 
 
 def full_mix(args) -> dict[str, float]:
-    """--mix, with the --vs opponents (each its own kind) taking --vs-frac of the games."""
+    """--mix, with the --vs opponents (each its own kind) taking --vs-frac of the games and
+    the abuser (vgcbot.abuser) --abuse-frac of all."""
+    mix = _mix_with_vs(args)
+    if args.abuse_frac <= 0:
+        return mix
+    return {**{k: v * (1 - args.abuse_frac) for k, v in mix.items()}, "abuse": args.abuse_frac}
+
+
+def _mix_with_vs(args) -> dict[str, float]:
     vs = parse_vs(args.vs)
     if not vs:
         return parse_mix(args.mix)
@@ -557,6 +565,9 @@ def main(argv=None):
                     help="add the smolgen attention module (vgcbot.model), e.g. 128, to the starting network")
     ap.add_argument("--engine", choices=["pikapro", "showdown"], default="pikapro", help="where the battles run")
     ap.add_argument("--concurrency", type=int, default=512, help="pikapro: battles at once (per worker)")
+    ap.add_argument("--abuse-frac", type=float, default=0.0,
+                    help="pikapro with --workers: this share of the games against an opponent that knows how likely the "
+                         "learner is to play what, and answers that (vgcbot.abuser)")
     ap.add_argument("--workers", type=int, default=0, help="pikapro: rollout processes (0: play in this process)")
     ap.add_argument("--overlap", action="store_true",
                     help="workers play the next iteration's battles while the learner trains (one iteration behind)")
@@ -745,6 +756,8 @@ def main(argv=None):
         league.add("init", model, args.init)
     learner = InferenceBatcher(model, max_batch=args.max_batch)
 
+    if args.abuse_frac > 0 and (args.engine != "pikapro" or args.workers < 1 or args.branch_frac > 0 or args.search_frac > 0):
+        raise SystemExit("--abuse-frac needs --engine pikapro and --workers, without --branch-frac and --search-frac")
     if args.vs and args.engine != "pikapro":
         raise SystemExit("--vs needs --engine pikapro")
     fixed = []  # the --vs opponents, as league members that never leave

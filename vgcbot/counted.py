@@ -91,6 +91,7 @@ class Robust:
     reply: str = "regret"  # the average reply: "regret" (regret matching+) or "prior" (the network's guess)
     margin: float = 0.05  # keep the network's own choice unless another scores this much more
     window: float = 0.02  # play a mix of the options scoring within this of the best; 0: always the best
+    kinds: float = 0.05  # mix between different kinds of play scoring within this of the best (0: by window and likely)
     likely: float = 0.01  # mix in only options the network itself gives this chance
     iterations: int = 1000
     other: int = 2  # of our candidates, add some until this many are ones where a Pokémon does not do what the network likes best
@@ -113,6 +114,18 @@ class Punish:
     lost: float = 0.3
     more: int = 6  # with every candidate lost so: how many more of ours to look at
     seconds: float | None = None  # start no new candidate after this long
+
+
+@dataclass(frozen=True)
+class Secure:
+    """Play as if the opponent knows our mix and may do anything legal (vgcbot.secure)."""
+    candidates: int = 8  # ours
+    other: int = 3  # as Robust.other
+    replies: int = 8  # theirs that are counted exactly
+    guesses: int = 2  # of what is hidden from us, averaged
+    pull: float = 0.02  # win chance the network's preferences are worth: decides between equals
+    drop: float = 0.05  # options with less weight in the mix are not played
+    iterations: int = 1000
 
 
 def regret_matching(p, iterations: int = 1000) -> tuple[np.ndarray, np.ndarray]:
@@ -151,24 +164,49 @@ def robust_scores(p: np.ndarray, prior: np.ndarray, rule: Robust) -> tuple[np.nd
 
 
 def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random, own: np.ndarray | None = None,
-                  lost=()) -> int:
+                  lost=(), kinds: list | None = None) -> int:
+    """The candidate to play, drawn from robust_mix."""
+    w = robust_mix(u, x, rule, own, lost, kinds)
+    near = np.flatnonzero(w)
+    return int(near[0]) if len(near) == 1 else int(rng.choices(near.tolist(), weights=w[near].tolist())[0])
+
+
+def robust_mix(u: np.ndarray, x: np.ndarray, rule: Robust, own: np.ndarray | None = None, lost=(),
+               kinds: list | None = None) -> np.ndarray:
     """The candidate to play (0 is the network's own choice). own: the network's probabilities
     of the candidates. In a nearly lost (or won) position every option scores within the
     window, also attacking one's own partner: what the network rules out is not mixed in.
     It can still be played for scoring `margin` more. lost: candidates a reply turns into a
-    loss (vgcbot.punish): played only for scoring best all the same."""
+    loss (vgcbot.punish): played only for scoring best all the same.
+
+    kinds (with rule.kinds > 0): what kind of play each candidate is (vgcbot.punish.kind). Then
+    the mix is between kinds, not between variants of one: every kind within rule.kinds of the
+    best is played as its best candidate, with the equilibrium's weight of the whole kind. The
+    window closes as the game is decided, where every option scores the same."""
     best = int(np.argmax(u))
     if u[best] - u[0] <= rule.margin and 0 not in lost:
         best = 0
+    w = np.zeros(len(u))
     if rule.window <= 0:
-        return best
+        w[best] = 1.0
+        return w
+    if kinds is not None and rule.kinds > 0:
+        v = min(max(float(u[best]), 0.0), 1.0)
+        reps: dict = {}
+        for i in np.argsort(-u, kind="stable"):
+            reps.setdefault(kinds[i], int(i))
+        reps[kinds[best]] = best
+        near = [i for i in reps.values() if i == best or (i not in lost and u[i] >= u[best] - 4 * v * (1 - v) * rule.kinds)]
+        for i in near:
+            w[i] = sum(x[j] for j in range(len(u)) if kinds[j] == kinds[i]) + 0.05 / len(near)
+        return w / w.sum()
     # The mix is around the choice made, so that it does not undo the margin.
     near = np.flatnonzero(np.abs(u - u[best]) <= rule.window) if best == 0 else np.flatnonzero(u >= u[best] - rule.window)
     if own is not None:
         near = near[(own[near] >= rule.likely) | (near == best)]
     near = np.array([i for i in near if i == best or i not in lost])
-    w = x[near] + 0.05 / len(near)
-    return int(rng.choices(near.tolist(), weights=w.tolist())[0])
+    w[near] = x[near] + 0.05 / len(near)
+    return w / w.sum()
 
 
 @dataclass
@@ -198,6 +236,7 @@ class _Node:
     raw: tuple | None = None  # in Rust: both sides' observations (ours, theirs) with what a choice needs
     mix: object = None  # Robust: our equilibrium mix over the candidates
     danger: object = None  # Punish: per candidate, (a reply the network does not expect, what it costs us) or None
+    secure: bool = False  # solved by vgcbot.secure
     lost: object = None  # Punish: the candidates a reply turns into a loss
 
 
@@ -369,8 +408,9 @@ class Counted:
     def __init__(self, batcher: InferenceBatcher, *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, uncertain: int = 2, min_weight: float = 0.02,
                  seed: int = 0, robust: Robust | None = None, rust: bool | None = None, threads: int | None = None,
-                 punish: Punish | None = None):
+                 punish: Punish | None = None, secure: Secure | None = None):
         self.batcher = batcher
+        self.secure = secure  # in Rust: instead of robust and punish
         self.punish = punish  # with robust, in Rust: look for replies the network does not think of
         self.rust = available() if rust is None else rust
         self.threads = threads  # in Rust; None: as many as torch uses
@@ -396,6 +436,12 @@ class Counted:
     def search(self, nodes: list[_Node], level: int = 1, cands: list | None = None) -> None:
         """Fills each node's cands, opp, scores and value."""
         if not nodes:
+            return
+        if self.secure is not None and level == 1:
+            from .secure import solve
+
+            for n in nodes:
+                solve(self, n, self.secure)
             return
         k, o = (self.k, self.o) if level == 1 else (self.k2, self.o2)
         spare = self.robust is not None and level == 1
@@ -614,7 +660,8 @@ class CountedLookahead:
     def __init__(self, agents: list[Agent], *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, min_weight: float = 0.02, margin: float = 0.0,
                  seed: int = 0, mix: tuple[float, float] | None = None, robust: Robust | None = None, preview: dict | None = None, turns: bool = True,
-                 rust: bool | None = None, threads: int | None = None, punish: Punish | None = None, **_):
+                 rust: bool | None = None, threads: int | None = None, punish: Punish | None = None,
+                 secure: Secure | None = None, **_):
         """preview: also search at team preview (vgcbot.preview_search.PreviewSearch's options);
         turns: search the turns; rust: in Rust (None: where pikapro has it), on `threads`."""
         self.fast = available() if rust is None else rust  # sim.play: no poke-env battles needed
@@ -622,7 +669,10 @@ class CountedLookahead:
         self.mix = mix  # (alpha, beta): play vgcbot.search.search_policy's mix
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth,
                          candidates2=candidates2, opponent_options2=opponent_options2,
-                         min_weight=min_weight, robust=robust, rust=self.fast, threads=threads, punish=punish)
+                         min_weight=min_weight, robust=robust, rust=self.fast, threads=threads, punish=punish, secure=secure)
+        if secure is not None and not self.fast:
+            raise ValueError("the secure search needs pikapro with the search in Rust")
+        self.secure = secure
         self.threads = threads
         self.robust = robust
         self.margin = margin
@@ -694,6 +744,8 @@ class CountedLookahead:
         groups: dict[int, list] = {}
         for item in todo:
             groups.setdefault(id(item[0].agents[item[1]]), []).append(item)
+        from .punish import kind
+
         for items in groups.values():
             ag = items[0][0].agents[items[0][1]]
             me = self._greedy(ag)
@@ -715,8 +767,11 @@ class CountedLookahead:
             for (m, s), n in zip(keep, nodes):
                 if not n.cands:
                     continue
-                if self.robust is not None and n.mix is not None:
-                    best = robust_choice(np.array(n.scores), n.mix, self.robust, self.rng, np.asarray(n.prior), n.lost or ())
+                if self.secure is not None:
+                    best = self.rng.choices(range(len(n.cands)), weights=np.asarray(n.mix).tolist())[0]
+                elif self.robust is not None and n.mix is not None:
+                    best = robust_choice(np.array(n.scores), n.mix, self.robust, self.rng, np.asarray(n.prior), n.lost or (),
+                                         [kind(n.obs, c) for c in n.cands])
                 elif self.mix is not None and len(n.scores) > 1:
                     from .search import search_policy
 

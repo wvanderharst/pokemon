@@ -80,7 +80,10 @@ class RemoteBatcher:
             return []
         from .encoder import collate
 
-        batch = collate(obs_list)
+        return self.run_arrays(kind, collate(obs_list))
+
+    def run_arrays(self, kind: str, batch: dict) -> list:
+        batch = dict(batch)
         for k in HALF_KEYS:
             if k in batch:
                 batch[k] = batch[k].astype(np.float16)
@@ -91,7 +94,7 @@ class RemoteBatcher:
         st = self._local.stats
         st.forward_passes += 1
         if kind != "value":
-            st.decisions += len(obs_list)
+            st.decisions += len(rows)
         return rows
 
     def act_batch(self, obs_list):
@@ -165,7 +168,7 @@ class BeliefGrab:
         self.rows = []
 
 
-def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch: dict | None, grab=None):
+def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch: dict | None, grab=None, abuser=None):
     """sim.play, and with `branch` settings, the learner's branch and search points played out after.
     Returns (results, sim stats, branch records, branch sim stats or None).
 
@@ -174,6 +177,10 @@ def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch:
     from . import sim
 
     if not branch:
+        if abuser is not None:
+            from .abuser import Hooks
+
+            grab = Hooks(abuser, grab)
         if grab is not None:
             results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed, hook=grab,
                                       fast=sim.fastobs.available())
@@ -182,6 +189,8 @@ def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch:
         return results, stats, [], None
     from .branch import Brancher, Support, branch_round
 
+    if abuser is not None:
+        raise ValueError("--abuse-frac does not go with --branch-frac or --search-frac")
     frac = branch["frac"]
     search_frac = branch.get("search_frac", 0.0) if branch.get("search_p", 0.0) > 0 else 0.0
     support = Support()
@@ -237,6 +246,10 @@ def _serve(conn, setup: WorkerSetup) -> None:
 
     styles = setup.styles or {}
     learner.teams = style_teams(teams, styles.get("learner"))
+    abuse = None
+    if setup.mix.get("abuse"):  # the learner's network, choosing its turns by what the learner is about to do
+        abuse = builtin["abuse"] = sim.make_agent("neural", batcher(model, "learner"), name="abuse")
+        abuse.teams = teams if styles.get("learner") else None
     evolver = None
     if setup.evolve is not None:
         from .team_variants import Evolver
@@ -265,9 +278,14 @@ def _serve(conn, setup: WorkerSetup) -> None:
             torch.manual_seed(seed)
             games = sim.mixed_games(setup.mix, n_battles, learner, lambda: league[random.choice(names)] if names else None, builtin)
             grab = BeliefGrab(setup.belief_frac, seed) if setup.belief_log and setup.belief_frac > 0 else None
+            abuser = None
+            if abuse is not None:
+                from .abuser import Abuser
+
+                abuser = Abuser(abuse, learner, seed=seed, threads=setup.threads)
             pool = job_pool if job_pool else evolver.pool(seed) if evolver is not None else teams
             results, stats, recs, bstats = branched_play(games, pool, concurrency=setup.concurrency, seed=seed,
-                                                         learner=learner, branch=setup.branch, grab=grab)
+                                                         learner=learner, branch=setup.branch, grab=grab, abuser=abuser)
             if grab is not None:
                 try:
                     grab.save(setup.belief_log, f"s{seed}")
