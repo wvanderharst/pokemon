@@ -1,4 +1,6 @@
 """vgcbot.punish: every legal reply, and what a punished candidate loses."""
+import random
+
 import numpy as np
 import pytest
 import torch
@@ -57,7 +59,7 @@ def test_a_punished_candidate_loses_its_share(monkeypatch):
         v[0, -1] = 0.1
         return v
 
-    rule = counted.Punish(candidates=1, top=1)
+    rule = counted.Punish(candidates=1, top=1, lost=0.0)
     for n, before in _play(rule, monkeypatch, scan):
         new = set(punish.replies(n.opp_obs)) - {c for c, _ in n.opp}
         if n.table is None or not new:
@@ -65,6 +67,48 @@ def test_a_punished_candidate_loses_its_share(monkeypatch):
         assert n.danger[0][0] in new and n.danger[0][1] == pytest.approx(0.4 * rule.trust)
         assert n.scores[0] == pytest.approx(before[0] - rule.weight * 0.4 * rule.trust)
         assert n.scores[1:] == before[1:]
+
+
+def test_a_reply_that_decides_the_game_counts_in_full(monkeypatch):
+    first = []
+
+    def scan(c, n, ours, theirs):
+        v = np.full((1, len(theirs)), 0.5)
+        if n.cands:  # not one of the new guesses
+            first[:] = [n.cands[0]]
+        if ours[0] == first[0]:
+            v[0, -1] = 0.1
+        return v
+
+    rule = counted.Punish(candidates=1, top=1)
+    for n, before in _play(rule, monkeypatch, scan):
+        if n.table is None or not set(punish.replies(n.opp_obs)) - {c for c, _ in n.opp}:
+            continue
+        assert n.lost == {0} and n.scores[0] == pytest.approx(before[0] - 0.4 * rule.trust)
+    rng, u, x = random.Random(0), np.array([0.50, 0.51, 0.3]), np.array([0.9, 0.05, 0.05])
+    picks = lambda lost: {counted.robust_choice(u, x, counted.Robust(), rng, lost=lost) for _ in range(300)}  # noqa: E731
+    assert picks(()) == {0, 1} and picks({0}) == {1}
+
+
+def test_with_every_option_lost_it_looks_further(monkeypatch):
+    seen = {}
+
+    def scan(c, n, ours, theirs):
+        v = np.full((1, len(theirs)), 0.5)
+        if n.cands:
+            seen["six"] = set(n.cands) if len(n.cands) <= 3 else seen["six"]
+        if ours[0] in seen["six"]:
+            v[0, -1] = 0.1
+        return v
+
+    wider = 0
+    for n, before in _play(counted.Punish(top=1), monkeypatch, scan):
+        assert len(n.cands) == len(n.scores) == len(n.danger) == len(n.prior) == len(n.mix)
+        if len(n.cands) > len(before):
+            wider += 1
+            assert n.lost == set(range(len(before))) and len(set(n.cands)) == len(n.cands)
+            assert n.table.shape == (len(n.cands), len(n.opp)) and not any(n.danger[len(before):])
+    assert wider
 
 
 def test_off_by_default():

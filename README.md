@@ -568,7 +568,11 @@ reply it does not expect punishes (`vgcbot/punish.py`). For each of the four bes
 the opponent know the move and tries every legal reply, one copy each with average damage.
 Replies that cost at least 0.1 of win chance are checked again with two new guesses of the
 hidden stats; half of what is left comes off the move's score. The number is the time in seconds
-after which it starts on no further move. Flagged replies played out to the end with real dice:
+after which it starts on no further move. When a reply costs 0.2 or more and leaves at
+most 0.3, the whole drop comes off and the network's favourite loses its head start; if all six
+options are lost so, the next six are searched too. In the 18 of 640 positions where this check
+changed the move, the new one won 37 ±11 points more against the punishing reply and 7 ±8
+fewer against the network's normal play (40 games to the end each). Flagged replies played out to the end with real dice:
 drops of 0.2 or more were real in 10 of 10 cases, those of 0.05 to 0.1 often not.
 
 After each turn, `vgcbot.play --search` posts in the battle chat what it considered

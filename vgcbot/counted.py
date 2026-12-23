@@ -108,6 +108,9 @@ class Punish:
     guesses: int = 2  # new guesses of what is hidden for that check
     drop: float = 0.1  # ignore drops in win chance below this: mostly noise
     trust: float = 0.7  # the real drop per drop found
+    big: float = 0.2  # a drop this large that leaves us at most `lost` counts in full
+    lost: float = 0.3
+    more: int = 6  # with every candidate lost so: how many more of ours to look at
     seconds: float | None = None  # start no new candidate after this long
 
 
@@ -146,13 +149,15 @@ def robust_scores(p: np.ndarray, prior: np.ndarray, rule: Robust) -> tuple[np.nd
     return (1 - rule.cover) * (p @ y) + rule.cover * worst, x
 
 
-def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random, own: np.ndarray | None = None) -> int:
+def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random, own: np.ndarray | None = None,
+                  lost=()) -> int:
     """The candidate to play (0 is the network's own choice). own: the network's probabilities
     of the candidates. In a nearly lost (or won) position every option scores within the
     window, also attacking one's own partner: what the network rules out is not mixed in.
-    It can still be played for scoring `margin` more."""
+    It can still be played for scoring `margin` more. lost: candidates a reply turns into a
+    loss (vgcbot.punish): played only for scoring best all the same."""
     best = int(np.argmax(u))
-    if u[best] - u[0] <= rule.margin:
+    if u[best] - u[0] <= rule.margin and 0 not in lost:
         best = 0
     if rule.window <= 0:
         return best
@@ -160,6 +165,7 @@ def robust_choice(u: np.ndarray, x: np.ndarray, rule: Robust, rng: random.Random
     near = np.flatnonzero(np.abs(u - u[best]) <= rule.window) if best == 0 else np.flatnonzero(u >= u[best] - rule.window)
     if own is not None:
         near = near[(own[near] >= rule.likely) | (near == best)]
+    near = np.array([i for i in near if i == best or i not in lost])
     w = x[near] + 0.05 / len(near)
     return int(rng.choices(near.tolist(), weights=w.tolist())[0])
 
@@ -191,6 +197,7 @@ class _Node:
     raw: tuple | None = None  # in Rust: both sides' observations (ours, theirs) with what a choice needs
     mix: object = None  # Robust: our equilibrium mix over the candidates
     danger: object = None  # Punish: per candidate, (a reply the network does not expect, what it costs us) or None
+    lost: object = None  # Punish: the candidates a reply turns into a loss
 
 
 def _resolve(jobs: list[_Job], batcher: InferenceBatcher) -> None:
@@ -703,7 +710,7 @@ class CountedLookahead:
                 if not n.cands:
                     continue
                 if self.robust is not None and n.mix is not None:
-                    best = robust_choice(np.array(n.scores), n.mix, self.robust, self.rng, np.asarray(n.prior))
+                    best = robust_choice(np.array(n.scores), n.mix, self.robust, self.rng, np.asarray(n.prior), n.lost or ())
                 elif self.mix is not None and len(n.scores) > 1:
                     from .search import search_policy
 

@@ -10,7 +10,10 @@ the opponent know our choice and tries every legal reply:
    replies that beat every known one are scanned again with `guesses` new guesses of the
    opponent's hidden stats and back Pokémon; the drop they still show, on average, counts.
 3. The candidate loses `weight` of the drop. Both sides choose at once, so the whole drop
-   would be too much: a bot that is sure of being read never attacks.
+   would be too much: a bot that is sure of being read never attacks. Except when the reply
+   as good as decides the game (a drop of `big` that leaves at most `lost`): then the whole
+   drop counts, and the network's own choice is not preferred (counted.robust_choice).
+   If all six of our options are lost so, our `more` next likeliest are searched as well.
 
 Checked by playing flagged positions to the end with real dice (36 of them, 40 games for
 each reply): drops of 0.2 or more after step 2 were real in 10 of 10, with 0.19 of win
@@ -20,12 +23,14 @@ chance lost on average; the smaller they are, the more are false. The real drop 
 
 from __future__ import annotations
 
+import dataclasses
 import time
 
 import numpy as np
 
 from . import fast as fastobs
 from .actions import SWITCH_END, decode_action, joint_mask_np
+from .search import expand
 from .sim import engine_belief
 
 
@@ -76,6 +81,30 @@ def scan(counted, n, ours, theirs) -> np.ndarray:
     return out
 
 
+def widen(counted, n, more: int) -> None:
+    """Adds our `more` next likeliest pairs of actions to a searched node."""
+    from .counted import robust_scores
+
+    cands, prior, _ = expand(counted.batcher, [n.obs], len(n.cands) + more)[0]
+    prior = dict(zip(cands, prior))
+    new = [c for c in cands if c not in set(n.cands)]
+    if not new:
+        return
+    tot, w = np.zeros((2, len(new), len(n.opp)))
+    for _, c, o, p, v in counted._play_rust([dataclasses.replace(n, cands=new)], 1):
+        if v is not None:
+            tot[c, o] += p * v
+            w[c, o] += p
+    ok = (w > 0).all(1)
+    if not ok.any():
+        return
+    n.table = np.concatenate([n.table, tot[ok] / w[ok]])
+    n.cands = n.cands + [c for c, k in zip(new, ok) if k]
+    n.prior = np.array([prior.get(c, 0.0) for c in n.cands])
+    u, n.mix = robust_scores(n.table, np.array([p for _, p in n.opp]), counted.robust)
+    n.scores = [float(a) for a in u]
+
+
 def rescore(counted, n, rule) -> None:
     """Fills a searched node's `danger` and takes the drops off its scores."""
     if n.table is None or n.table.shape != (len(n.cands), len(n.opp)):
@@ -86,8 +115,16 @@ def rescore(counted, n, rule) -> None:
     n.danger = [None] * len(n.cands)
     others = []  # the same position with other guesses of what is hidden
     order = [0] + [int(i) for i in np.argsort([-s for s in n.scores], kind="stable") if i != 0]
-    for c in order[: rule.candidates]:
+    wide = None
+    lost = set()  # candidates a reply turns into a loss
+    i = -1
+    while (i := i + 1) < len(order):
+        c = order[i]
+        if i >= rule.candidates and not lost:
+            break  # with one lost, look at the rest too: the choice may fall on them
         if rule.seconds is not None and time.perf_counter() - t0 > rule.seconds:
+            for x in order[i:] if n.cands is wide else ():
+                n.scores[x] = -1.0  # added, but not looked at: no better than the ones known to lose
             break
         v = scan(counted, n, [n.cands[c]], every)[0]
         if np.isnan(v[: len(known)]).all():
@@ -106,5 +143,15 @@ def rescore(counted, n, rule) -> None:
         k = int(drops.argmax())
         if drops[k] >= rule.drop:
             n.danger[c] = every[found[k]], rule.trust * float(drops[k])
-    n.scores = [s - rule.weight * d[1] if d and s >= 0 else s for s, d in zip(n.scores, n.danger)]
+            left = again[:, 1 + k][~np.isnan(again[:, 1 + k])].mean()
+            if drops[k] >= rule.big and left <= rule.lost:
+                lost.add(c)
+        if len(lost) == len(n.cands) and rule.more and n.cands is not wide:
+            widen(counted, n, rule.more)  # every one is: look for a way out among less likely moves
+            order += range(len(n.danger), len(n.cands))
+            n.danger += [None] * (len(n.cands) - len(n.danger))
+            wide = n.cands
+    n.lost = lost
+    n.scores = [s - (1.0 if c in lost else rule.weight) * d[1] if d and s >= 0 else s
+                for c, (s, d) in enumerate(zip(n.scores, n.danger))]
     n.value = max(n.scores)
