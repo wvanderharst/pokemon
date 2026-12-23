@@ -31,7 +31,7 @@ fi
   git fetch -q origin 2>/dev/null || true
   git checkout -q -f "$PIKAPRO_COMMIT"
   git apply "$ROOT/rust/pikapro-py.patch"
-  cp "$ROOT/rust/vgcbot_obs.rs" "$ROOT/rust/vgcbot_belief.rs" crates/pikapro-py/src/
+  cp "$ROOT"/rust/vgcbot_*.rs crates/pikapro-py/src/
 )
 "$PYTHON" -m pip install -q "maturin>=1.9.4,<2"
 rm -rf "$SRC/wheels"

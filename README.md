@@ -555,6 +555,14 @@ likeliest line-ups against the opponent's 8 likeliest, each pairing started in a
 battle and scored at turn 1. Without search in the turns it won 56.2% ±4.0 of 600 games against
 the same network without it; together with the turn search it has not been measured.
 
+Where pikapro is built with it (`scripts/build_pikapro.sh`), everything the counted and the
+preview search do between two calls of the network runs in Rust (`rust/vgcbot_search.rs`), on
+as many threads as torch uses: copying the battle, playing the pairings, reading the log,
+counting the knockout chances, writing the inputs. One searched turn (robust, 6 against 6) went
+from 1.42 s to 0.24 s on one CPU core and takes 0.12 s on four; 85% of that is now the network.
+The Python search stays as the reference: `tests/test_rust_search.py` holds the two to the same
+options, copies and win chances. `VGC_PY_SEARCH=1` switches back to it.
+
 After each turn, `vgcbot.play --search` posts in the battle chat what it considered
 (`vgcbot/commentary.py`): its likeliest moves before the search, their scores after it, and
 the replies it expected. It waits until the turn is over, so it gives nothing away.

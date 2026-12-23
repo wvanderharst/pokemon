@@ -344,6 +344,8 @@ def fast_tables():
                         for n in (D.to_id(c.name) for c in SIDE_CONDITIONS)],
         "statuses": [st.name.lower() for st in STATUSES],
         "megas": [(s, i, f, a) for (s, i), (f, a) in D.megas().items()], "mega_used": MEGA_USED, "ivs": TERA,
+        "accuracy": [(k, float(e["accuracy"]) / 100.0) for k, e in data.moves.items()
+                     if e and e.get("accuracy") and e["accuracy"] is not True],
     })
 
 
@@ -530,7 +532,9 @@ class Tracker:
         return self.mons.get(self._key(ident))
 
     def _line(self, line: str) -> None:
-        p = line.split("|") if isinstance(line, str) else line
+        if not isinstance(line, str):  # poke-env's messages, split: "[spread] p1a,p1b" is looked for as text
+            line = "|".join(line)
+        p = line.split("|")
         if len(p) < 2:
             return
         t = p[1]

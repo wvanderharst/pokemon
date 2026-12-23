@@ -224,16 +224,16 @@ class _Match:
             pk.persistent_id = lambda o, shared=shared: shared.get(id(o))
             pk.dump(f)
             out.append(buf.getvalue())
-        self.frozen = out, pickle.dumps(self.trackers, protocol=pickle.HIGHEST_PROTOCOL)
+        self.frozen = out
 
     def _unpack(self, s: int, player):
         f = self.feeders[s]
-        up = pickle.Unpickler(io.BytesIO(self.frozen[0][s]))
+        up = pickle.Unpickler(io.BytesIO(self.frozen[s]))
         up.persistent_load = {"player": player, "logger": f.logger}.__getitem__
         return up.load()
 
     def fork(self, agents: list[Agent] | None = None, seed: int | None = None, stats: SimStats | None = None,
-             respec_for: int | None = None, back: bool = True) -> "_Match":
+             respec_for: int | None = None, back: bool = True, fast: bool = False) -> "_Match":
         """A copy of this battle that goes on separately: the engine forked (with `seed`,
         its own future randomness; without, the same future) and both clients' poke-env
         battles copied. `agents` (per side) play the copy; by default the same ones.
@@ -243,9 +243,13 @@ class _Match:
         search scores its options without knowing them (see respec_opponents).
         back: with respec_for, also guess the opponent's unseen back Pokémon
         (guess_back); False keeps this battle's, e.g. one guess for a whole search tree.
+        fast: the copy has no poke-env battles, both seats read the engine (vgcbot.fast).
 
         Fork between rounds (no choice submitted yet this round) so every side that has
         to decide still can."""
+        if fast:
+            for s in (0, 1):
+                engine_belief(self, s)
         new = object.__new__(_Match)
         new.__dict__.update(self.__dict__)
         new.agents = list(agents) if agents is not None else list(self.agents)
@@ -255,11 +259,15 @@ class _Match:
         new.planned = {}
         new.need = list(self.need)
         new.frozen = None
-        new.trackers = (pickle.loads(self.frozen[1]) if self.frozen is not None
-                        else {k: t.copy() for k, t in self.trackers.items()})
+        new.trackers = {k: t.copy() for k, t in self.trackers.items()}
         new.tag = f"{self.tag}-fork{next(_FORKS)}"
+        if fast:
+            new.fast, new.feeders = [True, True], [None, None]
+            new._owed()
         if respec_for is not None:
             respec_opponents(new, respec_for, seed, back=back)
+        if fast:
+            return new
         new.feeders = []
         for s, f in enumerate(self.feeders):
             if f is None:
@@ -303,9 +311,9 @@ class _Match:
         if getattr(player, "record", False):
             player._steps.setdefault(self.step_tag(s), []).append(step)
 
-    def submit_fast(self, s: int, choice: str) -> None:
+    def submit_fast(self, s: int, choice: str, recorded: bool = True) -> None:
         """A fast seat's choice. The engine refusing it (which the parity tests say it
-        shouldn't) costs the recorded step and plays `default` instead."""
+        shouldn't) costs the step `recorded` for it and plays `default` instead."""
         self.need[s] = False
         try:
             self.resolved |= bool(self.b.submit(s, choice))
@@ -313,7 +321,7 @@ class _Match:
             self.stats.rejected += 1
             self.stats.fallbacks += 1
             steps = getattr(self.agents[s].player, "_steps", {}).get(self.step_tag(s))
-            if steps:
+            if steps and recorded:
                 steps.pop()
             self.resolved |= bool(self.b.submit(s, "default"))
 
@@ -489,11 +497,22 @@ def respec_opponents(m: "_Match", side: int, seed: int | None = None, back: bool
         m.b.respec(opp, mon.id, sp, nature)
 
 
-def fast_obs(m: "_Match", s: int) -> dict:
-    """A fast seat's observation: the engine's (vgcbot.fast) with est_x and dmg_x from its log."""
+def engine_belief(m: "_Match", s: int):
+    """Seat `s`'s tracker on the engine's log, also where the seat is a poke-env player. A new
+    one first sees team preview: a battle's first look tells it what everyone holds."""
     from .belief import derive, engine_tracker
 
-    return derive(fastobs.observe(m.b, s), engine_tracker(m.trackers, m.b, s))
+    if s not in m.trackers and m.b.turn > 0:
+        start = pikapro.Battle(FORMAT, m.teams, seed=0, players=list(ROLES))
+        derive(fastobs.observe(start, s), engine_tracker(m.trackers, start, s))
+    return engine_tracker(m.trackers, m.b, s)
+
+
+def fast_obs(m: "_Match", s: int) -> dict:
+    """A fast seat's observation: the engine's (vgcbot.fast) with est_x and dmg_x from its log."""
+    from .belief import derive
+
+    return derive(fastobs.observe(m.b, s), engine_belief(m, s))
 
 
 def play(
@@ -519,9 +538,9 @@ def play(
     rng = random.Random(seed)
     stats = SimStats()
     # Network seats read the engine's own observation when pikapro has it (vgcbot.fast);
-    # not under a hook, whose search and branching read the poke-env battles.
+    # not under a hook that reads the poke-env battles (branching; `hook.fast` says it doesn't).
     if fast is None:
-        fast = hook is None and fastobs.available()
+        fast = (hook is None or getattr(hook, "fast", False)) and fastobs.available()
     results: list[GameResult | None] = [None] * len(games)
     queue = list(range(len(games)))[::-1]
     live: dict[int, _Match] = {}
@@ -567,6 +586,9 @@ def play(
                     if m.need[s] and not m.over:
                         acted.add(i)
                         m.need[s] = False
+                        if s in m.planned:
+                            m.submit_fast(s, m.planned.pop(s), recorded=False)
+                            continue
                         kind = "preview" if m.b.request_kind(s) == "team_preview" else "turn"
                         ag = m.agents[s]
                         try:

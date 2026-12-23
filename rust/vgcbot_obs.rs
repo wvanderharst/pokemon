@@ -26,6 +26,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
+use crate::game::Game;
 use crate::python::PyBattle;
 
 pub const N_TOKENS: usize = 12;
@@ -350,7 +351,7 @@ fn target_slots(t: MoveTarget) -> &'static [u8] {
 /// the turn number then), and each slot's last record, for a Pokémon that
 /// fainted there (poke-env keeps its boosts and counters until it is
 /// replaced; the view clears the slot).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct History {
     /// The turn of the last `-weather` line (poke-env restarts its count at
     /// every one, `[upkeep]` too).
@@ -510,30 +511,52 @@ impl History {
     }
 }
 
-impl PyBattle {
-    /// `side`'s observation. `sheets`: both players accepted open team sheets.
-    pub(crate) fn vgc_observe(&self, side: SideId, t: &VgcTables, sheets: bool) -> Result<Obs, String> {
-        let game = &self.game;
-        let battle = &game.battle;
-        let format = battle.format();
-        let events = battle.events();
-        let mut tracker = PublicTracker::new(ViewConfig::new(format));
+/// What both players' views share: everything shown so far, kept up to date as the battle goes.
+#[derive(Clone)]
+pub(crate) struct Shown {
+    tracker: PublicTracker,
+    hist: History,
+    read: usize, // events
+}
+
+impl Shown {
+    /// `sheets`: both players accepted open team sheets.
+    pub(crate) fn new(game: &Game, sheets: bool) -> Shown {
+        let mut tracker = PublicTracker::new(ViewConfig::new(game.battle.format()));
         if sheets {
             for s in SideId::BOTH {
-                tracker.set_open_sheet(s, OpenSheet::from_battle(&game.sheets[s.index()].team, battle, s));
+                tracker.set_open_sheet(s, OpenSheet::from_battle(&game.sheets[s.index()].team, &game.battle, s));
             }
         }
-        let mut hist = History::default();
-        for e in events {
-            tracker.apply(e);
-            hist.observe(e, &tracker, t);
+        Shown { tracker, hist: History::default(), read: 0 }
+    }
+
+    /// Reads the battle's events not read yet.
+    pub(crate) fn sync(&mut self, game: &Game, t: &VgcTables) {
+        let events = game.battle.events();
+        for e in &events[self.read.min(events.len())..] {
+            self.tracker.apply(e);
+            self.hist.observe(e, &self.tracker, t);
         }
+        self.read = events.len();
+    }
+
+    /// `side`'s observation (after `sync`).
+    pub(crate) fn observe(&self, game: &Game, side: SideId, t: &VgcTables) -> Obs {
         let own = OwnOverlay::from_request(&game.request_data(side));
         let mut team = game.team[side.index()];
         team.observe(&own);
-        let view = PlayerView::new(side, &tracker, &own).with_team(&team);
-        let tables = Tables::for_format(format);
-        Ok(encode(&view, &tables, t, &hist))
+        let view = PlayerView::new(side, &self.tracker, &own).with_team(&team);
+        encode(&view, &Tables::for_format(game.battle.format()), t, &self.hist)
+    }
+}
+
+impl PyBattle {
+    /// `side`'s observation. `sheets`: both players accepted open team sheets.
+    pub(crate) fn vgc_observe(&self, side: SideId, t: &VgcTables, sheets: bool) -> Result<Obs, String> {
+        let mut shown = Shown::new(&self.game, sheets);
+        shown.sync(&self.game, t);
+        Ok(shown.observe(&self.game, side, t))
     }
 }
 

@@ -20,10 +20,11 @@ import torch.nn.functional as F
 
 from .actions import N_PICKS, N_TEAM
 from .batcher import InferenceBatcher
-from .counted import Robust, _Job, _resolve, robust_choice, robust_scores
+from . import fast as fastobs
+from .counted import Robust, _Job, _resolve, available, robust_choice, robust_scores, rust_search
 from .encoder import collate, encode_battle
 from .policy import to_torch
-from .sim import _Match
+from .sim import _Match, engine_belief, fast_obs
 
 # the best average against their likely line-ups. 600 games each against the same network without
 # any search: this 56.2% +-4.0; keeping the network's own unless 0.02 better 55.3%, also half the
@@ -106,13 +107,18 @@ class PreviewNode:
 
 class PreviewSearch:
     def __init__(self, batcher: InferenceBatcher, *, candidates: int = 8, opponent_options: int = 8,
-                 rule: Robust = PREVIEW_RULE, seed: int = 0):
+                 rule: Robust = PREVIEW_RULE, seed: int = 0, rust: bool | None = None, threads: int | None = None):
+        self.rust, self.threads = available() if rust is None else rust, threads  # as counted.Counted
         self.batcher, self.k, self.o, self.rule = batcher, candidates, opponent_options, rule
         self.rng = random.Random(seed)
         self.copies = 0
 
     def node(self, m: _Match, side: int, me) -> PreviewNode:
-        snap = m.fork([me, me], seed=self.rng.randrange(2**31), respec_for=side)
+        seed = self.rng.randrange(2**31)
+        if self.rust:
+            snap = m.fork([me, me], seed=seed, respec_for=side, fast=True)
+            return PreviewNode(snap, side, *(fastobs.strip(fast_obs(snap, s)) for s in (side, 1 - side)))
+        snap = m.fork([me, me], seed=seed, respec_for=side)
         return PreviewNode(snap, side, encode_battle(m.feeders[side].battle), encode_battle(snap.feeders[1 - side].battle))
 
     def search(self, nodes: list[PreviewNode]) -> list[int]:
@@ -121,11 +127,44 @@ class PreviewSearch:
             return []
         mine = expand_previews(self.batcher, [n.obs for n in nodes], self.k)
         theirs = expand_previews(self.batcher, [n.opp_obs for n in nodes], self.o)
-        jobs = []
         for n, (c, p), (oc, op) in zip(nodes, mine, theirs):
             n.cands, n.prior = c, p
             n.opp = list(zip(oc, (op / op.sum()).tolist()))
             n.table = np.full((len(c), len(oc)), np.nan)
+        for n, i, j, v in (self._play_rust if self.rust else self._play)(nodes):
+            n.table[i, j] = v
+        out = []
+        for n in nodes:
+            t = n.table
+            if np.isnan(t).any():  # a copy failed: keep the network's own choice
+                n.scores, out = [0.0] * len(n.cands), out + [0]
+                continue
+            u, n.mix = robust_scores(t, np.array([p for _, p in n.opp]), self.rule)
+            n.scores = u.tolist()
+            out.append(robust_choice(u, n.mix, self.rule, self.rng, np.asarray(n.prior)))
+        return out
+
+    def _play_rust(self, nodes: list[PreviewNode]) -> list[tuple]:
+        """_play in Rust (rust/vgcbot_search.rs)."""
+        def add(s):
+            for n in nodes:
+                ours, theirs = ([fastobs.preview_choice(x) for x in xs] for xs in (n.cands, [x for x, _ in n.opp]))
+                seeds = [self.rng.randrange(2**31) for _ in range(len(ours) * len(theirs))]
+                s.add(n.m.b, engine_belief(n.m, 0).inner, engine_belief(n.m, 1).inner, n.side, ours, theirs, seeds,
+                      count=False)
+
+        s = rust_search(self.batcher, add, self.threads)
+        self.copies += s.copies
+        batch = s.values(both=True)
+        v = np.array(self.batcher.run_arrays("value", batch) if batch is not None else [], np.float64).reshape(-1, 2)
+        ok = [x for x in s.leaves() if x[4] is None]
+        return [(nodes[k], i, j, (a + 1 - b) / 2) for (k, i, j, _, _), (a, b) in zip(ok, v)]
+
+    def _play(self, nodes: list[PreviewNode]) -> list[tuple]:
+        """Starts every pairing: (node, ours, theirs, our win chance at turn 1)."""
+        jobs = []
+        for n in nodes:
+            c, oc = n.cands, [x for x, _ in n.opp]
             n.m.freeze()
             for i, a in enumerate(c):
                 for j, b in enumerate(oc):
@@ -138,15 +177,4 @@ class PreviewSearch:
         ok = [x for x in jobs if x[3].m.error is None and not x[3].m.b.over]
         views = [encode_battle(x[3].m.feeders[s].battle) for x in ok for s in (x[0].side, 1 - x[0].side)]
         v = np.array(self.batcher.value_batch(views), np.float64).reshape(-1, 2) if views else np.zeros((0, 2))
-        for (n, i, j, _), (a, b) in zip(ok, v):
-            n.table[i, j] = (a + 1 - b) / 2
-        out = []
-        for n in nodes:
-            t = n.table
-            if np.isnan(t).any():  # a copy failed: keep the network's own choice
-                n.scores, out = [0.0] * len(n.cands), out + [0]
-                continue
-            u, n.mix = robust_scores(t, np.array([p for _, p in n.opp]), self.rule)
-            n.scores = u.tolist()
-            out.append(robust_choice(u, n.mix, self.rule, self.rng, np.asarray(n.prior)))
-        return out
+        return [(n, i, j, (a + 1 - b) / 2) for (n, i, j, _), (a, b) in zip(ok, v)]

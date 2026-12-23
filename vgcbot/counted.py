@@ -32,25 +32,55 @@ With a `Robust` rule the pairings are read as a matrix game instead (Xatu, arXiv
 the opponent's reply mix is solved with regret matching+, and each candidate is scored
 half by its average against that mix and half by its worst case over the replies the
 network finds plausible.
+
+Where pikapro has it (`available()`), steps 2 to 4 between two calls of the network run in
+Rust (rust/vgcbot_search.rs), on copies without poke-env battles. The Python here does the
+same and stays the reference (tests/test_rust_search.py).
 """
 
 from __future__ import annotations
 
+import copy
 import itertools
+import os
 import random
 from dataclasses import dataclass, field
 
 import numpy as np
+import torch
 
 from . import belief as B
 from . import damage as D
+from . import fast as fastobs
 from .batcher import InferenceBatcher
 from .branch import Option, _forced_message
 from .encoder import encode_battle
 from .search import expand
-from .sim import ROLES, Agent, _Match, belief_of, make_agent
+from .sim import ROLES, Agent, _Match, belief_of, engine_belief, fast_obs, make_agent
 
 LOW, HIGH = 0.03, 0.97
+
+
+def available() -> bool:
+    """pikapro was built with the search in Rust, and it is not switched off (VGC_PY_SEARCH=1)."""
+    if os.environ.get("VGC_PY_SEARCH") == "1" or not (fastobs.available() and B.fast_available()):
+        return False
+    from pikapro import _pikapro
+
+    return hasattr(_pikapro, "VgcSearch")
+
+
+def rust_search(batcher: InferenceBatcher, add, threads: int | None = None):
+    """Plays the positions `add(s)` gives a VgcSearch until every copy has arrived."""
+    from pikapro import _pikapro
+
+    s = _pikapro.VgcSearch(fastobs.tables(), threads or min(torch.get_num_threads(), 8))
+    add(s)
+    batch = s.step()
+    while batch is not None:
+        rows = batcher.run_arrays("turn", batch)
+        batch = s.step([r[0] for r in rows], [r[1] for r in rows])
+    return s
 
 
 @dataclass(frozen=True)
@@ -74,6 +104,10 @@ def regret_matching(p, iterations: int = 1000) -> tuple[np.ndarray, np.ndarray]:
     Regret matching+ (Tammelin 2014), both sides at once, linear averaging.
     Returns both average strategies (x [..., rows], y [..., columns])."""
     p = np.asarray(p, np.float64)
+    if p.ndim == 2 and available():
+        from pikapro import _pikapro
+
+        return _pikapro.vgc_regret_matching(np.ascontiguousarray(p), iterations)
     rx, ry = np.zeros(p.shape[:-1]), np.zeros((*p.shape[:-2], p.shape[-1]))
     sx, sy = np.zeros_like(rx), np.zeros_like(ry)
 
@@ -142,6 +176,7 @@ class _Node:
     prior: object = None  # the network's probabilities of the candidates
     table: object = None  # [candidates, opp]: the win probability of every pairing
     opp_obs: object = None  # what the opponent sees in the copy
+    raw: tuple | None = None  # in Rust: both sides' observations (ours, theirs) with what a choice needs
     mix: object = None  # Robust: our equilibrium mix over the candidates
 
 
@@ -159,6 +194,10 @@ def _resolve(jobs: list[_Job], batcher: InferenceBatcher) -> None:
         acted = set()
         for j in live:
             m = j.m
+            f = m.feeders[j.side]
+            # arrived: before the opponent is asked anything, whose choice a deeper search makes
+            j.done = (f is not None and f.pending is not None and not m.over and j.side not in j.first
+                      and not f.battle.teampreview and not any(f.battle.force_switch) and m.b.turn > j.start)
             for s in (0, 1):
                 f = m.feeders[s]
                 if f is None or f.pending is None or m.over or j.done:
@@ -172,10 +211,6 @@ def _resolve(jobs: list[_Job], batcher: InferenceBatcher) -> None:
                         if m.retries[s]:
                             m.error = "the forced choice was refused"
                         acted.add(id(j))
-                        continue
-                    if (s == j.side and not b.teampreview and not any(b.force_switch)
-                            and m.b.turn > j.start):
-                        j.done = True
                         continue
                     f.pending = None
                     asks.append((j, s, encode_battle(b)))
@@ -294,14 +329,15 @@ def faint_chances(obs: dict, tracker, hits, species_of) -> dict[tuple, float]:
             continue
         ps = []
         for j in range(len(wd)):
-            total = np.zeros(1)
-            for share in per_hit[:3]:
-                total = (total[:, None] + share[:, j, :].ravel()[None, :]).ravel()
+            need, total = hp - 1e-9, np.zeros(1)
+            for share in per_hit[3:]:
+                need -= share[:, j, :].mean()
+            *first, last = (share[:, j, :].ravel() for share in per_hit[:3])
+            for x in first:
+                total = (total[:, None] + x[None, :]).ravel()
                 if total.size > 4096:
                     total = np.quantile(total, np.linspace(0, 1, 1024))
-            for share in per_hit[3:]:
-                total = total + share[:, j, :].mean()
-            ps.append(float((total >= hp - 1e-9).mean()))
+            ps.append(float((total[:, None] + last[None, :] >= need).mean()))
         out[tgt] = float(np.mean(ps)) * acc
     return out
 
@@ -311,8 +347,10 @@ class Counted:
 
     def __init__(self, batcher: InferenceBatcher, *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, uncertain: int = 2, min_weight: float = 0.02,
-                 seed: int = 0, robust: Robust | None = None):
+                 seed: int = 0, robust: Robust | None = None, rust: bool | None = None, threads: int | None = None):
         self.batcher = batcher
+        self.rust = available() if rust is None else rust
+        self.threads = threads  # in Rust; None: as many as torch uses
         self.robust = robust  # on the first turn searched
         self.min_weight = min_weight  # opponent replies and outcomes less likely than this are not played
         self.k, self.o, self.depth = candidates, opponent_options, depth
@@ -322,8 +360,15 @@ class Counted:
 
     def node(self, m: _Match, side: int, me: Agent) -> _Node:
         seed = self.rng.randrange(2**31)
+        if self.rust:
+            return self._node(m.fork([me, me], seed=seed, respec_for=side, fast=True), side, seed)
         snap = m.fork([me, me], seed=seed, respec_for=side)
         return _Node(snap, side, encode_battle(snap.feeders[side].battle), seed)
+
+    @staticmethod
+    def _node(m: _Match, side: int, seed: int) -> _Node:
+        raw = fast_obs(m, side), fast_obs(m, 1 - side)
+        return _Node(m, side, fastobs.strip(raw[0]), seed, opp_obs=fastobs.strip(raw[1]), raw=raw)
 
     def search(self, nodes: list[_Node], level: int = 1, cands: list | None = None) -> None:
         """Fills each node's cands, opp, scores and value."""
@@ -332,7 +377,8 @@ class Counted:
         k, o = (self.k, self.o) if level == 1 else (self.k2, self.o2)
         mine = expand(self.batcher, [n.obs for n in nodes], k)
         for n in nodes:
-            n.opp_obs = encode_battle(n.m.feeders[1 - n.side].battle)
+            if n.raw is None:
+                n.opp_obs = encode_battle(n.m.feeders[1 - n.side].battle)
         theirs = expand(self.batcher, [n.opp_obs for n in nodes], o, absolute=True)
         for i, n in enumerate(nodes):
             n.cands = cands[i] if cands is not None else mine[i][0]
@@ -343,35 +389,10 @@ class Counted:
                 kept = opp  # an unlikely reply can still be the best one
             tot = sum(p for _, p in kept) or 1.0
             n.opp = [(c, p / tot) for c, p in kept]
-            n.m.freeze()  # copied for every pairing and outcome
-        # 2. every pairing once under a neutral fate
-        probes = []  # (node, cand index, opp index, job)
-        for n in nodes:
-            for ci, c in enumerate(n.cands):
-                for oi, (oc, _) in enumerate(n.opp):
-                    j = self._job(n, c, oc, None)
-                    if j is not None:
-                        probes.append((n, ci, oi, j))
-        _resolve([p[3] for p in probes], self.batcher)
-        # 3. the chances, and the outcomes worth playing apart
-        outcomes = []  # (node, ci, oi, weight, job)
-        for n, ci, oi, j in probes:
-            fates = self._fates(n, j)
-            if fates is None:  # nothing uncertain, and the neutral copy did as counted
-                outcomes.append((n, ci, oi, 1.0, j))
-                continue
-            for w, outcome in fates:
-                jj = self._job(n, n.cands[ci], n.opp[oi][0], outcome)
-                if jj is not None and w > 0:
-                    outcomes.append((n, ci, oi, w, jj))
-        _resolve([x[4] for x in outcomes if x[4] is not None and not x[4].done and x[4].m.b.turn == x[4].start],
-                 self.batcher)
-        # 4. score the outcomes
-        values = self._values([x[4] for x in outcomes], level)
         for n in nodes:
             n.scores = [0.0] * len(n.cands)
         acc: dict = {}
-        for (n, ci, oi, w, _), v in zip(outcomes, values):
+        for n, ci, oi, w, v in (self._play_rust if self.rust else self._play)(nodes, level):
             if v is None:
                 continue
             acc.setdefault((id(n), ci, oi), [0.0, 0.0])
@@ -403,6 +424,64 @@ class Counted:
                     for r, a, b in zip(rows, u, x):
                         n.scores[r], n.mix[r] = float(a), b
             n.value = max(n.scores) if n.scores else 0.0
+
+    def _play_rust(self, nodes: list[_Node], level: int) -> list[tuple]:
+        """_play in Rust."""
+        def add(s):
+            for n in nodes:
+                ours = [fastobs.choice(n.raw[0], *c) for c in n.cands]
+                theirs = [fastobs.choice(n.raw[1], *c) for c, _ in n.opp]
+                s.add(n.m.b, engine_belief(n.m, 0).inner, engine_belief(n.m, 1).inner, n.side, ours, theirs,
+                      [n.seed], uncertain=self.uncertain, min_weight=self.min_weight)
+
+        s = rust_search(self.batcher, add, self.threads)
+        self.copies += s.copies
+        leaves = s.leaves()
+        if level < self.depth:
+            open_ = [nodes[i] for i, _, _, _, r in leaves if r is None]
+            deeper = []
+            for n, (b, *beliefs) in zip(open_, s.battles()):
+                m = copy.copy(n.m)
+                m.b, m.need, m.retries, m.planned = b, [False, False], [0, 0], {}
+                m.trackers = {k: B.FastTracker(ROLES[k], x) for k, x in enumerate(beliefs)}
+                deeper.append(self._node(m, n.side, self.rng.randrange(2**31)))
+            self.search(deeper, level + 1)
+            values = iter([d.value for d in deeper])
+        else:
+            batch = s.values()
+            values = iter(self.batcher.run_arrays("value", batch) if batch is not None else [])
+        return [(nodes[i], ci, oi, w, next(values) if r is None else None if r < 0 else r)
+                for i, ci, oi, w, r in leaves]
+
+    def _play(self, nodes: list[_Node], level: int) -> list[tuple]:
+        """Plays every pairing: (node, our option, theirs, weight, value or None) per outcome."""
+        for n in nodes:
+            n.m.freeze()  # copied for every pairing and outcome
+        # 2. every pairing once under a neutral fate
+        probes = []  # (node, cand index, opp index, job)
+        for n in nodes:
+            for ci, c in enumerate(n.cands):
+                for oi, (oc, _) in enumerate(n.opp):
+                    j = self._job(n, c, oc, None)
+                    if j is not None:
+                        probes.append((n, ci, oi, j))
+        _resolve([p[3] for p in probes], self.batcher)
+        # 3. the chances, and the outcomes worth playing apart
+        outcomes = []  # (node, ci, oi, weight, job)
+        for n, ci, oi, j in probes:
+            fates = self._fates(n, j)
+            if fates is None:  # nothing uncertain, and the neutral copy did as counted
+                outcomes.append((n, ci, oi, 1.0, j))
+                continue
+            for w, outcome in fates:
+                jj = self._job(n, n.cands[ci], n.opp[oi][0], outcome)
+                if jj is not None and w > 0:
+                    outcomes.append((n, ci, oi, w, jj))
+        _resolve([x[4] for x in outcomes if x[4] is not None and not x[4].done and x[4].m.b.turn == x[4].start],
+                 self.batcher)
+        # 4. score the outcomes
+        values = self._values([x[4] for x in outcomes], level)
+        return [(n, ci, oi, w, v) for (n, ci, oi, w, _), v in zip(outcomes, values)]
 
     def _job(self, n: _Node, cand, opp_cand, outcome) -> _Job | None:
         try:
@@ -501,14 +580,17 @@ class CountedLookahead:
 
     def __init__(self, agents: list[Agent], *, candidates: int = 4, opponent_options: int = 8, depth: int = 1,
                  candidates2: int = 3, opponent_options2: int = 3, min_weight: float = 0.02, margin: float = 0.0,
-                 seed: int = 0, mix: tuple[float, float] | None = None, robust: Robust | None = None, preview: dict | None = None, turns: bool = True, **_):
+                 seed: int = 0, mix: tuple[float, float] | None = None, robust: Robust | None = None, preview: dict | None = None, turns: bool = True,
+                 rust: bool | None = None, threads: int | None = None, **_):
         """preview: also search at team preview (vgcbot.preview_search.PreviewSearch's options);
-        turns: search the turns."""
+        turns: search the turns; rust: in Rust (None: where pikapro has it), on `threads`."""
+        self.fast = available() if rust is None else rust  # sim.play: no poke-env battles needed
         self.seats = {id(a): a for a in agents}
         self.mix = mix  # (alpha, beta): play vgcbot.search.search_policy's mix
         self.opts = dict(candidates=candidates, opponent_options=opponent_options, depth=depth,
                          candidates2=candidates2, opponent_options2=opponent_options2,
-                         min_weight=min_weight, robust=robust)
+                         min_weight=min_weight, robust=robust, rust=self.fast, threads=threads)
+        self.threads = threads
         self.robust = robust
         self.margin = margin
         self.rng = random.Random(seed)
@@ -535,14 +617,14 @@ class CountedLookahead:
         for s in (0, 1):
             ag = m.agents[s]
             f = m.feeders[s]
-            if id(ag) not in self.seats or f is None or f.pending is None or s in m.planned:
+            if id(ag) not in self.seats or s in m.planned or not (m.need[s] if f is None else f.pending is not None):
                 continue
-            b = f.battle
-            if b.teampreview and self.preview is not None:
+            kind = m.b.request_kind(s)
+            if kind == "team_preview" and self.preview is not None:
                 self._previews.append((m, s))
-            if b.teampreview or any(b.force_switch) or not self.turns:
+            if kind != "move" or not self.turns:
                 continue
-            obs = encode_battle(b)
+            obs = fastobs.strip(fast_obs(m, s)) if self.fast else encode_battle(f.battle)
             if int(obs["mask"][0].sum()) * int(obs["mask"][1].sum()) <= 1:
                 continue
             self._todo.append((m, s, obs))
@@ -559,13 +641,16 @@ class CountedLookahead:
             me = self._greedy(ag)
             ps = self._preview_search.get(id(ag))
             if ps is None:
-                ps = self._preview_search[id(ag)] = PreviewSearch(me.batcher, seed=self.rng.randrange(2**31), **self.preview)
+                ps = self._preview_search[id(ag)] = PreviewSearch(me.batcher, seed=self.rng.randrange(2**31), rust=self.fast,
+                                                                    threads=self.threads, **self.preview)
             nodes = [ps.node(m, s, me) for m, s in items]
             for (m, s), n, best in zip(items, nodes, ps.search(nodes)):
                 self.previews += 1
                 self.previews_changed += best != 0
                 self.last_preview = n, best
-                m.planned[s] = team_message(m.feeders[s].battle, n.cands[best])
+                picks = n.cands[best]
+                m.planned[s] = (fastobs.preview_choice(picks) if m.fast[s]
+                                else team_message(m.feeders[s].battle, picks))
 
     def after(self) -> None:
         if self._previews:
@@ -612,6 +697,9 @@ class CountedLookahead:
                 self.changed += best != 0
                 self.log.append((n.obs, n.cands[0], n.cands[best]))
                 self.last = n, best
+                if m.fast[s]:
+                    m.planned[s] = fastobs.choice(n.raw[0], *n.cands[best])
+                    continue
                 try:
                     m.planned[s] = _forced_message(Option("best", a1=n.cands[best][0], a2=n.cands[best][1]),
                                                    m.feeders[s].battle)

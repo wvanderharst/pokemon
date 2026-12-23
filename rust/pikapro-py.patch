@@ -12,10 +12,10 @@ index 39ec542..77df9b0 100644
          // Champions: the regulation's format (`championsvgc` and
          // `championsbss` are the current regulation's).
 diff --git a/crates/pikapro-py/src/lib.rs b/crates/pikapro-py/src/lib.rs
-index cc77b87..0ee6fe8 100644
+index cc77b87..97bbb43 100644
 --- a/crates/pikapro-py/src/lib.rs
 +++ b/crates/pikapro-py/src/lib.rs
-@@ -34,3 +34,7 @@ mod rl;
+@@ -34,3 +34,9 @@ mod rl;
  mod session;
  #[cfg(feature = "python")]
  mod view;
@@ -23,8 +23,10 @@ index cc77b87..0ee6fe8 100644
 +mod vgcbot_obs;
 +#[cfg(feature = "python")]
 +mod vgcbot_belief;
++#[cfg(feature = "python")]
++mod vgcbot_search;
 diff --git a/crates/pikapro-py/src/python.rs b/crates/pikapro-py/src/python.rs
-index 7e75729..fb8faa4 100644
+index 7e75729..14789c5 100644
 --- a/crates/pikapro-py/src/python.rs
 +++ b/crates/pikapro-py/src/python.rs
 @@ -1261,6 +1261,21 @@ impl PyBattle {
@@ -186,13 +188,15 @@ index 7e75729..fb8faa4 100644
      fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> PyBattle {
          self.__copy__()
      }
-@@ -2234,6 +2379,9 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
+@@ -2234,6 +2379,11 @@ fn _pikapro(m: &Bound<'_, PyModule>) -> PyResult<()> {
      m.add_class::<PyChoice>()?;
      m.add_class::<PyActionSpace>()?;
      m.add_class::<PyBattle>()?;
 +    m.add_class::<crate::vgcbot_obs::VgcTables>()?;
 +    m.add_class::<crate::vgcbot_belief::VgcBeliefTables>()?;
 +    m.add_class::<crate::vgcbot_belief::VgcBelief>()?;
++    m.add_class::<crate::vgcbot_search::VgcSearch>()?;
++    m.add_function(wrap_pyfunction!(crate::vgcbot_search::vgc_regret_matching, m)?)?;
      m.add_class::<PyRandomPolicy>()?;
      m.add_class::<PyBattlePool>()?;
      m.add_class::<PyRandomTeams>()?;

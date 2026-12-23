@@ -25,6 +25,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 use crate::python::PyBattle;
+use crate::vgcbot_obs::Obs;
 
 const N_PTS: usize = 99; // points x nature effect
 /// Then no points and an IV of 0, 2 ... 28, per nature effect: Scarlet/Violet only (`Tables::ivs`).
@@ -39,8 +40,8 @@ const STRIKES: i8 = 2;
 const EFFECT: [f64; 3] = [0.9, 1.0, 1.1];
 const N_TOKENS: usize = 12;
 const N_MOVES: usize = 4;
-const EST_F: usize = 20;
-const DMG_F: usize = 19;
+pub(crate) const EST_F: usize = 20;
+pub(crate) const DMG_F: usize = 19;
 const DMG_MEGA: usize = 7; // the user in its Mega form
 const DMG_VS_MEGA: usize = 13; // the target in its Mega form
 const SLEEP_CAP: i64 = 3;
@@ -265,6 +266,7 @@ struct Tables {
     megas: HashMap<(String, String), (String, String)>, // (species, stone) -> (Mega form, its ability)
     ivs: bool,                  // the game has IVs: any stat may have less than 31
     mega_used: usize,           // field_x: our side's flag, then theirs
+    accuracy: HashMap<String, f64>, // moves that can miss: their chance to hit
 }
 
 impl Tables {
@@ -392,6 +394,10 @@ impl VgcBeliefTables {
                 },
                 ivs: get!(d, "ivs"),
                 mega_used: get!(d, "mega_used"),
+                accuracy: match d.get_item("accuracy")? {
+                    Some(rows) => rows.extract::<Vec<(String, f64)>>()?.into_iter().collect(),
+                    None => HashMap::new(),
+                },
             }),
         })
     }
@@ -481,13 +487,27 @@ impl Dmg {
     }
 }
 
+/// `floor` of a number that is not negative, as one instruction (the build targets every
+/// x86-64 processor, where f64::floor is a call).
+trait Down {
+    fn down(self) -> f64;
+}
+
+impl Down for f64 {
+    #[inline(always)]
+    fn down(self) -> f64 {
+        debug_assert!(self >= 0.0);
+        self as i64 as f64
+    }
+}
+
 fn boost(stat: f64, stage: i64) -> f64 {
     let s = stage.clamp(-6, 6);
-    if s >= 0 { (stat * (2 + s) as f64 / 2.0).floor() } else { (stat * 2.0 / (2 - s) as f64).floor() }
+    if s >= 0 { (stat * (2 + s) as f64 / 2.0).down() } else { (stat * 2.0 / (2 - s) as f64).down() }
 }
 
 fn modf(x: f64, m: i64) -> f64 {
-    ((x * m as f64 + 2047.0) / 4096.0).floor()
+    ((x * m as f64 + 2047.0) / 4096.0).down()
 }
 
 fn weight_power(mv: &str, target: f64, user: f64) -> f64 {
@@ -539,7 +559,7 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
     if matches!(mv, "superfang" | "ruination" | "naturesmadness") {
         let frac = dfn.hp_frac;
         let hp = dhp.clone();
-        return Some(Dmg::fill(ha, hd, dhp, |_, j| (hp[j] * frac / 2.0).floor().max(1.0)));
+        return Some(Dmg::fill(ha, hd, dhp, |_, j| (hp[j] * frac / 2.0).down().max(1.0)));
     }
     if e.fixed >= 0 {
         return Some(Dmg::fill(ha, hd, dhp, |_, _| e.fixed as f64));
@@ -605,7 +625,7 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
 
     // base power
     if matches!(mv, "eruption" | "waterspout" | "dragonenergy") {
-        bp = (150.0 * att.hp_frac).floor().max(1.0);
+        bp = (150.0 * att.hp_frac).down().max(1.0);
     } else if matches!(mv, "lowkick" | "grassknot" | "heavyslam" | "heatcrash") {
         bp = weight_power(mv, t.weight(&dfn.species), t.weight(&att.species));
     } else if mv == "knockoff" && !dfn.item.is_empty() {
@@ -679,7 +699,7 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
     if fld.terrain == "grassyterrain" && matches!(mv, "earthquake" | "bulldoze" | "magnitude") && dfn.grounded() {
         up(&mut bpm, 2048);
     }
-    let mut bp = ((bp * bpm as f64 + 2047.0) / 4096.0).floor().max(1.0);
+    let mut bp = ((bp * bpm as f64 + 2047.0) / 4096.0).down().max(1.0);
     if tera == mtype && bp < 60.0 && e.hits == 1.0 && e.priority <= 0 {
         bp = 60.0;
     }
@@ -822,7 +842,7 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
         up(&mut fm, 2048);
     }
 
-    let lvl = (2.0 * att.level / 5.0 + 2.0).floor();
+    let lvl = (2.0 * att.level / 5.0 + 2.0).down();
     let adapt = ab == "adaptability";
     let stab: i64 = if tera == NO_TERA {
         if !att.types.contains(&mtype) { 4096 } else if adapt { 8192 } else { 6144 }
@@ -842,7 +862,7 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
             let raw = if a_from_dfn { dfn.stats[id][a_key] } else { att.stats[ia][a_key] };
             let atk = modf(boost(raw, a_stage), am).max(1.0);
             let dfs = modf(boost(dfn.stats[id][d_key], d_stage), dm).max(1.0);
-            let mut base = ((lvl * bp * atk / dfs).floor() / 50.0).floor() + 2.0;
+            let mut base = ((lvl * bp * atk / dfs).down() / 50.0).down() + 2.0;
             if fld.spread && e.bits & B_SPREAD != 0 {
                 base = modf(base, 3072);
             }
@@ -853,14 +873,14 @@ fn damage(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field, crit:
                 base = modf(base, if mtype == WATER { 6144 } else { 2048 });
             }
             if crit {
-                base = (base * if ab == "sniper" { 2.25 } else { 1.5 }).floor();
+                base = (base * if ab == "sniper" { 2.25 } else { 1.5 }).down();
             }
             for r in 85..=100 {
-                let mut x = (base * r as f64 / 100.0).floor();
+                let mut x = (base * r as f64 / 100.0).down();
                 if stab != 4096 {
                     x = modf(x, stab);
                 }
-                x = (x * eff).floor();
+                x = (x * eff).down();
                 if burn {
                     x = modf(x, 2048);
                 }
@@ -997,7 +1017,9 @@ fn quantile_rows(vals: &OptStats, a: &Mask) -> Vec<Stats> {
 }
 
 // ------------------------------------------------------------ the tracker
-type Key = (u8, String);
+pub(crate) type Key = (u8, String);
+/// Which base species a Pokémon of the log is.
+pub(crate) type Names = HashMap<Key, String>;
 
 #[derive(Debug, Clone)]
 struct Mon {
@@ -1039,7 +1061,7 @@ const DAMAGE: usize = 0;
 const SPEED: usize = 1;
 
 #[derive(Clone, Debug)]
-struct Tracker {
+pub(crate) struct Tracker {
     t: Arc<Tables>,
     nat: Arc<Vec<[usize; 5]>>,
     me: u8,
@@ -1153,11 +1175,19 @@ impl Tracker {
         self.mons.contains_key(&key_of(ident))
     }
 
-    fn update<S: AsRef<str>>(&mut self, lines: &[S]) {
+    pub(crate) fn update<S: AsRef<str>>(&mut self, lines: &[S]) {
         for line in lines.iter().skip(self.n) {
             self.line(line.as_ref());
         }
         self.n = self.n.max(lines.len());
+    }
+
+    /// Reads the lines that follow the ones read so far.
+    pub(crate) fn extend(&mut self, lines: &[String]) {
+        for line in lines {
+            self.line(line);
+        }
+        self.n += lines.len();
     }
 
     fn line(&mut self, line: &str) {
@@ -1570,8 +1600,10 @@ impl Tracker {
                 None => vec![MID],
             };
             let mid_row: Stats = std::array::from_fn(|i| vals[i][MID]);
-            let mut rows = Vec::with_capacity(hp_i.len() * c_i.len());
-            for &h in &hp_i {
+            // the damage does not depend on their HP, but for the moves that take a share of it
+            let share = matches!(mv, "superfang" | "ruination" | "naturesmadness");
+            let mut rows = Vec::with_capacity(c_i.len());
+            for &h in if share { &hp_i[..] } else { &hp_i[..1] } {
                 for &ci in &c_i {
                     let mut r = mid_row;
                     r[0] = vals[0][h];
@@ -1585,13 +1617,17 @@ impl Tracker {
             let Some(out) = damage(&self.t, &att, &dfn, mv, &fld, crit) else { return };
             let mut hp_ok = [false; N_OPT];
             let mut c_ok = [false; N_OPT];
+            let range: Vec<(f64, f64)> = (0..out.hd)
+                .map(|j| {
+                    let r = out.at(0, j);
+                    (r.iter().copied().fold(f64::INFINITY, f64::min), r.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+                })
+                .collect();
             for (x, &h) in hp_i.iter().enumerate() {
                 for (y, &ci) in c_i.iter().enumerate() {
-                    let j = x * c_i.len() + y;
-                    let r = out.at(0, j);
-                    let mh = out.dhp[j];
-                    let lo = r.iter().copied().fold(f64::INFINITY, f64::min) / mh * 100.0;
-                    let hi = r.iter().copied().fold(f64::NEG_INFINITY, f64::max) / mh * 100.0;
+                    let mh = vals[0][h];
+                    let (lo, hi) = range[if share { x * c_i.len() + y } else { y }];
+                    let (lo, hi) = (lo / mh * 100.0, hi / mh * 100.0);
                     let ok = if fainted { hi >= dealt - 1.5 } else { lo - 1.5 <= dealt && dealt <= hi + 1.5 };
                     if ok {
                         hp_ok[h] = true;
@@ -1718,7 +1754,7 @@ impl Tracker {
 }
 
 // ------------------------------------------------------------ the observation
-struct ObsView<'a> {
+pub(crate) struct ObsView<'a> {
     present: &'a [bool],
     species: &'a [i64],
     items: &'a [i64],
@@ -1736,6 +1772,32 @@ impl ObsView<'_> {
     fn tera(&self, k: usize) -> i64 {
         self.tera.and_then(|t| t.get(k).copied()).unwrap_or(0)
     }
+}
+
+/// The weather, the terrain and each side's (Reflect, Light Screen, Aurora Veil), ours then
+/// theirs, in an observation (vgcbot.belief.field_of).
+fn field_of(t: &Tables, o: &ObsView<'_>) -> (String, String, [(bool, bool, bool); 2]) {
+    let n_w = t.weather_names.len();
+    let mut wi = 0;
+    for i in 0..n_w {
+        if o.field_x[i] > o.field_x[wi] {
+            wi = i;
+        }
+    }
+    let weather = t.weather_names[wi].clone();
+    let terrain = (0..t.field_terrain.len())
+        .filter(|&i| o.field_x[t.f_off + i] > 0.5)
+        .map(|i| t.field_terrain[i].as_str())
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let screens = |off: usize| {
+        let on = |name: &str| {
+            (0..t.side_screen.len()).any(|i| t.side_screen[i] == name && o.field_x[off + i] > 0.0)
+        };
+        (on("reflect"), on("lightscreen"), on("auroraveil"))
+    };
+    (weather, terrain, [screens(t.own_side), screens(t.opp_side)])
 }
 
 fn vocab(v: &[String], i: i64) -> &str {
@@ -1825,7 +1887,7 @@ impl Tracker {
         Some(Fighter { species: name.clone(), types: t.types_of(name), stats, ability: ability.clone(), ..f.clone() })
     }
 
-    fn derive(&mut self, o: &ObsView<'_>) -> (Vec<[f32; EST_F]>, Vec<[[f32; DMG_F]; N_MOVES]>) {
+    pub(crate) fn derive(&mut self, o: &ObsView<'_>) -> (Vec<[f32; EST_F]>, Vec<[[f32; DMG_F]; N_MOVES]>) {
         self.note_obs(o);
         let t = self.t.clone();
         let mut est = vec![[0f32; EST_F]; N_TOKENS];
@@ -1856,28 +1918,7 @@ impl Tracker {
             }
             fighters.push(f);
         }
-        // the field
-        let n_w = t.weather_names.len();
-        let mut wi = 0;
-        for i in 0..n_w {
-            if o.field_x[i] > o.field_x[wi] {
-                wi = i;
-            }
-        }
-        let weather = t.weather_names[wi].clone();
-        let terrain = (0..t.field_terrain.len())
-            .filter(|&i| o.field_x[t.f_off + i] > 0.5)
-            .map(|i| t.field_terrain[i].as_str())
-            .find(|s| !s.is_empty())
-            .unwrap_or("")
-            .to_string();
-        let screens = |off: usize| {
-            let on = |name: &str| {
-                (0..t.side_screen.len()).any(|i| t.side_screen[i] == name && o.field_x[off + i] > 0.0)
-            };
-            (on("reflect"), on("lightscreen"), on("auroraveil"))
-        };
-        let sides = [screens(t.own_side), screens(t.opp_side)];
+        let (weather, terrain, sides) = field_of(&t, o);
         let get = |j: i64| usize::try_from(j).ok().filter(|&j| j < N_TOKENS).and_then(|j| fighters[j].as_ref());
         let own: Vec<i64> = o.own_act.to_vec();
         let opp: Vec<i64> = vec![o.target_idx[3], o.target_idx[4]];
@@ -1978,12 +2019,193 @@ fn matchup(t: &Tables, att: &Fighter, dfn: &Fighter, mv: &str, fld: &Field) -> (
     (lo.min(2.0), hi.min(2.0), num / den)
 }
 
+// ------------------------------------------------------------ what the search counts
+impl<'a> ObsView<'a> {
+    /// The engine's own observation (vgcbot_obs) as `derive` reads it.
+    pub(crate) fn of(o: &'a Obs, tera: bool) -> ObsView<'a> {
+        ObsView {
+            present: &o.present,
+            species: &o.species,
+            items: &o.items,
+            abilities: &o.abilities,
+            moves: o.moves.as_flattened(),
+            mon_x: o.mon_x.as_flattened(),
+            mon_f: o.mon_x[0].len(),
+            field_x: &o.field_x,
+            own_act: &o.own_active_idx,
+            target_idx: &o.target_idx,
+            tera: tera.then_some(&o.tera[..]),
+        }
+    }
+}
+
+/// A damaging move that landed: attacker, move, target, whether it hit several.
+type Hit = (Key, String, Key, bool);
+
+/// vgcbot.counted._hits: the damaging moves that landed in `lines` (each attacker and
+/// target once: later hits of a multi-hit move are counted with the first).
+fn hits_in(lines: &[String]) -> Vec<Hit> {
+    let mut out: Vec<Hit> = Vec::new();
+    let mut cur: Option<(Key, String, bool)> = None;
+    for line in lines {
+        let p: Vec<&str> = line.split('|').collect();
+        if p.len() < 3 {
+            continue;
+        }
+        match p[1] {
+            "move" => {
+                cur = (!line.contains("[from]") && p.len() >= 4)
+                    .then(|| (key_of(p[2]), to_id(p[3]), line.contains("[spread]")));
+            }
+            "-damage" => {
+                if let Some((src, mv, spread)) = &cur
+                    && !(p.len() > 4 && p[4].starts_with("[from]"))
+                {
+                    let tgt = key_of(p[2]);
+                    if !out.iter().any(|h| h.0 == *src && h.2 == tgt) {
+                        out.push((src.clone(), mv.clone(), tgt, *spread));
+                    }
+                }
+            }
+            "turn" | "upkeep" => cur = None,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// numpy's quantile(v, linspace(0, 1, n)), v sorted in place.
+fn quantiles(mut v: Vec<f64>, n: usize) -> Vec<f64> {
+    v.sort_unstable_by(f64::total_cmp);
+    let last = v.len() - 1;
+    (0..n)
+        .map(|i| {
+            let x = i as f64 / (n - 1) as f64 * last as f64;
+            let lo = (x.floor() as usize).min(last);
+            let hi = (lo + 1).min(last);
+            v[lo] + (v[hi] - v[lo]) * (x - lo as f64)
+        })
+        .collect()
+}
+
+impl Tracker {
+    pub(crate) fn tera(&self) -> bool {
+        self.t.ivs
+    }
+
+    /// The base species shown last for every Pokémon seen in the log, `lines` after it too.
+    pub(crate) fn names(&self, lines: &[String]) -> Names {
+        let mut out: Names = self.mons.iter().map(|(k, m)| (k.clone(), self.t.base_of(&m.species))).collect();
+        for line in lines {
+            let mut p = line.split('|').skip(1);
+            if let Some("switch" | "drag" | "replace" | "detailschange") = p.next()
+                && let (Some(id), Some(details)) = (p.next(), p.next())
+            {
+                out.insert(key_of(id), self.base_id(details.split(',').next().unwrap_or("")));
+            }
+        }
+        out
+    }
+
+
+    pub(crate) fn base_id(&self, name: &str) -> String {
+        self.t.base_of(&to_id(name))
+    }
+
+    /// vgcbot.counted.faint_chances for the moves that landed in `lines`: for each Pokémon
+    /// hit, the chance that it is knocked out, over the damage rolls and the stat lines
+    /// still possible. `names`: who is who; `o`: the position before them. None: no move landed.
+    pub(crate) fn faint_chances(&self, o: &ObsView<'_>, lines: &[String], names: &Names) -> Option<Vec<(Key, f64)>> {
+        let hits = hits_in(lines);
+        if hits.is_empty() {
+            return None;
+        }
+        let t = &self.t;
+        let (weather, terrain, sides) = field_of(t, o);
+        let mut tokens: HashMap<Key, usize> = HashMap::new();
+        for k in (0..N_TOKENS).filter(|&k| o.present[k]) {
+            let name = vocab(&t.vocab_species, o.species[k]);
+            if !name.is_empty() {
+                tokens.insert((if k < 6 { self.me } else { self.foe }, t.base_of(name)), k);
+            }
+        }
+        let mut cache: HashMap<usize, Option<Fighter>> = HashMap::new();
+        let mut fighter = |key: &Key| -> Option<Fighter> {
+            let k = *tokens.get(&(key.0, names.get(key)?.clone()))?;
+            cache.entry(k).or_insert_with(|| self.obs_fighter(o, k)).clone()
+        };
+        let mut targets: Vec<&Key> = Vec::new();
+        for h in &hits {
+            if !targets.contains(&&h.2) {
+                targets.push(&h.2);
+            }
+        }
+        let mut out = Vec::new();
+        for tgt in targets {
+            let Some(dfn) = fighter(tgt).filter(|d| d.hp_frac > 0.0) else { continue };
+            let scr = sides[usize::from(tgt.0 != self.me)];
+            let hd = dfn.stats.len();
+            let mut first = None;
+            let mut acc = 1.0;
+            let mut shares: Vec<Vec<Vec<f64>>> = Vec::new(); // per hit, per defender line
+            for (src, mv, _, spread) in hits.iter().filter(|h| h.2 == *tgt) {
+                first.get_or_insert(mv);
+                let Some(att) = fighter(src) else { continue };
+                let fld = Field {
+                    weather: weather.clone(),
+                    terrain: terrain.clone(),
+                    reflect: scr.0,
+                    lightscreen: scr.1,
+                    auroraveil: scr.2,
+                    spread: *spread,
+                };
+                let Some(d) = damage(t, &att, &dfn, mv, &fld, false) else { continue };
+                let n = t.moves.get(mv).map_or(1.0, |m| m.hits);
+                shares.push(
+                    (0..hd)
+                        .map(|j| (0..d.ha).flat_map(|i| d.at(i, j)).map(|x| x * n / d.dhp[j]).collect())
+                        .collect(),
+                );
+                acc *= t.accuracy.get(mv).copied().unwrap_or(1.0);
+            }
+            if shares.is_empty() {
+                continue;
+            }
+            let hp = dfn.hp_frac;
+            let once = first.is_some_and(|m| t.moves.get(m).map_or(1.0, |m| m.hits) <= 1.0);
+            if hp >= 0.999 && shares.len() == 1 && once && (dfn.item == "focussash" || dfn.ability == "sturdy") {
+                out.push((tgt.clone(), 0.0));
+                continue;
+            }
+            let mut sum = 0.0;
+            for j in 0..hd {
+                let rest: f64 = shares.iter().skip(3).map(|s| s[j].iter().sum::<f64>() / s[j].len() as f64).sum();
+                let need = hp - 1e-9 - rest;
+                let (last, first) = shares[..shares.len().min(3)].split_last().unwrap();
+                let mut total = vec![0.0];
+                for s in first {
+                    total = total.iter().flat_map(|a| s[j].iter().map(move |b| a + b)).collect();
+                    if total.len() > 4096 {
+                        total = quantiles(total, 1024);
+                    }
+                }
+                let mut last = last[j].clone();
+                last.sort_unstable_by(f64::total_cmp);
+                let faints: usize = total.iter().map(|a| last.len() - last.partition_point(|b| a + b < need)).sum();
+                sum += faints as f64 / (total.len() * last.len()) as f64;
+            }
+            out.push((tgt.clone(), sum / hd as f64 * acc));
+        }
+        Some(out)
+    }
+}
+
 // ------------------------------------------------------------ Python
 /// One player's belief over its opponent's hidden stats (vgcbot.belief.Tracker).
 #[pyclass(module = "pikapro._pikapro", name = "VgcBelief", skip_from_py_object)]
 #[derive(Clone, Debug)]
 pub struct VgcBelief {
-    tr: Tracker,
+    pub(crate) tr: Tracker,
 }
 
 fn arr<'py>(d: &Bound<'py, PyDict>, k: &str) -> PyResult<Bound<'py, PyAny>> {
