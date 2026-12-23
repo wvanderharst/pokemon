@@ -17,14 +17,22 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+#[cfg(feature = "python")]
 use numpy::{PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+#[cfg(feature = "python")]
 use pikapro::SideId;
+#[cfg(feature = "python")]
 use pikapro_protocol::Perspective;
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyDict;
 
+#[cfg(feature = "python")]
 use crate::python::PyBattle;
+use crate::vgcbot_net::File;
 use crate::vgcbot_obs::Obs;
 
 const N_PTS: usize = 99; // points x nature effect
@@ -317,6 +325,7 @@ impl Tables {
     }
 }
 
+#[cfg(feature = "python")]
 macro_rules! get {
     ($d:expr, $k:expr) => {
         $d.get_item($k)?.ok_or_else(|| PyValueError::new_err(format!("belief tables: no {}", $k)))?.extract()?
@@ -325,11 +334,12 @@ macro_rules! get {
 
 /// Python's tables for the belief (`vgcbot.belief.fast_tables`).
 #[derive(Debug)]
-#[pyclass(module = "pikapro._pikapro", name = "VgcBeliefTables", frozen)]
+#[cfg_attr(feature = "python", pyclass(module = "pikapro._pikapro", name = "VgcBeliefTables", frozen))]
 pub struct VgcBeliefTables {
     inner: Arc<Tables>,
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl VgcBeliefTables {
     #[new]
@@ -400,6 +410,83 @@ impl VgcBeliefTables {
                 },
             }),
         })
+    }
+}
+
+impl VgcBeliefTables {
+    /// The same tables from a file (vgcbot_net), named as in Python's dict; rows are lines, their cells split by tabs.
+    pub(crate) fn from_file(f: &File<'_>) -> Result<VgcBeliefTables, String> {
+        fn n<T: std::str::FromStr>(x: &str) -> Result<T, String> {
+            x.parse().map_err(|_| format!("belief tables: not a number: {x}"))
+        }
+        let rows = |k: &str, cells: usize| -> Result<Vec<Vec<String>>, String> {
+            let v: Vec<Vec<String>> = f.lines(k)?.iter().map(|l| l.split('\t').map(String::from).collect()).collect();
+            if v.iter().any(|r| r.len() != cells) { Err(format!("belief tables: {k}")) } else { Ok(v) }
+        };
+        let mut species = HashMap::new();
+        for r in rows("species", 6)? {
+            let base = r[1].split(',').filter(|x| !x.is_empty()).map(n).collect::<Result<Vec<i64>, _>>()?;
+            let types = r[2].split(',').filter(|x| !x.is_empty()).map(type_of).collect();
+            species.insert(r[0].clone(), Species { base: base.try_into().ok(), types, weight: n(&r[3])?, evos: r[4] == "1", base_id: r[5].clone() });
+        }
+        let mut moves = HashMap::new();
+        for r in rows("moves", 9)? {
+            let m = MoveData {
+                cat: n(&r[1])?,
+                ty: type_of(&r[2]),
+                bp: n(&r[3])?,
+                flags: n(&r[4])?,
+                fixed: n(&r[5])?,
+                priority: n(&r[6])?,
+                hits: n(&r[7])?,
+                bits: n(&r[8])?,
+            };
+            moves.insert(r[0].clone(), m);
+        }
+        let chart = f.floats("chart")?;
+        if chart.len() != N_TYPES * N_TYPES || f.lines("type_names")?.iter().map(String::as_str).ne(TYPE_NAMES.iter().copied()) {
+            return Err("belief tables: the types are not in the expected order".into());
+        }
+        let one = |k: &str| f.ints(k).map(|v| v[0] as usize);
+        Ok(VgcBeliefTables {
+            inner: Arc::new(Tables {
+                species,
+                moves,
+                eff: std::array::from_fn(|a| std::array::from_fn(|b| f64::from(chart[a * N_TYPES + b]))),
+                vocab_species: f.lines("vocab_species")?,
+                vocab_items: f.lines("vocab_items")?,
+                vocab_abilities: f.lines("vocab_abilities")?,
+                vocab_moves: f.lines("vocab_moves")?,
+                status_off: one("status_off")?,
+                boost_off: one("boost_off")?,
+                types_off: one("types_off")?,
+                stats_off: one("stats_off")?,
+                stats_known: one("stats_known")?,
+                f_off: one("f_off")?,
+                own_side: one("own_side")?,
+                opp_side: one("opp_side")?,
+                weather_names: f.lines("weather_names")?,
+                field_terrain: f.lines("field_terrain")?,
+                side_screen: f.lines("side_screen")?,
+                statuses: f.lines("statuses")?,
+                boost_keys: f.lines("boost_keys")?.iter().map(|k| boost_index(k).unwrap_or(7)).collect(),
+                megas: rows("megas", 4)?.into_iter().map(|r| ((r[0].clone(), r[1].clone()), (r[2].clone(), r[3].clone()))).collect(),
+                ivs: one("ivs")? != 0,
+                mega_used: one("mega_used")?,
+                accuracy: rows("accuracy", 2)?.into_iter().map(|r| Ok((r[0].clone(), n(&r[1])?))).collect::<Result<_, String>>()?,
+            }),
+        })
+    }
+
+    /// A new belief of player 1 or 2.
+    pub(crate) fn tracker(&self, me: u8) -> Tracker {
+        Tracker::new(self.inner.clone(), me)
+    }
+
+    /// vgcbot.punish._damaging: a move (by the network's number) that hurts whom it is aimed at.
+    pub(crate) fn damaging(&self, mv: i64) -> bool {
+        let name = vocab(&self.inner.vocab_moves, mv);
+        !name.is_empty() && name != "pollenpuff" && self.inner.moves.get(name).is_none_or(|m| m.cat != 2)
     }
 }
 
@@ -2202,20 +2289,24 @@ impl Tracker {
 
 // ------------------------------------------------------------ Python
 /// One player's belief over its opponent's hidden stats (vgcbot.belief.Tracker).
+#[cfg(feature = "python")]
 #[pyclass(module = "pikapro._pikapro", name = "VgcBelief", skip_from_py_object)]
 #[derive(Clone, Debug)]
 pub struct VgcBelief {
     pub(crate) tr: Tracker,
 }
 
+#[cfg(feature = "python")]
 fn arr<'py>(d: &Bound<'py, PyDict>, k: &str) -> PyResult<Bound<'py, PyAny>> {
     d.get_item(k)?.ok_or_else(|| PyValueError::new_err(format!("observation: no {k}")))
 }
 
+#[cfg(feature = "python")]
 fn nc(e: impl std::fmt::Display) -> PyErr {
     PyValueError::new_err(format!("observation arrays must be contiguous: {e}"))
 }
 
+#[cfg(feature = "python")]
 impl VgcBelief {
     /// vgcbot.belief.N_OPT.
     fn n_opt(&self) -> usize {
@@ -2223,6 +2314,7 @@ impl VgcBelief {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl VgcBelief {
     #[new]

@@ -1,10 +1,11 @@
 // The analysis board's program, in the page: pikapro (Rust, as WebAssembly) and its port of poke-env's
-// SimpleHeuristicsPlayer. The same as vgcbot/board.py, with the heuristic in place of the network.
+// SimpleHeuristicsPlayer. The same as vgcbot/board.py; the network is in net.js.
 const Engine = (() => {
   const STAGES = ["atk","def","spa","spd","spe","accuracy","evasion"], SIDE = ["tailwind","reflect","lightscreen","auroraveil"];
   const LASTS = { weather:5, terrain:5, trickroom:5, tailwind:4, reflect:5, lightscreen:5, auroraveil:5 }, LONGER = { ...LASTS, weather:8, terrain:8, reflect:8, lightscreen:8, auroraveil:8 };
   const SIX = v => Array(6).fill(v), rnd = () => Math.floor(Math.random() * 2 ** 31);
-  let wasm, broken = false; const hidden = new Map();  // game -> the opponent's Pokémon that are only a guess
+  let wasm, program, broken = false; const journals = new Map(), READS = new Set(["team","info","options","request","log","heuristic","playouts","leads"]);  // game -> the calls that made it
+  const hidden = new Map();  // game -> the opponent's Pokémon that are only a guess
 
   function call(...a) {
     if (broken) throw Error("The engine stopped. Reload the page.");
@@ -13,7 +14,9 @@ const Engine = (() => {
       const p = wasm.room(bytes.length); new Uint8Array(wasm.memory.buffer, p, bytes.length).set(bytes);
       const r = wasm.call(p, bytes.length), n = new DataView(wasm.memory.buffer).getUint32(r, true);
       const out = new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, r + 4, n));
-      if (out[0] == "!") throw Error(out.slice(1)); return out;
+      if (out[0] == "!") throw Error(out.slice(1));
+      if (a[0] == "new") journals.set(+out, [a]); else if (a[0] == "fork") journals.set(+out, [...journals.get(+a[1]), ["fork", a[2]]]); else if (a[0] == "drop") journals.delete(+a[1]); else if (!READS.has(a[0])) journals.get(+a[1]).push([a[0], ...a.slice(2)]);
+      return out;
     } catch (e) { if (e instanceof WebAssembly.RuntimeError) { broken = true; throw Error("The engine stopped on this position. Reload the page.") } throw e } }
   const json = (...a) => JSON.parse(call(...a)), info = g => json("info", g);
 
@@ -124,10 +127,13 @@ const Engine = (() => {
       acts.forEach((c, s) => { if (c) try { call("submit", g, s, c.join(", ")) } catch (e) { if (broken) throw e; throw Error(`${s ? "The opponent" : "You"} can't do these two things together.`) } });
       call("average", g, 0); hidden.set(g, hid); return shown(g, { log:tell(json("log", g, st.events)) });
     } catch (e) { if (!broken) call("drop", g); throw e } }
+  // a slot's actions as the page has them: an opponent's Pokémon that is only a guess is "brought"
+  function named(pos, s, slots) { const team = s == 1 && hidden.get(pos).length ? info(pos).sides[1].team : null;
+    return slots.map(x => { if (team && x.id.startsWith("switch")) { const id = team[+x.id.slice(7) - 1].id; if (hidden.get(pos).includes(id)) return { ...x, id:"bring " + id } } return x }) }
   // the heuristic's choice for both sides, and how often you win when both go on like that
   function advise({ pos }) {
     const st = info(pos), t = performance.now(), sides = [0,1].map(s => { if (st.over || st.sides[s].kind == "wait") return null;
-      return json("heuristic", pos, s, 1).map((x, k) => { if (s == 1 && x.id.startsWith("switch")) { const id = st.sides[1].team[+x.id.slice(7) - 1].id; if (hidden.get(pos).includes(id)) return { ...x, id:"bring " + id } } return x }) });
+      return json("heuristic", pos, s, 1); }).map((x, s) => x && named(pos, s, x));
     let n = 0, won = 0; while (n < 1000 && performance.now() - t < 1200) { won += 20 * +call("playouts", pos, 20, rnd(), hidden.get(pos)); n += 20 }
     return { sides, win:won / n, games:n } }
 
@@ -188,6 +194,9 @@ const Engine = (() => {
   async function load(base = "") {
     const get = async f => { const r = await fetch(base + f); if (!r.ok) throw Error("The page could not load its engine. Reload it."); return r.text() };
     const [code, pool] = await Promise.all([get("engine.wasm.txt"), get("teams.json")]);
-    const bin = Uint8Array.from(atob(code.trim()), c => c.charCodeAt(0)); wasm = (await WebAssembly.instantiate(bin, {})).instance.exports;
+    const bin = Uint8Array.from(atob(code.trim()), c => c.charCodeAt(0)); program = bin; wasm = (await WebAssembly.instantiate(bin, {})).instance.exports;
     const list = JSON.parse(pool); Engine.sample = () => team(list[Math.floor(Math.random() * list.length)].team) }
-  return { load, team, options, play, advise, leads } })();
+  const kinds = pos => { const st = info(pos); return st.sides.map(x => st.over ? "wait" : x.kind) };
+  // for the network (net.js)
+  const more = { code:() => program, journal:g => journals.get(g).map(x => [...x]), kinds, named, solve, preview:d => +call("new", d.sides[0].team, d.sides[1].team, rnd()), drop:g => call("drop", g) };
+  return { load, team, options, play, advise, leads, ...more } })();

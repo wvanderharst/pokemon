@@ -13,6 +13,7 @@
 //! Built into pikapro's Python module by `scripts/build_pikapro.sh` (this
 //! file goes in `crates/pikapro-py/src/`).
 
+#[cfg(feature = "python")]
 use numpy::{PyArray1, PyArray2, PyArray3, PyReadonlyArray1, PyReadonlyArray2, PyReadonlyArray3};
 use pikapro::{MAX_ACTIVE, SideId};
 use pikapro_data::{MoveId, MoveTarget, Type};
@@ -22,11 +23,16 @@ use pikapro_view::{
     AbilityState, ItemState, OpenSheet, OwnMoves, OwnOverlay, OwnRequest, PlayerView, PublicTracker, PublicVolatiles,
     StatusKind, ViewConfig,
 };
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyDict;
 
 use crate::game::Game;
+use crate::vgcbot_net::File;
+#[cfg(feature = "python")]
 use crate::python::PyBattle;
 
 pub const N_TOKENS: usize = 12;
@@ -46,7 +52,7 @@ const UNK: i64 = 1;
 
 /// Python's tables, by pikapro id.
 #[derive(Debug)]
-#[pyclass(module = "pikapro._pikapro", name = "VgcTables", frozen)]
+#[cfg_attr(feature = "python", pyclass(module = "pikapro._pikapro", name = "VgcTables", frozen))]
 pub struct VgcTables {
     species_vocab: Vec<i64>,
     species_base: Vec<[f32; 6]>,
@@ -84,6 +90,7 @@ pub struct VgcTables {
     move_extra: Vec<[f32; EXTRA_F]>,
 }
 
+#[cfg(feature = "python")]
 fn rows<const N: usize>(a: &PyReadonlyArray2<'_, f32>, what: &str) -> PyResult<Vec<[f32; N]>> {
     let a = a.as_array();
     if a.ncols() != N {
@@ -92,6 +99,7 @@ fn rows<const N: usize>(a: &PyReadonlyArray2<'_, f32>, what: &str) -> PyResult<V
     Ok(a.rows().into_iter().map(|r| std::array::from_fn(|i| r[i])).collect())
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl VgcTables {
     #[new]
@@ -156,6 +164,40 @@ impl VgcTables {
 }
 
 impl VgcTables {
+    /// The same tables from a file (vgcbot_net), named as the Python constructor's arguments.
+    pub(crate) fn from_file(f: &File<'_>) -> Result<VgcTables, String> {
+        fn rows<const N: usize>(v: Vec<f32>) -> Vec<[f32; N]> {
+            v.chunks_exact(N).map(|r| std::array::from_fn(|i| r[i])).collect()
+        }
+        let one = |k: &str| f.ints(k).map(|v| v[0] as usize);
+        Ok(VgcTables {
+            species_vocab: f.ints("species_vocab")?,
+            species_base: rows(f.floats("species_base")?),
+            species_key: f.ints("species_key")?,
+            species_mega: f.flags("species_mega")?,
+            item_vocab: f.ints("item_vocab")?,
+            item_stone: f.flags("item_stone")?,
+            ability_vocab: f.ints("ability_vocab")?,
+            move_vocab: f.ints("move_vocab")?,
+            move_head: rows(f.floats("move_head")?),
+            move_tail: rows(f.floats("move_tail")?),
+            move_type: f.ints("move_type")?,
+            move_status: f.flags("move_status")?,
+            move_maxpp: f.floats("move_maxpp")?,
+            move_target: f.ints("move_target")?,
+            type_map: f.ints("type_map")?,
+            eff: f.floats("eff")?,
+            single_turn: f.ints("single_turn")?,
+            fx_turn: f.flags("fx_turn")?,
+            move_stall: f.flags("move_stall")?,
+            curse: one("curse")?,
+            pollen_puff: one("pollen_puff")?,
+            quark_drive: one("quark_drive")?,
+            infestation: one("infestation")?,
+            move_extra: rows(f.floats("move_extra")?),
+        })
+    }
+
     fn our_type(&self, t: Type) -> Option<usize> {
         self.type_map.get(t as usize).and_then(|&i| usize::try_from(i).ok()).filter(|&i| i < N_TYPES)
     }
@@ -551,6 +593,7 @@ impl Shown {
     }
 }
 
+#[cfg(feature = "python")]
 impl PyBattle {
     /// `side`'s observation. `sheets`: both players accepted open team sheets.
     pub(crate) fn vgc_observe(&self, side: SideId, t: &VgcTables, sheets: bool) -> Result<Obs, String> {
@@ -1084,6 +1127,7 @@ fn finish(mut m: [bool; N_ACTIONS], actions: Vec<usize>) -> [bool; N_ACTIONS] {
     m
 }
 
+#[cfg(feature = "python")]
 /// The observation as numpy arrays, keyed as `encode_battle`'s dict.
 pub(crate) fn obs_dict<'py>(py: Python<'py>, o: &Obs) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);

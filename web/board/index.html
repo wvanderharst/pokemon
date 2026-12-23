@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VGC analysis board</title>
-<meta name="claude:search" content="An analysis board for Pokémon VGC doubles (Champions). Paste two teams, set up a position, choose the moves of both sides and see the board after a turn with average luck. A simple rule-based bot suggests moves for both sides and estimates the win chance by playing the position out. Like a chess analysis board.">
+<meta name="claude:search" content="An analysis board for Pokémon VGC doubles (Champions). Paste two teams, set up a position, choose the moves of both sides and see the board after a turn with average luck. A trained neural network suggests moves for both sides at once, then searches for the mix of moves that is hardest to punish, with a progress bar. A simple rule-based bot gives a second opinion. Like a chess analysis board.">
 <style>
 :root { --bg:#eef1f0; --panel:#fff; --ink:#17211f; --dim:#5c6b67; --line:#cfd8d5; --us:#0f6b5c; --them:#a63d2f; --soft:#e3eeeb; --bar:#0f6b5c; }
 @media (prefers-color-scheme: dark) { :root { --bg:#121816; --panel:#1b2321; --ink:#e6edeb; --dim:#9aaba6; --line:#33403c; --us:#58c4ae; --them:#ee8b7c; --soft:#22302c; --bar:#58c4ae; } }
@@ -23,7 +23,7 @@ button, select, input, textarea { font:inherit; color:inherit; background:var(--
 button { cursor:pointer } button:hover { border-color:var(--dim) }
 :focus-visible { outline:2px solid var(--us); outline-offset:1px }
 .main { background:var(--us); color:var(--panel); border-color:var(--us); font-weight:600; padding:7px 14px }
-#go, #go1 { width:100%; padding:9px 14px; margin-bottom:8px } button:disabled { opacity:.6; cursor:wait }
+#go, #go1, #go2 { width:100%; padding:9px 14px; margin-bottom:8px } button:disabled { opacity:.6; cursor:wait }
 .plan { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:14px } .plan select { width:100%; margin-bottom:6px } .them h3 { color:var(--them) } .us h3 { color:var(--us) }
 details { margin-top:10px; border-top:1px solid var(--line); padding-top:8px } summary { cursor:pointer; font-weight:600 } ol { margin:6px 0 0; padding-left:22px }
 button.move { display:block; width:100%; text-align:left; border:0; padding:4px 6px; margin:5px -6px; background:none } button.move:hover { background:var(--soft) }
@@ -48,7 +48,7 @@ label { display:inline-flex; gap:5px; align-items:center }
 </style>
 </head>
 <body>
-<header><h1>VGC analysis board</h1><p>Runs in this page, with the simple heuristic instead of the trained bot. For study, not for use during a game against someone.</p></header>
+<header><h1>VGC analysis board</h1><p>The trained bot runs in this page, on your own device. For study, not for use during a game against someone.</p></header>
 <main>
 <div>
   <section class="them" id="s1"></section>
@@ -56,10 +56,11 @@ label { display:inline-flex; gap:5px; align-items:center }
     <div class="field-row" id="field"></div></section>
   <section class="us" id="s0"></section>
 </div>
-<div id="side"><section id="out"><button id="go" class="main">Ask the heuristic</button><div id="res" aria-live="polite"><p class="dim">Fill in both teams. With nobody on the field yet, you get the leads: which four to bring.</p></div></section>
+<div id="side"><section id="out"><button id="go" class="main">Ask the network</button><button id="go2">Second opinion: the simple heuristic</button><div id="res" aria-live="polite"><p class="dim">Fill in both teams. With nobody on the field yet, you get the leads: which four to bring.</p></div></section>
 <section id="play"></section></div>
 </main>
 <script src="engine.js"></script>
+<script src="net.js"></script>
 <script>
 const STATS = [["atk","Atk"],["def","Def"],["spa","SpA"],["spd","SpD"],["spe","Spe"],["accuracy","Acc"],["evasion","Eva"]];
 const CONDS = [["tailwind","Tailwind",4],["reflect","Reflect",8],["lightscreen","Light Screen",8],["auroraveil","Aurora Veil",8]];
@@ -71,7 +72,7 @@ B.pos = B.opts = null; B.past = (B.past || []).map(p => ({ ...p, board:JSON.stri
 const $ = (t, p = {}, ...kids) => { const e = Object.assign(document.createElement(t), p); e.append(...kids); return e };
 const save = () => { try { localStorage.board = JSON.stringify(B) } catch {} };
 // Any change by hand leaves the played-out battle: the board is built again from what it shows.
-const edited = () => { B.pos = null; B.opts = null; save(); draw() };
+const edited = () => { stopped(); B.pos = null; B.opts = null; save(); draw() };
 const opt = (list, v, set, extra = {}) => { const s = $("select", extra); for (const [k, t] of list) s.append($("option", { value:k, textContent:t })); s.value = v; s.onchange = () => { set(s.value); edited() }; return s };
 const tick = (text, v, set) => { const c = $("input", { type:"checkbox", checked:v }); c.onchange = () => { set(c.checked); edited() }; return $("label", {}, c, text) };
 const num = (v, min, max, set, label, cls = "") => { const i = $("input", { type:"number", value:v, min, max, className:cls }); i.setAttribute("aria-label", label);
@@ -138,7 +139,7 @@ function drawPlay(message) {
   const err = $("p", { className:"err", textContent:message || "" }), head = $("div", { className:"head" }, $("h2", { textContent:"Play it out" })); el.append(head);
   const run = f => async () => { err.textContent = ""; el.querySelectorAll("button").forEach(b => b.disabled = true);
     try { await f() } catch (e) { drawPlay(e.message) } };
-  if ((B.past || []).length) head.append($("button", { textContent:"One step back", onclick:() => { const p = B.past.pop(), past = B.past; B = { ...JSON.parse(p.board), past }; save(); draw(); document.getElementById("res").replaceChildren() } }));
+  if ((B.past || []).length) head.append($("button", { textContent:"One step back", onclick:() => { stopped(); const p = B.past.pop(), past = B.past; B = { ...JSON.parse(p.board), past }; save(); draw(); document.getElementById("res").replaceChildren() } }));
   if (!O) {
     el.append($("p", { className:"dim", textContent:"You choose the moves of both sides, and the board shows the average result: what has a chance of 50% or more happens, damage is the middle roll." }));
     const row = $("div", { className:"row" }, $("button", { textContent:"Choose moves from here", onclick:run(() => playable(false)) })); if (B.turn == 1) row.append($("button", { textContent:"Start of the battle (with switch-in abilities)", onclick:run(() => playable(true)) }));
@@ -151,9 +152,9 @@ function drawPlay(message) {
         c.append($("option", { value:"", textContent:"Choose…" })); l.forEach(x => c.append($("option", { value:x.id, textContent:x.label }))); c.value = B.choice[s][k]; c.onchange = () => { B.choice[s][k] = c.value; save() }; box.append(c) });
       grid.append(box) }
     el.append(grid, $("div", { className:"row", style:"margin-top:10px" }, $("button", { className:"main", textContent:O.kind == "replace" ? "Send in" : "Play this turn", onclick:run(async () => {
-      const before = snap(), title = O.kind == "replace" ? "Replacements" : "Turn " + B.turn, d = Engine.play({ pos:B.pos, choices:B.choice });
-      take(d); B.past = [...(B.past || []), { board:before, title, lines:d.log }]; save(); draw(); document.getElementById("res").replaceChildren($("p", { className:"dim", textContent:d.kind == "over" ? "" : d.kind == "replace" ? "Choose who comes in, or ask the heuristic." : "New position. Ask the heuristic, or choose the next moves yourself." })) }) }),
-      $("span", { className:"dim", textContent:"The heuristic's moves can be filled in from its advice." }))) }
+      const before = snap(), title = O.kind == "replace" ? "Replacements" : "Turn " + B.turn, d = Engine.play({ pos:B.pos, choices:B.choice }); stopped();
+      take(d); B.past = [...(B.past || []), { board:before, title, lines:d.log }]; save(); draw(); document.getElementById("res").replaceChildren($("p", { className:"dim", textContent:d.kind == "over" ? "" : d.kind == "replace" ? "Choose who comes in, or ask the network." : "New position. Ask the network, or choose the next moves yourself." })) }) }),
+      $("span", { className:"dim", textContent:"Suggested moves can be filled in from the advice." }))) }
   el.append(err);
   for (const p of [...(B.past || [])].reverse()) el.append($("details", { open:p === B.past.at(-1) }, $("summary", { textContent:p.title }), $("ol", {}, ...p.lines.map(x => $("li", { textContent:x })))));
 }
@@ -176,18 +177,54 @@ function position() {
 const pct = p => p > 0 && p < .005 ? "<1%" : Math.round(100 * p) + "%";
 // who leads: puts a choice of four on the board (the opponent's back stays unseen)
 function bring(s, four) { B.sides[s].mons.forEach((m, i) => { const k = four.indexOf(i); Object.assign(m, blankMon(), { place:k == 0 ? "a" : k == 1 ? "b" : k > 1 && !s ? "bench" : "home" }) }); B.turn = 1; edited() }
-async function showLeads(res, progress) {
-  const d = await Engine.leads(position(), progress), name = (s, i) => B.sides[s].team.mons[i].name;
+function leadList(d, sides, after) {
+  const name = (s, i) => B.sides[s].team.mons[i].name;
   const say = (s, f) => `${name(s, f[0])} + ${name(s, f[1])}`, back = (s, f) => `back: ${name(s, f[2])}, ${name(s, f[3])}`, [me, them] = d.sides.map(x => x[0]);
   const row = (s, x) => { const b = $("div", { className:"bar" + (s ? " them-bar" : "") }), i = $("i"); i.style.width = 100 * x.win + "%"; b.append(i);
-    return $("button", { className:"move", title:"Put on the board", onclick:() => bring(s, x.four) }, $("div", {}, $("div", {}, say(s, x.four), $("small", { className:"dim", style:"display:block", textContent:back(s, x.four) })), $("span", { textContent:x.play < .05 ? pct(x.win) : `${pct(x.win)}, play ${pct(x.play)}` })), b) };
-  res.append($("h3", { textContent:"Your leads", style:"margin-top:14px" }), $("p", { className:"big", textContent:say(0, me.four) }), $("p", { className:"dim", textContent:"In the " + back(0, me.four) }),
+    return $("button", { className:"move", title:"Put on the board", onclick:() => bring(s, x.four) }, $("div", {}, $("div", {}, say(s, x.four), $("small", { className:"dim", style:"display:block", textContent:back(s, x.four) })), $("span", { textContent:!(x.play >= .05) ? pct(x.win) : `${pct(x.win)}, play ${pct(x.play)}` })), b) };
+  return [$("h3", { textContent:"Your leads", style:"margin-top:14px" }), $("p", { className:"big", textContent:say(0, me.four) }), $("p", { className:"dim", textContent:"In the " + back(0, me.four) }),
     $("button", { textContent:"Put both best leads on the board", onclick:() => { bring(1, them.four); bring(0, me.four); document.getElementById("play").scrollIntoView({ block:"nearest" }) } }),
-    $("h3", { textContent:"Your best choices (win chance, how often to play it)", style:"margin-top:16px" }), ...d.sides[0].slice(0, 5).map(x => row(0, x)),
-    $("h3", { textContent:"What the opponent may lead (the same for them)", style:"margin-top:16px" }), ...d.sides[1].slice(0, 5).map(x => row(1, x)),
-    $("p", { className:"dim", textContent:`From ${d.games} games in ${d.seconds.toFixed(0)} seconds, every choice against every choice, with both sides playing like the heuristic. Choices a few percent apart are about equal. It undervalues support Pokémon, because the heuristic hardly uses them. Tap a choice to put it on the board.` })) }
+    ...sides.flatMap((t, s) => [$("h3", { textContent:t, style:"margin-top:16px" }), ...d.sides[s].slice(0, 5).map(x => row(s, x))]), $("p", { className:"dim", textContent:after + " Tap a choice to put it on the board." })] }
+async function showLeads(res, progress) {
+  const d = await Engine.leads(position(), progress);
+  res.append(...leadList(d, ["Your best choices (win chance, how often to play it)", "What the opponent may lead (the same for them)"],
+    `From ${d.games} games in ${d.seconds.toFixed(0)} seconds, every choice against every choice, with both sides playing like the heuristic. Choices a few percent apart are about equal. It undervalues support Pokémon, because the heuristic hardly uses them.`)) }
+
+// ---- the trained network: its first look at once, then the search with its progress
+let asking = 0;  // the question being answered; another number: the board has changed since
+function stopped() { asking++; Net.stop(); const go = document.getElementById("go"); go.disabled = false; go.textContent = "Ask the network"; document.querySelector(".busy")?.replaceWith($("p", { className:"dim", textContent:"The search stopped because the board changed." })) }
+const nobody = () => B.sides.every(S => S.team && S.mons.every(m => m.place == "home"));
+function fillIn(sides) {  // sides: per side a pair of actions or null
+  const f = list => () => { for (const s of list) if (sides[s]) B.choice[s] = sides[s].slots.map(a => a.id); save(); drawPlay(); document.getElementById("play").scrollIntoView({ block:"nearest" }) }, b = (t, l) => $("button", { textContent:t, onclick:f(l) });
+  return $("div", { className:"row" }, ...(sides[0] ? [b("Fill in for me", [0])] : []), ...(sides[1] ? [b("For the opponent", [1])] : []), ...(sides[0] && sides[1] ? [b("For both", [0, 1])] : [])) }
+const chance = (p, s) => { const b = $("div", { className:"bar" + (s ? " them-bar" : "") }), i = $("i"); i.style.width = 100 * p + "%"; b.append(i); return b };
+const line = (m, s, right, p) => $("button", { className:"move", title:"Fill in", onclick:() => { B.choice[s] = m.slots.map(a => a.id); save(); drawPlay(); document.getElementById("play").scrollIntoView({ block:"nearest" }) } }, $("div", {}, $("div", { textContent:Net.say(m) }), $("span", { textContent:right })), chance(p, s));
+const winBar = p => $("div", { className:"move", style:"margin-top:14px" }, $("div", {}, $("div", { textContent:"Your win chance" }), $("span", { textContent:pct(p) })), chance(p, 0));
+function busy(text) { const t = $("span", { textContent:"0%" }), b = chance(0, 0), el = $("div", { className:"busy move", role:"status" }, $("div", {}, $("div", { textContent:text }), t), b); return { el, set:p => { t.textContent = Math.round(100 * p) + "%"; b.firstChild.style.width = 100 * p + "%" } } }
 document.getElementById("go").onclick = async e => {
-  const res = document.getElementById("res"), go = e.currentTarget; go.disabled = true; go.textContent = "Thinking…"; res.replaceChildren(); await new Promise(r => setTimeout(r, 30));
+  stopped(); const mine = asking, still = () => { if (mine != asking) throw Error("stopped") }, go = e.currentTarget, res = document.getElementById("res"), box = $("div"); go.disabled = true; go.textContent = "Thinking…"; res.replaceChildren(box);
+  try {
+    if (!Net.helpers()) { const w = busy("Loading the network (once, 17 MB)"); box.append(w.el); await Net.load(w.set); still(); w.el.remove() }
+    if (nobody()) {
+      const first = await Net.lineups(position()); still(); const w = busy("Searching: every lead against every other"), note = "The network's own choice, before the search. The percentages say how likely it is to pick each.";
+      const quick = leadList({ sides:first.sides.map(l => l.map(x => ({ four:x.four, win:x.play }))) }, ["Your choices (how likely)", "The opponent's choices (how likely)"], note); box.append(w.el, ...quick);
+      const d = await Net.leads(first, w.set); still();
+      box.replaceChildren(...leadList(d, ["Your best choices (win chance, how often to play it)", "What the opponent may lead (the same for them)"], `The trained network, after searching each side's 12 likeliest choices against each other in ${d.seconds.toFixed(0)} seconds. Choices a few percent apart are about equal.`)); return }
+    await playable(false); if (B.opts.kind == "over") throw Error("This battle is over.");
+    go.disabled = true; go.textContent = "Thinking…"; const first = await Net.look(B.pos); still(); const [me, them] = first.sides, both = me && them && first.kinds.every(k => k == "move") && me.moves.length > 1;
+    const top = (x, s) => x ? [$("h3", { textContent:s ? "Opponent, first idea" : "You, first idea", style:"margin-top:14px" }), $("p", { className:"big", textContent:Net.say(x.moves[0]) }), ...(x.moves.length > 1 ? x.moves.slice(0, 3).map(m => line(m, s, pct(m.chance), m.chance)) : [])] : [];
+    const w = both && busy("Searching for something better"); box.append(...(w ? [w.el] : []), winBar(first.win), ...top(me, 0), ...top(them, 1), fillIn([me && me.moves[0], them && them.moves[0]]),
+      $("p", { className:"dim", textContent:"The network's first idea, without search: how likely it is to play each move." }));
+    if (!both) return;
+    const d = await Net.search(first, w.set); still(); const played = d.moves.filter(m => m.play > 0), other = d.moves.filter(m => !m.play).slice(0, 4);
+    box.replaceChildren($("h3", { textContent:played.length > 1 ? "You: mix these" : "You", style:"margin-top:14px" }), $("p", { className:"big", textContent:Net.say(d.moves[0]) }), fillIn([d.moves[0], d.answers[0]]), winBar(d.win),
+      $("h3", { textContent:"Your moves (how often to play it, win chance)", style:"margin-top:16px" }), ...played.map(m => line(m, 0, `play ${pct(m.play)}, ${pct(m.win)}`, m.win)), ...other.map(m => line(m, 0, pct(m.win), m.win)),
+      $("h3", { textContent:"The opponent's best answers", style:"margin-top:16px" }), ...d.answers.slice(0, 5).map(m => line(m, 1, pct(m.play), m.play)),
+      $("p", { className:"dim", textContent:`Searched ${d.tried} pairs of moves in ${d.seconds.toFixed(0)} seconds; its first idea was ${Net.say(me.moves[0])}. The win chance is the worst case: the opponent knows how you mix and may do anything legal. Pokémon they have not shown are a guess. Tap a move to fill it in.` }));
+  } catch (x) { if (mine == asking && x.message != "stopped") box.replaceChildren($("p", { className:"err", textContent:x.message })) }
+  finally { if (mine == asking) { go.disabled = false; go.textContent = "Ask the network" } } };
+document.getElementById("go2").onclick = async e => {
+  const res = document.getElementById("res"), go = e.currentTarget; stopped(); go.disabled = true; go.textContent = "Thinking…"; res.replaceChildren(); await new Promise(r => setTimeout(r, 30));
   try {
     if (B.sides.every(S => S.team && S.mons.every(m => m.place == "home"))) { await showLeads(res, p => go.textContent = `Playing games… ${Math.round(100 * p)}%`); return }
     await playable(false); if (B.opts.kind == "over") throw Error("This battle is over.");
@@ -199,11 +236,11 @@ document.getElementById("go").onclick = async e => {
       $("div", { className:"move", style:"margin-top:16px" }, $("div", {}, $("div", { textContent:"Your win chance" }), $("span", { textContent:pct(d.win) })), bar),
       $("p", { className:"dim", textContent:`You won ${pct(d.win)} of ${d.games} games in which both sides went on like the heuristic, with normal luck. It mostly picks the strongest attack and never plans with Protect, so read this as a rough guide.` }));
   } catch (x) { res.append($("p", { className:"err", textContent:x.message })) }
-  finally { go.disabled = false; go.textContent = "Ask the heuristic" } };
+  finally { go.disabled = false; go.textContent = "Second opinion: the simple heuristic" } };
 document.getElementById("swap").onclick = () => { B.sides.reverse(); B.past = []; edited() };
 document.getElementById("clear").onclick = () => { const t = B.sides.map(s => s.team); B = blank(); t.forEach((x, i) => { if (x) { B.sides[i].team = x; B.sides[i].mons = x.mons.map(blankMon) } }); edited() };
 document.querySelector("main").inert = true;
-Engine.load().then(() => { document.querySelector("main").inert = false; draw() }, e => { document.querySelector("main").prepend($("p", { className:"err", textContent:e.message })) });
+Engine.load().then(() => { document.querySelector("main").inert = false; draw(); Net.load().catch(() => {}) }, e => { document.querySelector("main").prepend($("p", { className:"err", textContent:e.message })) });
 </script>
 </body>
 </html>

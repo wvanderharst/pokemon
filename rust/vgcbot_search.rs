@@ -17,19 +17,29 @@
 //! Built into pikapro's Python module by `scripts/build_pikapro.sh` (this file goes in
 //! `crates/pikapro-py/src/`). tests/test_rust_search.py holds it against the Python search.
 
+#[cfg(feature = "python")]
 use std::sync::{Arc, Mutex};
 
+#[cfg(feature = "python")]
 use numpy::{Element, PyArray1, PyArrayMethods, PyReadonlyArray2};
 use pikapro::{Progress, Request, Seed, SideId};
 use pikapro_protocol::Perspective;
+#[cfg(feature = "python")]
 use pyo3::exceptions::PyValueError;
+#[cfg(feature = "python")]
 use pyo3::prelude::*;
+#[cfg(feature = "python")]
 use pyo3::types::PyDict;
 
 use crate::game::Game;
+#[cfg(feature = "python")]
 use crate::python::PyBattle;
-use crate::vgcbot_belief::{DMG_F, EST_F, Key, Names, ObsView, Tracker, VgcBelief};
-use crate::vgcbot_obs::{FIELD_F, MON_F, MOVE_F, N_ACTIONS, N_MOVES, N_TOKENS, Obs, Shown, VgcTables};
+use crate::vgcbot_belief::{DMG_F, EST_F, Key, Names, ObsView, Tracker};
+#[cfg(feature = "python")]
+use crate::vgcbot_belief::VgcBelief;
+use crate::vgcbot_obs::{N_MOVES, Obs, Shown, VgcTables};
+#[cfg(feature = "python")]
+use crate::vgcbot_obs::{FIELD_F, MON_F, MOVE_F, N_ACTIONS, N_TOKENS};
 
 const LOW: f64 = 0.03;
 const HIGH: f64 = 0.97;
@@ -38,19 +48,19 @@ const MAX_ROUNDS: usize = 200;
 const SIDES: [SideId; 2] = SideId::BOTH;
 
 /// What the network reads: the observation, est_x and dmg_x.
-struct Input {
-    obs: Obs,
-    est: Vec<[f32; EST_F]>,
-    dmg: Vec<[[f32; DMG_F]; N_MOVES]>,
+pub(crate) struct Input {
+    pub(crate) obs: Obs,
+    pub(crate) est: Vec<[f32; EST_F]>,
+    pub(crate) dmg: Vec<[[f32; DMG_F]; N_MOVES]>,
 }
 
 /// A battle with what both players know of it.
 #[derive(Clone)]
-struct Known {
-    game: Game,
-    shown: Shown,
-    belief: [Tracker; 2],
-    read: [usize; 2], // events each belief has read
+pub(crate) struct Known {
+    pub(crate) game: Game,
+    pub(crate) shown: Shown,
+    pub(crate) belief: [Tracker; 2],
+    pub(crate) read: [usize; 2], // events each belief has read
 }
 
 impl Known {
@@ -63,7 +73,7 @@ impl Known {
         }
     }
 
-    fn input(&mut self, s: usize, t: &VgcTables) -> Input {
+    pub(crate) fn input(&mut self, s: usize, t: &VgcTables) -> Input {
         self.shown.sync(&self.game, t);
         self.learn(s);
         let obs = self.shown.observe(&self.game, SIDES[s], t);
@@ -78,7 +88,7 @@ impl Known {
 }
 
 /// vgcbot.fast.choice: the Showdown choice for the network's actions.
-fn choice(o: &Obs, a: [i64; 2]) -> String {
+pub(crate) fn choice(o: &Obs, a: [i64; 2]) -> String {
     let slot = |pos: usize| -> String {
         let a = a[pos];
         if a <= 0 {
@@ -109,17 +119,17 @@ fn choice(o: &Obs, a: [i64; 2]) -> String {
 }
 
 /// One copy, played until `side`'s next turn decision or the end.
-struct Job {
-    k: Known,
-    side: usize,
-    start: u16,
-    first: [Option<String>; 2],
-    need: [bool; 2],
-    resolved: bool,
-    done: bool,
-    failed: bool,
-    rounds: usize,
-    asks: Vec<(usize, Input)>, // what the network must choose before it goes on
+pub(crate) struct Job {
+    pub(crate) k: Known,
+    pub(crate) side: usize,
+    pub(crate) start: u16,
+    pub(crate) first: [Option<String>; 2],
+    pub(crate) need: [bool; 2],
+    pub(crate) resolved: bool,
+    pub(crate) done: bool,
+    pub(crate) failed: bool,
+    pub(crate) rounds: usize,
+    pub(crate) asks: Vec<(usize, Input)>, // what the network must choose before it goes on
 }
 
 impl Job {
@@ -187,7 +197,7 @@ impl Job {
     }
 
     /// The network's choices for `asks`, then on to the next ones.
-    fn answer(&mut self, actions: &[[i64; 2]]) {
+    pub(crate) fn answer(&mut self, actions: &[[i64; 2]]) {
         for ((s, input), a) in std::mem::take(&mut self.asks).into_iter().zip(actions) {
             if self.k.game.battle.is_over() {
                 break;
@@ -241,16 +251,16 @@ impl Job {
 }
 
 /// A position to search and the options of both sides there.
-struct Node {
-    k: Known,
-    side: usize,
-    view: Option<Obs>, // the searching side's; None: play every pairing once, count nothing
-    ours: Vec<String>,
-    theirs: Vec<String>,
-    seeds: Vec<u64>,
-    uncertain: usize,
-    min_weight: f64,
-    average: bool, // without counting: average damage and no luck, instead of the seed's dice
+pub(crate) struct Node {
+    pub(crate) k: Known,
+    pub(crate) side: usize,
+    pub(crate) view: Option<Obs>, // the searching side's; None: play every pairing once, count nothing
+    pub(crate) ours: Vec<String>,
+    pub(crate) theirs: Vec<String>,
+    pub(crate) seeds: Vec<u64>,
+    pub(crate) uncertain: usize,
+    pub(crate) min_weight: f64,
+    pub(crate) average: bool, // without counting: average damage and no luck, instead of the seed's dice
 }
 
 impl Node {
@@ -333,17 +343,17 @@ impl Node {
 }
 
 /// One of our options against one of theirs.
-struct Pairing {
-    node: usize,
-    ours: usize,
-    theirs: usize,
-    counted: bool,
-    jobs: Vec<(f64, Job)>, // the neutral copy, then the outcomes it is replaced by
-    copies: usize,
+pub(crate) struct Pairing {
+    pub(crate) node: usize,
+    pub(crate) ours: usize,
+    pub(crate) theirs: usize,
+    pub(crate) counted: bool,
+    pub(crate) jobs: Vec<(f64, Job)>, // the neutral copy, then the outcomes it is replaced by
+    pub(crate) copies: usize,
 }
 
 impl Pairing {
-    fn go(&mut self, nodes: &[Node], t: &VgcTables) {
+    pub(crate) fn go(&mut self, nodes: &[Node], t: &VgcTables) {
         let n = &nodes[self.node];
         if self.jobs.is_empty() {
             let fate = (n.view.is_some() || n.average).then_some([[0; 6]; 2]);
@@ -374,6 +384,7 @@ impl Pairing {
 
 }
 
+#[cfg(feature = "python")]
 /// `f` on every item, on up to `threads` threads.
 fn each<T: Send>(items: &mut [T], threads: usize, f: impl Fn(&mut T) + Sync) {
     let threads = threads.min(items.len());
@@ -397,6 +408,7 @@ fn each<T: Send>(items: &mut [T], threads: usize, f: impl Fn(&mut T) + Sync) {
     });
 }
 
+#[cfg(feature = "python")]
 fn put<T: Element + Copy>(
     d: &Bound<'_, PyDict>,
     key: &str,
@@ -412,6 +424,7 @@ fn put<T: Element + Copy>(
     d.set_item(key, PyArray1::from_vec(d.py(), v).reshape(dims)?)
 }
 
+#[cfg(feature = "python")]
 /// The inputs stacked, as vgcbot.encoder.collate stacks observations.
 fn batch<'py>(py: Python<'py>, xs: &[&Input], tera: bool) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -435,6 +448,7 @@ fn batch<'py>(py: Python<'py>, xs: &[&Input], tera: bool) -> PyResult<Bound<'py,
     Ok(d)
 }
 
+#[cfg(feature = "python")]
 /// The search's positions and copies (see the module's documentation).
 #[allow(missing_debug_implementations)]
 #[pyclass(module = "pikapro._pikapro", name = "VgcSearch")]
@@ -447,6 +461,7 @@ pub struct VgcSearch {
     started: bool,
 }
 
+#[cfg(feature = "python")]
 impl VgcSearch {
     fn asks(&self) -> Vec<&Input> {
         self.pairings.iter().flat_map(|p| &p.jobs).flat_map(|(_, j)| &j.asks).map(|a| &a.1).collect()
@@ -462,6 +477,7 @@ impl VgcSearch {
     }
 }
 
+#[cfg(feature = "python")]
 #[pymethods]
 impl VgcSearch {
     #[new]
@@ -611,6 +627,7 @@ impl VgcSearch {
     }
 }
 
+#[cfg(feature = "python")]
 /// vgcbot.counted.regret_matching for one table: both sides' average strategies.
 #[pyfunction]
 pub fn vgc_regret_matching<'py>(

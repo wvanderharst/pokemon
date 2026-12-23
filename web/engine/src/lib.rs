@@ -10,6 +10,7 @@ use pikapro::{Battle, Choice, Format, Request, Seed, SideId, SlotAction, Target}
 use pikapro_protocol::js::json_string as js;
 use pikapro_protocol::{Perspective, pack_team};
 use pikapro_py::game::{Game, format_by_id, parse_team};
+use pikapro_py::vgcbot_net::Brain;
 use pikapro_rl::baselines::SimpleHeuristicsPolicy;
 use pikapro_rl::policy::Policy;
 use pikapro_view::{OwnOverlay, OwnTeam, PlayerView, PublicTracker, ViewConfig};
@@ -17,6 +18,7 @@ use pikapro_view::{OwnOverlay, OwnTeam, PlayerView, PublicTracker, ViewConfig};
 const FORMAT: &str = "championsvgc";
 type Res = Result<String, String>;
 
+thread_local!(static BRAIN: RefCell<Option<Brain>> = const { RefCell::new(None) });
 thread_local!(static GAMES: RefCell<Vec<Option<Game>>> = const { RefCell::new(Vec::new()) });
 
 fn format() -> Result<Format, String> {
@@ -373,6 +375,37 @@ pub fn run(call: &str) -> Res {
                 let w = leads(g, &orders(2), &orders(3), n(at(4))?, n(at(5))?)?;
                 Ok(format!("[{}]", w.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")))
             }
+            "think" => with_brain(|n| {
+                let s = side(at(2))?;
+                let (win, list) = n.options(g, s.index())?;
+                let rows: Vec<String> = list
+                    .iter()
+                    .map(|o| {
+                        let slots: Vec<String> = match g.parse_choice(s, &o.text) {
+                            Ok(Choice::Actions(x)) => {
+                                (0..2).map(|k| format!("{{\"id\":{},\"label\":{}}}", js(&text(&x[k])), js(&label(g, s, k, &x[k])))).collect()
+                            }
+                            _ => Vec::new(), // the engine refuses it
+                        };
+                        format!(
+                            "{{\"acts\":[{},{}],\"chance\":{},\"text\":{},\"ownGoal\":{},\"slots\":[{}]}}",
+                            o.acts[0], o.acts[1], o.chance, js(&o.text), o.own_goal, slots.join(",")
+                        )
+                    })
+                    .collect();
+                Ok(format!("{{\"win\":{win},\"moves\":[{}]}}", rows.join(",")))
+            }),
+            "lineups" => with_brain(|n| {
+                let (win, list) = n.lineups(g, side(at(2))?.index())?;
+                let rows: Vec<String> = list.iter().map(|(p, c)| format!("{{\"four\":{p:?},\"chance\":{c}}}")).collect();
+                Ok(format!("{{\"win\":{win},\"list\":[{}]}}", rows.join(",")))
+            }),
+            "cells" => with_brain(|n_| {
+                // side, our choices, theirs, how (scan, count, dice), seed
+                let list = |k: usize| at(k).split(';').filter(|x| !x.is_empty()).collect::<Vec<_>>();
+                let v = n_.cells(g, side(at(2))?.index(), &list(3), &list(4), at(5) == "count", at(5) == "scan", n(at(6))?)?;
+                Ok(format!("[{}]", v.iter().map(|x| if x.is_nan() { "null".into() } else { x.to_string() }).collect::<Vec<_>>().join(",")))
+            }),
             "show" => {
                 // side, id, hp or "", status or "-", seven stages or "", item: "" none, "-" as it is
                 let (s, m): (_, u8) = (side(at(2))?, n(at(3))?);
@@ -435,6 +468,24 @@ pub fn run(call: &str) -> Res {
             x => Err(format!("unknown call {x}")),
         }
     })
+}
+
+fn with_brain(f: impl FnOnce(&Brain) -> Res) -> Res {
+    BRAIN.with_borrow(|b| f(b.as_ref().ok_or("the network is not loaded")?))
+}
+
+/// Reads the network's file, written at `p` (from `room(len)`, given back here): 1 if it could be used.
+///
+/// # Safety
+/// `p` is `room(len)`'s, and used once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn brain(p: *mut u8, len: usize) -> i32 {
+    // SAFETY: the caller's promise.
+    let file = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) };
+    match Brain::load(&file) {
+        Ok(b) => { BRAIN.set(Some(b)); 1 }
+        Err(_) => 0,
+    }
 }
 
 /// Memory for a call's text.

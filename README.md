@@ -457,10 +457,15 @@ board by hand starts again from what the board shows.
 **On your phone:** add `--home` and open the printed link on a phone on the same Wi-Fi. The link
 has a secret code, kept in `board.code`; delete that file and restart for a new one.
 
-**As a web page, with the heuristic:** `web/board/` is the same board without Python: the engine
-(`web/engine/`, built by `web/build.sh`) runs in the page, the heuristic gives the moves, and the
-win chance comes from playing the position out a thousand times. Serve the folder with
-`python -m http.server`, or publish it as it is.
+**As a web page:** `web/board/` is the same board without Python. The engine and the network
+(`web/engine/` and `rust/vgcbot_net.rs`, built by `web/build.sh`) run in the page as WebAssembly, on
+a phone too. "Ask the network" shows its first idea at once, then searches as the secure search does
+(`net.js`): our likeliest moves against every legal reply, spread over a few web workers, with a
+progress bar. With nobody on the field it searches the leads. The simple heuristic is there as a
+second opinion. Write the network's file (17 MB, not in the repository) with
+`python scripts/export_web_net.py <checkpoint> web/board/net.b64.txt`, then serve the folder with any
+web server. Its weights are rounded to 8 bits, which moves win chances by about 0.1 to 0.2 points;
+`tests/test_web_net.py` holds the page's network against PyTorch's.
 
 `vgcbot/board.py` plays a short quiet history that ends in the position, because the
 network reads the log of a battle. On positions from real games the board shows the network
