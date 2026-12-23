@@ -111,5 +111,19 @@ def test_with_every_option_lost_it_looks_further(monkeypatch):
     assert wider
 
 
+def test_only_the_networks_own_choice_may_hit_the_partner():
+    move = lambda m, t: 7 + 5 * m + t + 2  # noqa: E731
+    from vgcbot.vocab import default_vocab
+
+    v = default_vocab()
+    obs = {"own_active_idx": np.array([0, 1]),
+           "moves": np.array([[v.move_id(x) for x in ("liquidation", "helpinghand", "pollenpuff", "protect")]] * 2)}
+    hit, help_, puff, foe = (move(0, -2), move(3, 0)), (move(1, -2), move(0, 1)), (move(2, -2), move(0, 1)), (move(0, 1), move(0, 2))
+    hit2 = (move(3, 0), move(0, -1))
+    cands, p = punish.spare_partner(obs, [foe, hit, help_, hit2, puff], [0.4, 0.3, 0.1, 0.1, 0.1], 3)
+    assert cands == [foe, help_, puff] and p.sum() == pytest.approx(1) and p[0] == pytest.approx(4 / 6)
+    assert punish.spare_partner(obs, [hit, foe], [0.6, 0.4], 6)[0] == [hit, foe]
+
+
 def test_off_by_default():
     assert counted.CountedLookahead([]).opts["punish"] is None

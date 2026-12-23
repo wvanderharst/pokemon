@@ -397,7 +397,12 @@ class Counted:
         if not nodes:
             return
         k, o = (self.k, self.o) if level == 1 else (self.k2, self.o2)
-        mine = expand(self.batcher, [n.obs for n in nodes], k)
+        spare = self.robust is not None and level == 1
+        mine = expand(self.batcher, [n.obs for n in nodes], 3 * k if spare else k)
+        if spare:
+            from .punish import spare_partner
+
+            mine = [(*spare_partner(n.obs, c, p, k), v) for n, (c, p, v) in zip(nodes, mine)]
         for n in nodes:
             if n.raw is None:
                 n.opp_obs = encode_battle(n.m.feeders[1 - n.side].battle)

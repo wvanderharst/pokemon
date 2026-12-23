@@ -34,17 +34,28 @@ from .search import expand
 from .sim import engine_belief
 
 
+def hits_partner(obs: dict, a: int, slot: int) -> bool:
+    """The slot's action aims a damaging move at its own partner."""
+    if a < SWITCH_END:
+        return False
+    d = decode_action(a)
+    mon = int(obs["own_active_idx"][slot])
+    # the partner: slot 0's is -2, slot 1's -1
+    return d["target"] == -(2 - slot) and mon >= 0 and _damaging(int(obs["moves"][mon, d["move"]]))
+
+
+def spare_partner(obs: dict, cands: list, prior, k: int):
+    """The first k candidates without attacks on our own partner, but always the network's own
+    choice; and their priors. In a nearly won position every option scores the same, and the
+    search would play one now and then."""
+    keep = [i for i, c in enumerate(cands) if i == 0 or not any(hits_partner(obs, a, s) for s, a in enumerate(c))][:k]
+    p = np.asarray(prior)[keep]
+    return [cands[i] for i in keep], p / p.sum()
+
+
 def replies(obs: dict) -> list[tuple[int, int]]:
     """Every legal pair of actions, without attacks on one's own partner."""
-    def sane(a, slot):
-        if a < SWITCH_END:
-            return True
-        d = decode_action(a)
-        if d["target"] != -(2 - slot):  # the partner: slot 0's is -2, slot 1's -1
-            return True
-        mon = int(obs["own_active_idx"][slot])
-        return mon < 0 or not _damaging(int(obs["moves"][mon, d["move"]]))
-
+    sane = lambda a, slot: not hits_partner(obs, a, slot)  # noqa: E731
     m1, m2 = obs["mask"]
     firsts = [int(a) for a in np.flatnonzero(m1) if sane(int(a), 0)] or [int(a) for a in np.flatnonzero(m1)]
     return [(a, int(b)) for a in firsts for b in np.flatnonzero(joint_mask_np(m2, a)) if sane(int(b), 1)]
@@ -55,7 +66,7 @@ def _damaging(move: int) -> bool:
     from . import damage as D
 
     name = B.move_name(move)
-    return bool(name) and D.move_entry(name).get("category") != "Status"
+    return bool(name) and name != "pollenpuff" and D.move_entry(name).get("category") != "Status"
 
 
 def _add(s, n, ours, theirs, **kw):
@@ -86,6 +97,7 @@ def widen(counted, n, more: int) -> None:
     from .counted import robust_scores
 
     cands, prior, _ = expand(counted.batcher, [n.obs], len(n.cands) + more)[0]
+    cands, prior = spare_partner(n.obs, cands, prior, len(cands))
     prior = dict(zip(cands, prior))
     new = [c for c in cands if c not in set(n.cands)]
     if not new:
