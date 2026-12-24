@@ -42,7 +42,7 @@ label { display:inline-flex; gap:5px; align-items:center }
 .find { position:relative } .find input { width:100% } .found { border:1px solid var(--line); border-radius:6px; margin:3px 0 6px; max-height:250px; overflow:auto; background:var(--panel) } .found div { padding:9px 10px; cursor:pointer; display:flex; justify-content:space-between; gap:10px; font-weight:400; color:var(--ink) } .found div:hover, .found [aria-selected=true] { background:var(--soft) } .found p { margin:8px 10px }
 .found small, .mon .found small { margin:0; color:var(--dim); text-align:right } .mon .wide { display:block; font-size:12px; color:var(--dim); margin-top:6px } .mon .wide select { width:100%; color:var(--ink) } .mon .wide input { color:var(--ink); margin-bottom:4px } .wide input, .wide select { font-size:15px }
 .top { display:flex; justify-content:space-between; gap:8px; align-items:center } .points { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:6px } .points label { flex-direction:column; align-items:stretch; gap:0; font-size:12px; color:var(--dim) } .mon .points input { width:100%; color:var(--ink) }
-.mons + .find { margin-top:10px } .paste { border:0; padding:0 } .paste summary { font-weight:400; color:var(--dim); margin-bottom:6px }
+.mons + .find { margin-top:10px }
 @media (max-width:1000px) { .mon .wide input, .mon .wide select, .points input { font-size:16px } }
 .more { margin-top:8px; border:0; padding:0 } .more summary { font-weight:400; color:var(--dim) } .more.set summary { color:var(--ink); font-weight:600 }
 .big { font-size:19px; font-weight:650; margin:2px 0 4px; line-height:1.3 }
@@ -87,21 +87,23 @@ const num = (v, min, max, set, label, cls = "") => { const i = $("input", { type
 function setTeam(s, t) { const S = B.sides[s], old = S.draft && S.team ? S.team.mons.map((m, i) => [m, S.mons[i]]) : []; delete S.draft; S.team = t;
   S.mons = t.mons.map(m => { const x = old.find(o => o[0].name == m.name); if (!x) return blankMon(); const M = x[1]; if (!m.mega) M.mega = false; if (x[0].item != m.item) M.item = true; if (x[0].moves.join() != m.moves.join()) Object.assign(M, { last:"", encore:["",2], disable:["",3] }); return M }); B.past = []; edited() }
 
-const unfolded = {};
+const unfolded = {}, pasting = [false, false];
 function drawSide(s) {
   const el = document.getElementById("s" + s), S = B.sides[s], who = s ? "Opponent" : "You"; el.replaceChildren();
   const head = $("div", { className:"head" }, $("h2", { textContent:who })); el.append(head);
   const err = $("p", { className:"err" });
   const fill = async (f) => { err.textContent = ""; try { setTeam(s, await f()) } catch (e) { err.textContent = e.message } };
   head.append($("button", { textContent:"Random tournament team", onclick:() => fill(() => Engine.sample()) }));
+  head.append($("button", { textContent:"Paste a team", onclick:() => { pasting[s] = !pasting[s]; drawSide(s); el.querySelector("textarea")?.focus() } }));
+  if (pasting[s]) {
+    const t = $("textarea", { placeholder:"Paste a team from Showdown (Import/Export), as text. Links can't be opened here." }), use = async () => { err.textContent = ""; try { const x = await Engine.team(t.value); pasting[s] = false; delete S.draft; setTeam(s, x) } catch (e) { err.textContent = e.message } }; t.setAttribute("aria-label", who + ": team as text");
+    el.append(t, $("div", { className:"row", style:"margin-bottom:10px" }, $("button", { className:"main", textContent:"Use this text", onclick:use }), $("button", { textContent:"Close", onclick:() => { pasting[s] = false; drawSide(s) } })), err); return }
   if (S.draft || !S.team) {
     const sets = S.draft || (S.draft = []), redraw = key => { save(); drawSide(s); const f = key && el.querySelector(`[data-key="${key}"]`), to = f && (f.matches("input, select") ? f : key == "add" ? null : f.querySelector("input")); if (to && !to.closest(".find")) to.focus() };
     const [grid, add] = Builder.draw(sets, who, redraw, !s), hint = Builder.wrong(sets), use = $("button", { className:"main", textContent:"Use this team", disabled:!!hint, onclick:() => fill(() => Engine.team(Builder.pack(sets))) });
-    el.append($("p", { className:"dim", textContent:sets.length ? "Each Pokémon starts with its most used tournament set. Tap anything to change it." : "Search the Pokémon one by one. Each starts with its most used tournament set, which you can change." }), ...(sets.length ? [grid] : []), add);
+    el.append($("p", { className:"dim", textContent:sets.length ? "Each Pokémon starts with its most used tournament set. Tap anything to change it." : "Search the Pokémon one by one, or paste a team from Showdown. Each starts with its most used tournament set, which you can change." }), ...(sets.length ? [grid] : []), add);
     if (sets.length || S.team) { const row = $("div", { className:"row", style:"margin-top:10px" }); if (sets.length) row.append(use); if (sets.length && sets.length < 6) row.append($("button", { textContent:"Fill the rest with popular Pokémon", onclick:() => { Builder.rest(sets); redraw() } })); if (S.team) row.append($("button", { textContent:"Cancel", onclick:() => { delete S.draft; redraw() } })); if (hint && sets.length) row.append($("span", { className:"dim", textContent:hint })); el.append(row) }
-    if (sets.length || S.team) { el.append(err); return }
-    const t = $("textarea", { placeholder:"Paste a team from Showdown (Import/Export), as text (links can't be opened here)" }); t.setAttribute("aria-label", who + ": team");
-    el.append($("details", { className:"paste" }, $("summary", { textContent:"Or paste a team as text" }), t, $("div", { className:"row" }, $("button", { textContent:"Use this text", onclick:() => fill(() => Engine.team(t.value)) }))), err); return }
+    el.append(err); return }
   head.append($("button", { textContent:"Edit team", onclick:() => { S.draft = Builder.unpack(S.team.packed); save(); drawSide(s) } }));
   head.append($("button", { textContent:"New team", onclick:() => { S.team = null; S.mons = []; B.past = []; edited() } }));
   if (S.team.note && !s) el.append($("p", { className:"dim", textContent:S.team.note }));
