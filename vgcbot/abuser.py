@@ -34,11 +34,14 @@ class Abuser:
     fast = True
 
     def __init__(self, agent: Agent, learner: Agent, *, options: int = 4, replies: int = 14, min_prob: float = 0.05,
-                 seed: int = 0, threads: int = 1):
+                 seed: int = 0, threads: int = 1, known: dict | None = None):
+        """known: (id of the match, side) -> the mix a search has the learner play this turn (vgcbot.mixed),
+        which it then answers instead of the network's."""
         if not available():
             raise RuntimeError("the abuser needs pikapro with the search in Rust (scripts/build_pikapro.sh)")
         self.agent, self.learner = agent, learner
         self.k, self.n, self.min_prob, self.threads = options, replies, min_prob, threads
+        self.known = {} if known is None else known
         self.rng = random.Random(seed ^ 0xAB05E)
         self.me = quiet(agent)
         self._todo: list = []
@@ -59,7 +62,9 @@ class Abuser:
         nets = expand(batcher, [fastobs.strip(o) for pair in both for o in pair], 64, absolute=True)
         jobs = []
         for (m, s), (mine, theirs), own, bot in zip(todo, both, nets[::2], nets[1::2]):
-            habit = [(c, p) for c, p in zip(bot[0], bot[1]) if p >= self.min_prob][: self.k] or [(bot[0][0], 1.0)]
+            told = self.known.get((id(m), 1 - s))
+            pairs = sorted(told, key=lambda x: -x[1]) if told else zip(bot[0], bot[1])
+            habit = [(c, p) for c, p in pairs if p >= self.min_prob][: self.k] or [(bot[0][0], 1.0)]
             likely, _ = spare_partner(mine, own[0], own[1], self.n // 2)
             rest = [c for c in replies(mine) if c not in set(likely)]
             opts = likely + self.rng.sample(rest, min(self.n - len(likely), len(rest)))
