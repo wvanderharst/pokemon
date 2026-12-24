@@ -49,12 +49,14 @@ label { display:inline-flex; gap:5px; align-items:center }
 .move { margin:9px 0 } .move div:first-child { display:flex; justify-content:space-between; gap:10px } .move span { font-variant-numeric:tabular-nums; white-space:nowrap }
 .bar { height:6px; background:var(--soft); border-radius:3px; margin-top:3px } .bar i { display:block; height:100%; background:var(--bar); border-radius:3px }
 .them-bar i { background:var(--them) } .dim { color:var(--dim) } .err { color:var(--them); font-weight:600 }
-input[type=file] { max-width:100% } [hidden] { display:none !important }
+input[type=file] { max-width:100% } #turns { grid-column:1/-1; position:sticky; top:0; z-index:5; display:flex; gap:6px; overflow-x:auto; background:var(--bg); padding:8px 0; margin:-8px 0 } #turns button { flex:none; min-width:44px; min-height:40px } #turns [aria-current=true] { background:var(--us); color:var(--panel); border-color:var(--us); font-weight:600 } #turns:not([hidden]) ~ #side { top:60px; max-height:calc(100vh - 72px) }
+[hidden] { display:none !important }
 </style>
 </head>
 <body>
 <header><h1>VGC analysis board</h1><p>The trained bot runs in this page, on your own device. For study, not for use during a game against someone.</p></header>
 <main>
+<nav id="turns" aria-label="Turns of the battle" hidden></nav>
 <div>
   <section id="tape"></section>
   <section class="them" id="s1"></section>
@@ -76,11 +78,12 @@ const blankMon = () => ({ place:"home", hp:100, status:"", boosts:{}, item:true,
 const blank = () => ({ turn:1, weather:["",5], terrain:["",5], trickroom:0, sides:[0,1].map(() => ({ team:null, mons:[], conditions:{} })) });
 let B; try { B = JSON.parse(localStorage.board) || blank() } catch { B = blank() }
 // played-out battles live only as long as the page: after a reload they are built again from the board
-B.pos = B.opts = null; B.past = (B.past || []).map(p => ({ ...p, board:JSON.stringify({ ...JSON.parse(p.board), pos:null, opts:null }) }));
+B.pos = B.opts = null; const cold = l => (l || []).map(p => ({ ...p, board:JSON.stringify({ ...JSON.parse(p.board), pos:null, opts:null }) })); B.past = cold(B.past);
+if (B.tape) for (const k of Object.values(B.tape.kept ||= {})) { k.past = cold(k.past); k.board = cold([k])[0].board }
 const $ = (t, p = {}, ...kids) => { const e = Object.assign(document.createElement(t), p); e.append(...kids); return e };
 const save = () => { try { localStorage.board = JSON.stringify(B) } catch {} };
 // Any change by hand leaves the played-out battle: the board is built again from what it shows.
-const edited = () => { stopped(); B.pos = null; B.opts = null; save(); draw() };
+const edited = () => { stopped(); if (B.tape) B.tape.changed = true; B.pos = null; B.opts = null; save(); draw() };
 const opt = (list, v, set, extra = {}) => { const s = $("select", extra); for (const [k, t] of list) s.append($("option", { value:k, textContent:t })); s.value = v; s.onchange = () => { set(s.value); edited() }; return s };
 const tick = (text, v, set) => { const c = $("input", { type:"checkbox", checked:v }); c.onchange = () => { set(c.checked); edited() }; return $("label", {}, c, text) };
 const num = (v, min, max, set, label, cls = "") => { const i = $("input", { type:"number", value:v, min, max, className:cls }); i.setAttribute("aria-label", label);
@@ -188,31 +191,47 @@ function shownTurn(at) {
     else { const guess = !has || T.own == S.team.packed; if (sets[0].seen) sets = Builder.suppose(sets); N.team = Engine.team(Builder.pack(sets)); if (!s) T.own = guess ? N.team.packed : "" }
     const later = i => d.turns.some(t => t.sides[j].mons[i] && t.sides[j].mons[i].seen), full = Builder.unpack(N.team.packed);
     N.mons = N.team.mons.map((m, x) => { const i = names.indexOf(m.name), v = i >= 0 && st.mons[i], M = blankMon(); if (!v) return M; const move = n => { const k = full[x].moves.indexOf(n); return k < 0 ? "" : k };
-      const spot = st.active.indexOf(i); if (!v.seen) { if (!s && later(i)) M.place = "bench"; return M }
+      const spot = st.active.indexOf(i); if (!v.seen) { if (!s && q.turn && later(i)) M.place = "bench"; return M }
       Object.assign(M, { place:spot == 0 ? "a" : spot == 1 ? "b" : "bench", hp:v.hp, status:v.status, boosts:spot < 0 ? {} : { ...v.boosts }, item:v.has, mega:v.mega, seen:true });
       if (spot >= 0) { M.fresh = v.fresh && !v.mega; if (!M.fresh && q.turn > 1) M.last = v.last ? move(v.last) : ""; if (v.encore && move(v.encore[0]) !== "") M.encore = [move(v.encore[0]), v.encore[1]]; if (v.disable && move(v.disable[0]) !== "") M.disable = [move(v.disable[0]), v.disable[1]]; M.perish = v.perish;
         if (v.other.length) notes.push(`This board can't show ${s ? "their" : "your"} ${m.name}'s ${v.other.join(" and ")}.`) }
       if (v.about && v.hp) (T.abouts ||= []).push(m.name); return M });
-    if (!s && N.mons.filter(m => m.place != "home").length < 4) notes.push("Not all four Pokémon you brought came in. Set the missing ones to \"On the bench\" yourself.");
+    if (!s && q.turn && N.mons.filter(m => m.place != "home").length < 4) notes.push("Not all four Pokémon you brought came in. Set the missing ones to \"On the bench\" yourself.");
     return N });
   if (T.abouts) notes.push(`About right, not exact: the HP of ${[...new Set(T.abouts)].join(", ")}. The chat gives no numbers for healing, burn and the like.`); delete T.abouts;
-  if (T.own) notes.push("Your own stat points are a guess. Put your real team in under \"You\" (Paste a team) for exact damage."); if (T.short) notes.push("The text had no team preview, so the Pokémon that never came in are a guess.");
-  B.turn = q.turn; B.weather = [...q.weather]; B.terrain = [...q.terrain]; B.trickroom = q.trickroom; B.past = []; T.notes = notes; edited(); document.getElementById("res").replaceChildren() }
+  if (d.halfway) notes.push("This chat begins halfway, so HP, status and stat stages from before it are missing."); if (T.own) notes.push("Your own stat points are a guess. Put your real team in under \"You\" (Paste a team) for exact damage."); if (T.short) notes.push("The text had no team preview, so the Pokémon that never came in are a guess.");
+  if (!q.turn) { const lead = k => { const t = d.turns[1].sides[k ^ T.me], n = x => d.teams[k ^ T.me][x].name, on = t.active.filter(x => x !== null).map(n), l = d.teams[k ^ T.me].map((m, i) => i).filter(i => d.turns.some(t => t.sides[k ^ T.me].mons[i] && t.sides[k ^ T.me].mons[i].seen)).map(n).filter(x => !on.includes(x)); return on.join(" + ") + (l.length ? ", and later " + l.join(", ") : "") };
+    notes.unshift("Team selection: ask the network which four to bring and who leads.", `In the battle you led ${lead(0)}. The opponent led ${lead(1)}.`) }
+  B.turn = q.turn || 1; B.weather = [...q.weather]; B.terrain = [...q.terrain]; B.trickroom = q.trickroom; B.past = []; T.notes = notes; edited(); T.changed = false; save(); drawTape(); document.getElementById("res").replaceChildren() }
+// From turn to turn: each keeps what was changed or played out there, and the advice, as long as your team is the same.
+let advice = {}; const mine = () => Builder.unpack(B.sides[0].team.packed).map(m => JSON.stringify(m)).sort().join(), changed = () => B.tape.changed || (B.past || []).length > 0;
+function jump(n) {
+  const T = B.tape, res = document.getElementById("res"); if (n == T.at || !T.d.turns[n]) return; stopped(); delete T.kept[T.at];
+  if (B.sides[0].team) { advice[T.at] = { team:mine(), choosing:!!B.opts, nodes:[...res.childNodes] }; if (changed()) T.kept[T.at] = { team:mine(), board:snap(), past:B.past } } shownTurn(n);
+  const k = T.kept[n], a = advice[n]; if (k && k.team == mine()) { B = { ...JSON.parse(k.board), past:k.past, tape:T }; T.changed = true; save(); draw() } else { delete T.kept[n]; if (a && a.choosing) playable(false).catch(() => {}) } if (a && a.team == mine()) res.replaceChildren(...a.nodes) }
+function drawTurns() {
+  const el = document.getElementById("turns"), T = B.tape, x = el.scrollLeft; el.hidden = !T; el.replaceChildren(); if (!T) return;
+  T.d.turns.forEach((t, i) => { const now = i == T.at, own = now ? changed() : !!T.kept[i], b = $("button", { textContent:(t.turn ? (now ? "Turn " : "") + t.turn : "Teams") + (own ? " *" : ""), title:own ? "You changed this turn" : "", onclick:() => { try { jump(i) } catch (e) { document.querySelector("#tape .err").textContent = e.message } } }); b.setAttribute("aria-label", (t.turn ? "Turn " + t.turn : "Team selection") + (own ? ", changed by you" : "")); b.setAttribute("aria-current", now); el.append(b) });
+  el.scrollLeft = x; const c = el.querySelector("[aria-current=true]"), l = c.offsetLeft - el.offsetLeft; if (l < el.scrollLeft + 40 || l + c.offsetWidth > el.scrollLeft + el.clientWidth - 40) el.scrollLeft = l - el.clientWidth / 2 }
+document.addEventListener("keydown", e => { if (B.tape && (e.key == "ArrowLeft" || e.key == "ArrowRight") && !e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest("input, select, textarea")) try { jump(B.tape.at + (e.key == "ArrowLeft" ? -1 : 1)) } catch {} });
 function loadBattle(text) {
-  const d = Chat.read(text), fits = j => B.sides[0].team && d.teams[j].length > 3 && d.teams[j].every(m => B.sides[0].team.mons.some(x => x.name == m.name)), old = JSON.stringify(B);
-  B.tape = { d, me:d.exact && !fits(0) && fits(1) ? 1 : 0, at:0 }; for (const S of B.sides) delete S.draft;
-  try { shownTurn(0) } catch (e) { B = JSON.parse(old); B.pos = B.opts = null; throw e } }
+  const d = Chat.read(text);
+  // before turn 1: the two teams, nobody chosen yet
+  const none = { ...d.turns[0], turn:0, weather:["",5], terrain:["",5], trickroom:0, played:[], sides:d.teams.map(t => ({ active:[null,null], conditions:{}, mons:t.map(() => ({ seen:false })) })) }; if (!d.halfway) d.turns.unshift(none);
+  const fits = j => B.sides[0].team && d.teams[j].length > 3 && d.teams[j].every(m => B.sides[0].team.mons.some(x => x.name == m.name)), old = JSON.stringify(B);
+  B.tape = { d, me:d.exact && !fits(0) && fits(1) ? 1 : 0, at:0, kept:{} }; for (const S of B.sides) delete S.draft;
+  try { shownTurn(0); advice = {} } catch (e) { B = JSON.parse(old); B.pos = B.opts = null; throw e } }
 function drawTape() {
-  const el = document.getElementById("tape"), T = B.tape, err = $("p", { className:"err" }), go = f => () => { err.textContent = ""; try { f() } catch (e) { err.textContent = e.message } }; el.replaceChildren();
+  const el = document.getElementById("tape"), T = B.tape, err = $("p", { className:"err" }), go = f => () => { err.textContent = ""; try { f() } catch (e) { err.textContent = e.message } }; el.replaceChildren(); drawTurns();
   const head = $("div", { className:"head" }, $("h2", { textContent:"Showdown battle" }), $("button", { textContent:loading ? "Close" : T ? "Load another" : "Load a battle", onclick:() => { loading = !loading; drawTape(); el.querySelector("textarea")?.focus() } })); el.append(head);
   if (loading) { const t = $("textarea", { placeholder:"Paste the whole chat of the battle, or the log of a replay" }), f = $("input", { type:"file", accept:".html,.txt,.log,text/*" }), use = x => { loadBattle(x); loading = false; drawTape() }; t.setAttribute("aria-label", "The battle as text"); f.setAttribute("aria-label", "A downloaded replay");
     f.onchange = async () => { const x = f.files[0]; if (!x) return; const text = await x.text(); go(() => use(text))() };
     el.append($("p", { className:"dim", textContent:"Copy all the text of the battle's chat, from the teams to the end. Exact is better: download the replay and choose the file here, or put .log behind a replay's address and copy that page." }), t, $("div", { className:"row" }, $("button", { className:"main", textContent:"Use this battle", onclick:go(() => use(t.value)) }), $("label", { style:"flex-direction:column; align-items:stretch; width:100%; margin-top:6px" }, "Or a downloaded replay:", f)), err); return }
   if (!T) return;
-  const q = T.d.turns[T.at], to = n => go(() => shownTurn(n)), pick = $("select"); pick.setAttribute("aria-label", "Turn of the battle"); T.d.turns.forEach((t, i) => pick.append($("option", { value:i, textContent:`Turn ${t.turn} of ${T.d.turns.length}` }))); pick.value = T.at; pick.onchange = () => to(+pick.value)();
-  const row = $("div", { className:"row" }, $("button", { textContent:"Previous", disabled:!T.at, onclick:to(T.at - 1) }), pick, $("button", { textContent:"Next", disabled:T.at == T.d.turns.length - 1, onclick:to(T.at + 1) }));
-  if (T.d.exact) { const me = $("select"); T.d.players.forEach((p, i) => me.append($("option", { value:i, textContent:p || "Player " + (i + 1) }))); me.value = T.me; me.onchange = go(() => { T.me = +me.value; delete T.own; delete T.short; B.sides = blank().sides; shownTurn(T.at) }); row.append($("label", {}, "You were", me)) }
-  el.append(row, $("details", { open:!!T.open, ontoggle:e => T.open = e.target.open }, $("summary", { textContent:"What was played this turn" }), $("ol", {}, ...q.played.map(([s, x]) => $("li", { textContent:((s ^ T.me) ? "Opponent: " : "You: ") + x })))), ...(T.notes || []).map(x => $("p", { className:"dim", textContent:x })), err) }
+  const q = T.d.turns[T.at];
+  const row = $("div", { className:"row" }, $("b", { textContent:q.turn ? `Turn ${q.turn} of ${T.d.turns.at(-1).turn}` : "Team selection" }), ...(changed() ? [$("button", { textContent:"Back to how it was played", onclick:go(() => { delete T.kept[T.at]; delete advice[T.at]; shownTurn(T.at) }) })] : []));
+  if (T.d.exact) { const me = $("select"); T.d.players.forEach((p, i) => me.append($("option", { value:i, textContent:p || "Player " + (i + 1) }))); me.value = T.me; me.onchange = go(() => { T.me = +me.value; delete T.own; delete T.short; T.kept = {}; advice = {}; B.sides = blank().sides; shownTurn(T.at) }); row.append($("label", {}, "You were", me)) }
+  el.append(row, $("details", { hidden:!q.turn, open:!!T.open, ontoggle:e => T.open = e.target.open }, $("summary", { textContent:"What was played this turn" }), $("ol", {}, ...q.played.map(([s, x]) => $("li", { textContent:((s ^ T.me) ? "Opponent: " : "You: ") + x })))), ...(T.notes || []).map(x => $("p", { className:"dim", textContent:x })), err) }
 
 // ---- playing it out
 function take(d) {  // a position from the program: the board shows it

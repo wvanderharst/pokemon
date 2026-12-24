@@ -9,7 +9,8 @@ const Chat = (() => {
   const LONG = { sun:"Heat Rock", rain:"Damp Rock", sand:"Smooth Rock", snow:"Icy Rock", terrain:"Terrain Extender", reflect:"Light Clay", lightscreen:"Light Clay", auroraveil:"Light Clay" };
   const id = x => String(x || "").toLowerCase().replace(/[^a-z0-9]/g, ""), bare = x => String(x || "").replace(/^(move|item|ability): /, "");
   // the board's name of a species: "Charizard-Mega-Y" is Charizard, "Urshifu-*" Urshifu
-  function species(n) { n = n.trim().replace(/-\*$/, "").replace(/^Mega (.+?)( [XYZ])?$/, "$1").replace(/-Mega(-[XYZ])?$/, ""); let x = n; while (!Builder.get(x) && x.includes("-")) x = x.slice(0, x.lastIndexOf("-")); if (Builder.get(x)) return x; const form = Builder.dex.mons.find(m => m.n.startsWith(x + "-")); return form ? form.n : n }
+  let names; const known = n => { names ||= new Map(Builder.dex.mons.map(m => [id(m.n), m.n])); return names.get(id(n)) };  // also Sirfetch’d with another apostrophe
+  function species(n) { n = n.trim().replace(/-\*$/, "").replace(/^Mega (.+?)( [XYZ])?$/, "$1").replace(/-Mega(-[XYZ])?$/, ""); let x = n; while (!known(x) && x.includes("-")) x = x.slice(0, x.lastIndexOf("-")); if (known(x)) return known(x); const form = Builder.dex.mons.find(m => m.n.startsWith(x + "-")); return form ? form.n : n }
   const same = (a, b) => a == b || a.split("-")[0] == b.split("-")[0];
 
   function game() {
@@ -44,14 +45,17 @@ const Chat = (() => {
       encore(m, move) { m.encore = { move:move || m.last, from:G.turn, n:m.moved == G.turn ? 4 : 3 } }, disable(m, move, own) { m.disable = { move, from:G.turn, n:m.moved == G.turn && !own ? 5 : 4 } },
       swap(s) { G.sides[s].active.reverse() },
       next(n) { const last = G.turns.at(-1); if (last) last.played = G.played; G.played = []; G.turn = n; G.late = false;
-        const left = x => x ? Math.max(1, x.n - (n - x.from)) : 0;
-        G.turns.push({ turn:n, played:[], sides:G.sides.map(S => ({ active:S.active.map(m => m && m.hp > 0 ? S.team.indexOf(m) : null), mons:S.team.map(m => ({ hp:m.hp, about:m.about, status:m.status, boosts:Object.fromEntries(Object.entries(m.boosts).filter(e => e[1])), has:m.has, item:m.item, mega:m.mega, seen:m.seen, fresh:n > 1 && m.came == n - 1, last:m.last, encore:m.encore && m.encore.move ? [m.encore.move, Math.min(3, left(m.encore))] : null, disable:m.disable ? [m.disable.move, Math.min(4, left(m.disable))] : null, perish:m.perish, other:[...m.other] })) })) }) },
-      done(exact) { const last = G.turns.at(-1); if (last) last.played = G.played; if (!G.turns.length) throw Error("There is no turn in this text. Copy the whole battle, from the teams or the first turn on.");
+        G.turns.push({ turn:n, played:[], sides:[] }); g.recast(G.turns.at(-1)) },
+      recast(T) { const n = T.turn, left = x => x ? Math.max(1, x.n - (n - x.from)) : 0;
+        T.sides = G.sides.map(S => ({ active:S.active.map(m => m && m.hp > 0 ? S.team.indexOf(m) : null), mons:S.team.map(m => ({ hp:m.hp, about:m.about, status:m.status, boosts:Object.fromEntries(Object.entries(m.boosts).filter(e => e[1])), has:m.has, item:m.item, mega:m.mega, seen:m.seen, fresh:n > 1 && m.came == n - 1, last:m.last, encore:m.encore && m.encore.move ? [m.encore.move, Math.min(3, left(m.encore))] : null, disable:m.disable ? [m.disable.move, Math.min(4, left(m.disable))] : null, perish:m.perish, other:[...m.other] })) })) },
+      done(exact) { const last = G.turns.at(-1); if (last) last.played = G.played; if (!G.over) throw Error("This battle isn't over yet: I look for the line that says who won. The board is for studying afterwards, so copy the chat again when the battle has ended.");
+        if (!G.turns.length) throw Error("I can't find a turn in this text (I look for lines like \"Turn 1\"). Copy the battle's chat, from the teams to the end.");
+        if (G.sides.some(S => !S.team.some(m => m.seen))) throw Error(`I see ${G.turns.length} turns, but not who was on the field. Copy from the start of the battle, where the Pokémon are sent out ("Go! ...").`);
         // an effect that went on for longer than usual, or whose setter has the item for it, lasts 8 turns
         for (const x of G.spans) { const lasted = (x.end ?? G.turn) - x.from + (x.end ? x.natural ? 1 : 0 : 0); x.n = x.known || lasted > x.std ? x.long : x.std }
         for (const T of G.turns) { T.weather = ["", 5]; T.terrain = ["", 5]; T.trickroom = 0; T.sides.forEach(S => S.conditions = {});
           for (const x of G.spans) if (x.began < T.turn && !(x.closed < T.turn)) { const n = Math.max(1, x.n - (T.turn - x.from)); if (x.key == "weather" || x.key == "terrain") T[x.key] = [x.kind, n]; else if (x.key == "trickroom") T.trickroom = n; else T.sides[+x.key.at(-1)].conditions[x.kind] = n } }
-        return { exact, players:G.sides.map(S => S.player), teams:G.sides.map(S => S.team.map(m => ({ name:m.name, item:m.first, ability:m.ability, moves:m.moves }))), sheets:G.sides.map(S => S.sheet), turns:G.turns } } };
+        return { exact, over:G.over, players:G.sides.map(S => S.player), teams:G.sides.map(S => S.team.map(m => ({ name:m.name, item:m.first, ability:m.ability, moves:m.moves }))), sheets:G.sides.map(S => S.sheet), turns:G.turns } } };
     return g }
 
   // ---- a replay's log
@@ -97,22 +101,28 @@ const Chat = (() => {
   const THIRD = new Set(["flareblitz","bravebird","woodhammer","wavecrash","doubleedge","volttackle"]), HALF = new Set(["headsmash","lightofruin"]);
   const bulk = m => { const b = Builder.get(m.name); return (b ? b.h : 85) + 90 };
   function chat(text) {
-    const g = game(), { G } = g, lines = text.replace(/\r/g, "").replace(/\u00a0/g, " ").split("\n").map(x => x.replace(/\*\*/g, "").replace(/\|\|[^|]*\|\|([\d.]+%)\|\|/g, "$1").trim()).filter(Boolean);
+    text = text.replace(/[\u00a0\u202f]/g, " ").replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/[\u2018\u2019\u02bc]/g, "'").replace(/\s*\n\s*\/ +| +\/\s*\n\s*/g, " / ");
+    // copied without its line breaks: a line ends with ! . ) or ], and turns and teams have lines of their own
+    if (!/^\s*(\[[\d:]+\] *)?(== *)?Turn \d+/mi.test(text) || text.split("\n").some(l => l.length > 600)) text = text.replace(/((?:== *)?\bTurn \d+(?: *==)?)(?!\d|\))/g, "\n$1\n").replace(/(Battle started between)/g, "\n$1").replace(/'s team: *((?:[^\/\n]+ \/ ){5})([^\n]+)/g, (all, five, rest) => { let n = Math.min(rest.length, 30); while (n > 2 && !known(rest.slice(0, n).trim())) n--; return n > 2 ? `'s team:\n${five}${rest.slice(0, n)}\n${rest.slice(n)}` : all })
+      .replace(/'s team: *((?:[^\/\n]+ \/ ){5})([^\n]+)/g, (all, five, rest) => { let n = Math.min(rest.length, 30); while (n > 2 && !known(rest.slice(0, n).trim())) n--; return n > 2 ? `'s team:\n${five}${rest.slice(0, n)}\n${rest.slice(n)}` : all }).replace(/(?<!\bSp|\bMr|\bJr)([!.)\]]) *(?=[[(A-Z\u2606])/g, "$1\n");
+    const g = game(), { G } = g, lines = text.split("\n").map(x => x.replace(/^\s*\[\d\d?:\d\d(:\d\d)?\] */, "")).map(x => x.replace(/\*\*/g, "").replace(/\|\|[^|]*\|\|([\d.]+%)\|\|/g, "$1").trim()).filter(Boolean);
     const theirs = (lines.map(l => /^(.+) sent out .+!$/.exec(l)).find(Boolean) || [])[1] || "", teams = [];
     lines.forEach((l, i) => { const m = /^(.+)'s team:\s*(.*)$/.exec(l), list = m && (m[2] || lines[i + 1] || ""); if (m && list.includes(" / ")) teams.push([m[1], list.replace(/^\[|\]$/g, "").split(" / ")]) });
     teams.forEach(([name, list], i) => { const s = theirs ? name.replace(/^☆/, "") == theirs.replace(/^☆/, "") ? 1 : 0 : i; if (G.sides[s].team.length) return; G.sides[s].player = name; list.forEach(n => g.add(s, n)) }); if (!G.sides[1].player) G.sides[1].player = theirs;
     // an open team sheet, if it was unfolded when the chat was copied
-    for (let i = 0; i < lines.length; i++) { const m = /^Open Team Sheet for (.+)$/.exec(lines[i]); if (!m) continue; const s = m[1].trim() == G.sides[1].player.trim() || m[1].trim() == theirs ? 1 : 0, sets = []; let j = i + 1;
-      for (; j < lines.length && !/^(Open Team Sheet for|Battle started|(== )?Turn 1\b|Go! )/.test(lines[j]); j++) { const l = lines[j], mv = /^- (.+?)\s*$/.exec(l), ab = /^Ability: (.+?)\s*$/.exec(l), last = sets.at(-1); if (mv && last) last.moves.push(mv[1]); else if (ab && last) last.ability = ab[1]; else { const h = /^(?:.*\()?([^()@]+?)\)?(?: \([MF]\))?(?: @ (.+?))?\s*$/.exec(l); if (h && Builder.get(species(h[1])) && (!last || last.moves.length)) sets.push({ name:species(h[1]), item:h[2] || "", ability:"", moves:[], nature:"Serious", sp:[0,0,0,0,0,0] }) } }
+    for (let i = 0; i < lines.length; i++) { const m = /^Open team sheet for (.+)$/i.exec(lines[i]); if (!m) continue; const s = m[1].trim() == G.sides[1].player.trim() || m[1].trim() == theirs ? 1 : 0, sets = []; let j = i + 1;
+      for (; j < lines.length && !/^(Open team sheet for|Battle started|(== )?Turn \d|Go! |\u2606)/i.test(lines[j]); j++) { const l = lines[j], mv = /^- (.+?)\s*$/.exec(l), ab = /^Ability: (.+?)\s*$/.exec(l), last = sets.at(-1); if (mv && last) last.moves.push(mv[1]); else if (ab && last) last.ability = ab[1]; else { const h = /^(?:.*\()?([^()@]+?)\)?(?: @ (.+?))?\s*$/.exec(l.replace(/ \([MF]\)/, "")); if (h && Builder.get(species(h[1])) && (!last || last.moves.length)) sets.push({ name:species(h[1]), item:h[2] || "", ability:"", moves:[], nature:"Serious", sp:[0,0,0,0,0,0] }) } }
       if (sets.length == 6 && sets.every(x => x.moves.length)) G.sides[s].sheet = Builder.pack(sets.map(x => ({ ...x, ability:x.ability || Builder.usual(x.name, []).ability }))); i = j - 1 }
     const P = "((?:[Tt]he opposing )?.+?)", T = "([Yy]our|[Tt]he opposing) (?:team|Pokémon|ally Pokémon)", rules = [], on = (re, f) => rules.push([RegExp("^" + re.replace(/\{P\}/g, P).replace(/\{T\}/g, T) + "$"), f]);
-    const who = x => { const s = /^the opposing /i.test(x) ? 1 : 0, nick = s ? x.slice(13) : x, m = G.sides[s].active.find(a => a && a.nick == nick) || g.find(s, nick); return m && { s, m } }, team = x => /your/i.test(x) ? 0 : 1;
-    let act = null, hit = 0, seen = null, ability = "";  // the move going on, what it took away, the last damaged, the last ability shown
+    const who = x => { const s = /^the opposing /i.test(x) ? 1 : 0, nick = s ? x.slice(13) : x, m = G.sides[s].active.find(a => a && a.nick == nick) || g.find(s, nick); if (m) return { s, m };
+      // a chat that begins halfway: whoever does something was there already
+      const k = G.sides[s].active.indexOf(null); if (k < 0 || G.turn == 0 && !G.sides[s].active.every(a => !a) || !known(nick)) return null; const n = g.enter(s, k, nick, nick, ""); n.came = -1; G.played.pop(); halfway = true; const T = G.turns.at(-1); if (T) g.recast(T); return { s, m:n } }, team = x => /your/i.test(x) ? 0 : 1;
+    let halfway = false, act = null, hit = 0, seen = null, ability = "";  // the move going on, what it took away, the last damaged, the last ability shown
     const mon = f => (a, ...rest) => { const w = who(a); return w ? (f(w.m, w.s, ...rest), true) : false }, lost = part => mon(m => g.lose(m, part, true));
     const came = s => (nick, name) => { const S = G.sides[s]; let k = S.active.findIndex(m => m && m.leaving); if (k < 0) k = S.active.findIndex(m => !m); if (k < 0) k = S.active.findIndex(m => m && m.hp <= 0); if (k < 0) return false; const old = S.active[k]; if (old) old.leaving = false; g.enter(s, k, nick, name || nick, ""); return true };
     const sent = s => full => { const m = /^(.+) \(([^()]+)\)$/.exec(full); return m && Builder.get(species(m[2])) ? came(s)(m[1], m[2]) : Builder.get(species(full)) ? came(s)(full, full) : false };
     const leave = m => { m.leaving = true; m.passing = id(m.last) == "batonpass" && m.moved == G.turn; const b = Builder.get(m.name); if ((m.ability || (b && b.a[0])) == "Regenerator" && !m.mega && m.hp > 0 && m.hp < 100) g.gain(m, 33.3) };
-    on("(?:== )?Turn (\\d+)(?: ==)?", n => { if (+n > G.turn) { g.next(+n); act = null } return true });
+    on("(?:== ?)?[Tt](?:urn|URN) (\\d+)(?: ?==)?", n => { if (+n > G.turn) { g.next(+n); act = null } return true });
     on("Go! (.+)!", sent(0)); on(".+ sent out (.+)!", sent(1)); on("(.+), come back!", mon(leave)); on("(.+) went back to .+!", mon(leave));
     on(".+? withdrew (.+)!", n => { const m = G.sides[1].active.find(a => a && a.nick == n); return m ? (leave(m), true) : false });
     on("(.+) was dragged out!", full => { const n = full.replace(/^the opposing /i, "").replace(/ \([^()]+\)$/, ""), s = act && act.s == 0 ? 1 : 0; const S = G.sides[s], k = S.active.indexOf(act && act.goal); if (S.active[k < 0 ? 0 : k]) S.active[k < 0 ? 0 : k].leaving = true; const f = / \(([^()]+)\)$/.exec(full); return came(s)(n, f ? f[1] : n) });
@@ -130,7 +140,7 @@ const Chat = (() => {
     on("{P} had its energy drained!", mon(m => { if (act) g.gain(act.m, 100 * hit * (/^(drainingkiss|oblivionwing)$/.test(id(act.v)) ? .75 : .5) / bulk(act.m)) }));
     on("{P} restored a little HP using its (.+)!", mon((m, s, i) => { g.holds(m, i, true); g.gain(m, HEAL[id(i)] || 6.25) }));
     on("{P} restored HP using its (.+)!", mon((m, s, i) => { if (Builder.dex.items.includes(i)) g.holds(m, i, false); g.gain(m, HEAL[id(i)] || 25) })); on("{P}'s HP was restored\\.", mon(m => g.gain(m, 6.25)));
-    on("{P} had its HP restored\\.", mon(m => { const v = id(act && act.v), sun = G.open.weather && G.open.weather.kind == "sun"; g.gain(m, HEAL[id(ability)] || HEAL[v] || (/^(moonlight|synthesis|morningsun)$/.test(v) && G.open.weather ? sun ? 66.7 : 25 : 50)); ability = "" })); on("{P} drank down all the matcha that .+ made!", mon(m => g.gain(m, 25))); on("(.+)'s wish came true!", () => true);
+    on("{P} had its HP restored\\.", mon(m => { const v = id(act && act.v), sun = G.open.weather && G.open.weather.kind == "sun"; g.gain(m, HEAL[id(ability)] || HEAL[v] || (/^(moonlight|synthesis|morningsun)$/.test(v) && G.open.weather ? sun ? 66.7 : 25 : 50)); ability = "" })); on("{P} drank down all the matcha that .+ made!", mon(m => g.gain(m, 25))); on("(.+)'s wish came true!", () => true); on("(?:.+ won the battle|Tie between .+)!", () => { G.over = true; return true });
     // status
     on("{P} was burned(?: by the (.+))?!", mon(m => m.status = "brn")); on("{P} was frozen solid!", mon(m => m.status = "frz")); on("{P} is paralyzed, so it may be unable to move!", mon(m => m.status = "par")); on("{P} was poisoned!", mon(m => m.status = "psn")); on("{P} was badly poisoned(?: by the (.+))?!", mon((m, s, i) => { m.status = "tox"; if (i) g.holds(m, i, true) })); on("{P} fell asleep!", mon(m => m.status = "slp"));
     on("{P} slept and became healthy!", mon(m => { m.status = "slp"; m.hp = 100; m.about = false })); on("{P}'s burn was healed!", mon(m => m.status = "")); on("{P} (?:thawed out|was cured of paralysis|was cured of its poisoning|woke up)!", mon(m => m.status = "")); on("{P}'s (.+) (?:healed its burn|defrosted it|cured its paralysis|cured its poison|woke it up|melted the ice)!", mon((m, s, i) => { m.status = ""; if (Builder.dex.items.includes(i)) g.holds(m, i, false) })); on("\\({P} is cured by its Natural Cure!\\)", mon(m => { m.status = ""; m.ability = "Natural Cure" })); on("A (?:bell chimed|soothing aroma wafted through the area)!", () => { if (act) G.sides[act.s].team.forEach(m => m.status = ""); return true });
@@ -155,7 +165,7 @@ const Chat = (() => {
     for (const [re, e] of [["{P} became confused(?: due to fatigue)?!", "confusion"], ["{P} fell for the taunt!", "Taunt"], ["{P} was seeded!", "Leech Seed"], ["{P} grew drowsy!", "Yawn"], ["{P} is being salt cured!", "Salt Cure"]]) on(re, mon(m => m.other.add(e))); on("{P} snapped out of its confusion!", mon(m => m.other.delete("confusion"))); on("{P} shook off the taunt!", mon(m => m.other.delete("Taunt"))); on("{P} was freed from Leech Seed!", mon(m => m.other.delete("Leech Seed")));
     on("{P} (?:flinched and couldn't move|is paralyzed! It can't move|must recharge|is immobilized by love)!", mon(m => m.moved = G.turn)); on("{P} is (?:fast asleep\\.|frozen solid!)", mon(m => m.moved = G.turn));
     for (const l of lines) { G.sides.forEach(S => {}); for (const [re, f] of rules) { const m = re.exec(l); if (m && f(...m.slice(1)) !== false) break } if (!/^\[/.test(l)) { if (!/^(The sunlight|It started|A sandstorm|An electric|Grass grew|Mist swirled|The battlefield)/.test(l)) G.by = null } }
-    return g.done(false) }
+    const d = g.done(false); d.halfway = halfway; return d }
 
   function read(text) {
     text = text.replace(/\r/g, ""); const html = /<script[^>]*class="battle-log-data"[^>]*>([\s\S]*?)<\/script>/.exec(text); if (html) text = html[1].replace(/\\\//g, "/");
