@@ -779,8 +779,9 @@ impl Brain {
     /// `side`'s win chance for each of its choices against each of the other side's, row by row; NaN: can't be
     /// played. count: with the knockout chances counted (vgcbot.punish.count); average: average damage and no
     /// luck (punish.scan); neither: the seed's dice (preview_search).
+    /// `rest`: a second opinion on an unfinished battle: the first side's win chance and how much it counts.
     #[allow(clippy::too_many_arguments)]
-    pub fn cells(&self, g: &Game, side: usize, ours: &[&str], theirs: &[&str], count: bool, average: bool, seed: u64) -> Result<Vec<f64>, String> {
+    pub fn cells(&self, g: &Game, side: usize, ours: &[&str], theirs: &[&str], count: bool, average: bool, seed: u64, rest: &dyn Fn(&Game) -> Option<(f64, f64)>) -> Result<Vec<f64>, String> {
         let k = self.know(g)?;
         let view = count.then(|| k.shown.observe(g, SIDES[side], &self.obs));
         let own = |x: &[&str]| x.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
@@ -814,7 +815,8 @@ impl Brain {
                         Some(r) => r.winner.map_or(0.5, |s| f64::from(u8::from(s.index() == side))),
                         None => {
                             let mut see = |s: usize| { let x = j.k.input(s, &self.obs); self.net.value(&self.net.encode(&x, true)) };
-                            (see(side) + 1.0 - see(1 - side)) / 2.0
+                            let v = (see(side) + 1.0 - see(1 - side)) / 2.0;
+                            rest(&j.k.game).map_or(v, |(p, w)| (1.0 - w) * v + w * if side == 0 { p } else { 1.0 - p })
                         }
                     };
                     won += *w * v;

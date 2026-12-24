@@ -27,7 +27,10 @@ const Net = (() => {
 
   // ---- small parts
   const sum = v => v.reduce((a, b) => a + b, 0), say = m => m.slots.map(x => x.label).filter(x => x != "Nothing").join(" + ") || "Nothing";
-  const good = list => { const ok = list.filter((m, i) => m.slots.length == 2 && (!i || !m.ownGoal)); return ok.length ? ok : list.filter(m => m.slots.length == 2) };
+  // without hitting its own partner (but for the network's first choice, unless the battle is all but decided), and
+  // without aiming at an empty place, which only repeats the move on the one that is there
+  const decided = win => win > .9 || win < .1;
+  const good = (list, win) => { const ok = list.filter((m, i) => m.slots.length == 2 && (!i && !decided(win) || !m.ownGoal) && !m.slots.some(x => x.label.includes(" on ?"))); return ok.length ? ok : list.filter(m => m.slots.length == 2) };
   function varied(list) {  // the likeliest, and enough in which either Pokémon does something else (vgcbot/punish.py)
     const keep = list.slice(0, OURS); for (const s of [0,1]) for (const m of list.slice(OURS)) { if (keep.filter(k => k.acts[s] != list[0].acts[s]).length >= OTHER) break; if (m.acts[s] != list[0].acts[s] && !keep.includes(m)) keep.push(m) } return keep }
   function solve(M, prior) {  // regret matching, the network's taste deciding between equals; M[ours][theirs]
@@ -36,22 +39,26 @@ const Net = (() => {
   // win chances for each of ours against each of theirs, in pieces over the helpers
   async function table(run, journal, ours, theirs, how, seed, tick) {
     const M = ours.map(() => Array(theirs.length).fill(null)), jobs = [];
-    ours.forEach((o, i) => { for (let j = 0; j < theirs.length; j += 5) { const part = theirs.slice(j, j + 5); jobs.push(ask(run, journal, "cells", 0, o, part.join(";"), how, how == "dice" ? seed + 1000 * i + j : seed).then(v => { v.forEach((x, k) => M[i][j + k] = x); tick(part.length) })) } });
+    ours.forEach((o, i) => { for (let j = 0; j < theirs.length; j += 5) { const part = theirs.slice(j, j + 5); jobs.push(ask(run, journal, "cells", 0, o, part.join(";"), how, how == "dice" ? seed + 1000 * i + j : seed, "late").then(v => { v.forEach((x, k) => M[i][j + k] = x); tick(part.length) })) } });
     await Promise.all(jobs); return M }
 
   // ---- what the page asks. The first look: both sides' likeliest moves
   async function look(pos) {
     const journal = Engine.journal(pos), kinds = Engine.kinds(pos), t = performance.now();
-    const sides = await Promise.all([0,1].map(s => kinds[s] == "wait" ? null : ask(0, journal, "think", s).then(d => ({ win:d.win, moves:good(d.moves).map(m => ({ ...m, slots:Engine.named(pos, s, m.slots) })) }))));
+    const sides = await Promise.all([0,1].map(s => kinds[s] == "wait" ? null : ask(0, journal, "think", s).then(d => ({ win:d.win, moves:good(d.moves, d.win).map(m => ({ ...m, slots:Engine.named(pos, s, m.slots) })) }))));
     const w = [sides[0] && sides[0].win, sides[1] && 1 - sides[1].win].filter(x => x !== null);
     return { pos, journal, kinds, sides, win:sum(w) / w.length, ms:performance.now() - t } }
 
   // The search: the opponent knows our mix and may do anything legal
   async function search(first, progress) {
-    const { journal, sides } = first, t = performance.now(), run = ++count, mine = varied(sides[0].moves), all = sides[1].moves, seed = 7;
+    const { journal, sides } = first, t = performance.now(), run = ++count, mine = varied(sides[0].moves), sure = decided(first.win), all = sides[1].moves, seed = 7;
     // their likeliest replies, and the likeliest one with every single action
     const near = all.slice(0, 10); for (const s of [0,1]) for (const a of new Set(all.map(m => m.acts[s]))) if (!near.some(m => m.acts[s] == a)) near.push(all.find(m => m.acts[s] == a));
-    const rest = all.filter(m => !near.includes(m)), prior = mine.map(m => m.chance); let tried = 0; const total = mine.length * near.length + 3 * rest.length + 1.5 * mine.length * COUNTED;
+    // nearly won or lost, the network finds all moves about equal: also look at the heuristic's attack, and let what
+    // does best against their likely replies decide between equals, not its taste
+    let plain; if (sure) { const h = Engine.simple(first.pos, 0), m = h && sides[0].moves.find(m => m.slots.every((x, k) => x.id == h[k].id)); if (m && !mine.includes(m)) mine.push(m); plain = mine.indexOf(m) }
+    const taste = () => { if (!sure) return mine.map(m => m.chance); const q = foes.map(m => m.chance + 1e-6), r = M.map(r => sum(r.map((v, j) => v * q[j])) / sum(q)), lo = Math.min(...r), d = Math.max(.01, Math.max(...r) - lo); return r.map((v, i) => .01 + (v - lo) / d + (i == plain ? .5 : 0)) };
+    const rest = all.filter(m => !near.includes(m)); let tried = 0; const total = mine.length * near.length + 3 * rest.length + 1.5 * mine.length * COUNTED;
     const tick = n => { tried += n; progress(Math.min(.99, tried / total)) }, text = v => v.map(m => m.text);
     let foes = near, M = await table(run, journal, text(mine), text(near), "scan", seed, tick);
     const tidy = () => { const ok = foes.map((_, j) => M.some(r => r[j] !== null)); foes = foes.filter((_, j) => ok[j]); M = M.map(r => r.filter((_, j) => ok[j]));
@@ -61,7 +68,7 @@ const Net = (() => {
     // then the replies that matter once more, with the chances of a knockout counted.
     const checked = new Map(), exact = new Set(), seen = (m, i) => checked.get(m)?.get(i);  // reply -> our option -> win chance
     for (let round = 0; round < 12; round++) {
-      const { x, y, cols } = solve(M, prior), value = Math.min(...cols), play = x.map((p, i) => [p, i]).filter(p => p[0] >= DROP).map(p => p[1]), w = sum(play.map(i => x[i]));
+      const { x, y, cols } = solve(M, taste()), value = Math.min(...cols), play = x.map((p, i) => [p, i]).filter(p => p[0] >= DROP).map(p => p[1]), w = sum(play.map(i => x[i]));
       await Promise.all(play.map(async i => { const left = rest.filter(m => !foes.includes(m) && seen(m, i) === undefined); if (!left.length) return;
         const [r] = await table(run, journal, [mine[i].text], text(left), "scan", seed, tick); left.forEach((m, j) => { if (!checked.has(m)) checked.set(m, new Map()); checked.get(m).set(i, r[j]) }) }));
       const hurts = rest.filter(m => !foes.includes(m) && play.every(i => seen(m, i) != null)).map(m => [sum(play.map(i => x[i] * seen(m, i))) / w, m]).filter(p => p[0] < value - .005).sort((a, b) => a[0] - b[0]).slice(0, 6).map(p => p[1]);
@@ -69,7 +76,7 @@ const Net = (() => {
       const want = cols.map((v, j) => [v, j]).filter(([v, j]) => !exact.has(foes[j]) && (y[j] > .05 || v <= value + 1e-9)).sort((a, b) => a[0] - b[0]).slice(0, Math.min(4, COUNTED - exact.size)).map(p => p[1]);
       if (!want.length) break;
       const C = await table(run, journal, text(mine), want.map(j => foes[j].text), "count", seed, tick); want.forEach((j, k) => { exact.add(foes[j]); C.forEach((r, i) => { if (r[k] !== null) M[i][j] = r[k] }) }) }
-    let { x, y, cols } = solve(M, prior); x = x.map(p => p >= DROP ? p : 0); const w = sum(x); if (w) x = x.map(p => p / w); else x[M.map(r => Math.min(...r)).reduce((b, v, i, a) => v > a[b] ? i : b, 0)] = 1;
+    let { x, y, cols } = solve(M, taste()); x = x.map(p => p >= DROP ? p : 0); const w = sum(x); if (w) x = x.map(p => p / w); else x[M.map(r => Math.min(...r)).reduce((b, v, i, a) => v > a[b] ? i : b, 0)] = 1;
     const moves = mine.map((m, i) => ({ ...m, play:x[i], win:sum(M[i].map((v, j) => v * y[j])) })).sort((a, b) => b.play - a.play || b.win - a.win);
     const answers = foes.map((m, j) => ({ ...m, play:y[j] })).filter(m => m.play > .01).sort((a, b) => b.play - a.play);
     return { moves, answers, win:Math.min(...M[0].map((_, j) => sum(x.map((p, i) => p * M[i][j])))), tried, replies:all.length, seconds:(performance.now() - t) / 1000 } }

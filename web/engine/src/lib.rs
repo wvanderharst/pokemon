@@ -225,13 +225,13 @@ fn playouts(g: &Game, games: u64, seed: u64, hidden: &[u8]) -> f64 {
         for (&o, &i) in out.iter().zip(&new) {
             b.swap_member(SideId::P2, o, &foe[i as usize], i);
         }
-        won += finish(g, b, &mut rng);
+        won += finish(g, b, &mut rng).0;
     }
     won / games.max(1) as f64
 }
 
-/// Plays `b` (of game `g`) to its end as the heuristic does: 1 if the first side wins, 0.5 for a tie.
-fn finish(g: &Game, mut b: Battle, rng: &mut BattleRng) -> f64 {
+/// Plays `b` (of game `g`) to its end as the heuristic does: 1 if the first side wins, 0.5 for a tie; and the last turn.
+fn finish(g: &Game, mut b: Battle, rng: &mut BattleRng) -> (f64, u32) {
         let mut w = Watch::new(g);
         for _ in 0..400 {
             if b.is_over() {
@@ -247,11 +247,31 @@ fn finish(g: &Game, mut b: Battle, rng: &mut BattleRng) -> f64 {
                 }
             }
         }
-        match b.result().and_then(|r| r.winner) {
+        let won = match b.result().and_then(|r| r.winner) {
             Some(SideId::P1) => 1.0,
             Some(_) => 0.0,
             None => 0.5,
-        }
+        };
+        (won, b.turn().into())
+}
+
+/// Late in a battle: how it ends when both sides go on as the heuristic does, and how much that counts against
+/// the network's estimate. The weights are measured (456 games of the network against itself): with two
+/// or more Pokémon against the last one the side ahead won 99%, where the network says 94%. A win counts a little
+/// less for every turn it takes, so that of two sure wins the quick one is taken.
+fn late(g: &Game, games: u64) -> Option<(f64, f64)> {
+    let left = SideId::BOTH.map(|s| g.battle.state().side(s).team.iter().filter(|m| m.hp > 0).count());
+    let (few, gap) = (left[0].min(left[1]), left[0].abs_diff(left[1]));
+    let weight = match (few, gap) { (1, 2..) => 0.9, (1, _) => 0.5, (2, _) => 0.25, _ => return None };
+    let (mut won, turn) = (0.0, u32::from(g.battle.turn()));
+    for k in 0..games {
+        let mut rng = BattleRng::new(Seed::fast((k + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let mut b = g.battle.fork(Seed::fast(rng.next_u32() as u64));
+        b.set_average(false); // and none of the search's arranged luck
+        let (p, end) = finish(g, b, &mut rng);
+        won += 0.5 + (p - 0.5) * (1.0 - 0.004 * f64::from(end.saturating_sub(turn).min(25)));
+    }
+    Some((won / games as f64, weight))
 }
 
 /// At team preview: for each of the first side's orders ("1, 2, 3, 4") and each of the second's, the games of
@@ -268,7 +288,7 @@ fn leads(g: &Game, ours: &[&str], theirs: &[&str], games: usize, seed: u64) -> R
                 let mut b = g.battle.fork(Seed::fast(((rng.next_u32() as u64) << 32) | rng.next_u32() as u64));
                 b.submit(SideId::P1, a).map_err(|e| e.to_string())?;
                 b.submit(SideId::P2, c).map_err(|e| e.to_string())?;
-                won += finish(g, b, &mut rng);
+                won += finish(g, b, &mut rng).0;
             }
             out.push(won);
         }
@@ -403,7 +423,7 @@ pub fn run(call: &str) -> Res {
             "cells" => with_brain(|n_| {
                 // side, our choices, theirs, how (scan, count, dice), seed
                 let list = |k: usize| at(k).split(';').filter(|x| !x.is_empty()).collect::<Vec<_>>();
-                let v = n_.cells(g, side(at(2))?.index(), &list(3), &list(4), at(5) == "count", at(5) == "scan", n(at(6))?)?;
+                let v = n_.cells(g, side(at(2))?.index(), &list(3), &list(4), at(5) == "count", at(5) == "scan", n(at(6))?, &|g| if at(7) == "late" { late(g, 24) } else { None })?;
                 Ok(format!("[{}]", v.iter().map(|x| if x.is_nan() { "null".into() } else { x.to_string() }).collect::<Vec<_>>().join(",")))
             }),
             "show" => {

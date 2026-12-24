@@ -130,6 +130,8 @@ const Engine = (() => {
   // a slot's actions as the page has them: an opponent's Pokémon that is only a guess is "brought"
   function named(pos, s, slots) { const team = s == 1 && hidden.get(pos).length ? info(pos).sides[1].team : null;
     return slots.map(x => { if (team && x.id.startsWith("switch")) { const id = team[+x.id.slice(7) - 1].id; if (hidden.get(pos).includes(id)) return { ...x, id:"bring " + id } } return x }) }
+  // the heuristic's own choice for one side: its two actions, or null if it could not say
+  function simple(pos, s) { try { return named(pos, s, json("heuristic", pos, s, 1)) } catch { return null } }
   // the heuristic's choice for both sides, and how often you win when both go on like that
   function advise({ pos }) {
     const st = info(pos), t = performance.now(), sides = [0,1].map(s => { if (st.over || st.sides[s].kind == "wait") return null;
@@ -199,4 +201,4 @@ const Engine = (() => {
   const kinds = pos => { const st = info(pos); return st.sides.map(x => st.over ? "wait" : x.kind) };
   // for the network (net.js)
   const more = { code:() => program, journal:g => journals.get(g).map(x => [...x]), kinds, named, solve, preview:d => +call("new", d.sides[0].team, d.sides[1].team, rnd()), drop:g => call("drop", g) };
-  return { load, team, options, play, advise, leads, ...more } })();
+  return { load, team, options, play, advise, simple, leads, ...more } })();

@@ -466,7 +466,9 @@ second opinion. Teams are built by searching Pokémon, items and moves (`build.j
 its most used tournament set), pasted as text, or drawn from the tournament teams. The builder's lists
 come from `node scripts/export_builder.js ../vgc_deps/pokemon-showdown web/board/dex.json`. Write the network's file (17 MB, not in the repository) with
 `python scripts/export_web_net.py <checkpoint> web/board/net.b64.txt`, then serve the folder with any
-web server. Its weights are rounded to 8 bits, which moves win chances by about 0.1 to 0.2 points;
+web server. The search looks one turn ahead; once a side has two or fewer Pokémon left it also
+plays each outcome on to the end, 24 times with the heuristic, because the network says 94% where the
+side ahead really wins 99%. Its weights are rounded to 8 bits, which moves win chances by about 0.1 to 0.2 points;
 `tests/test_web_net.py` holds the page's network against PyTorch's.
 
 `vgcbot/board.py` plays a short quiet history that ends in the position, because the
