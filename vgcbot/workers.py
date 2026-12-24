@@ -63,6 +63,9 @@ def _build(setup: WorkerSetup, state):
     return model
 
 
+PIECE = 128  # rows a worker sends at once
+
+
 class RemoteBatcher:
     """A worker's batcher whose forward passes for playing (act_batch, preview_batch,
     value_batch) run in the learner's process, on its device, batched with every other
@@ -83,6 +86,11 @@ class RemoteBatcher:
         return self.run_arrays(kind, collate(obs_list))
 
     def run_arrays(self, kind: str, batch: dict) -> list:
+        # In pieces: one message with everything the abuser asks about can be more than Windows
+        # takes through a pipe (error 1450), eight of them more than a small GPU holds.
+        n = len(next(iter(batch.values())))
+        if n > PIECE:
+            return [r for s in range(0, n, PIECE) for r in self.run_arrays(kind, {k: v[s : s + PIECE] for k, v in batch.items()})]
         batch = dict(batch)
         for k in HALF_KEYS:
             if k in batch:
@@ -417,7 +425,12 @@ class RolloutWorkers:
                 b = serve[key]
                 batch = {k: np.concatenate([x[k] for _, x in items]) for k in items[0][1]}
                 passes = b.stats.forward_passes
-                rows = b.run_arrays(kind, batch)
+                try:
+                    rows = b.run_arrays(kind, batch)
+                except torch.OutOfMemoryError:  # something else on the GPU: once more, in small passes
+                    torch.cuda.empty_cache()
+                    n = len(next(iter(batch.values())))
+                    rows = [r for s in range(0, n, 64) for r in b.run_arrays(kind, {k: v[s : s + 64] for k, v in batch.items()})]
                 self.served["passes"] += b.stats.forward_passes - passes
                 self.served["rows"] += len(rows)
                 at = 0
