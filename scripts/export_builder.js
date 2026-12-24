@@ -6,9 +6,11 @@ const { Dex, TeamValidator, Teams } = require(path.resolve(showdown, "dist/sim")
 const FORMAT = "gen9championsvgc2026regmd", dex = Dex.forFormat(FORMAT), v = TeamValidator.get(FORMAT);
 const used = {}, count = (o, k) => { if (k) o[k] = (o[k] || 0) + 1 };
 for (const l of fs.readFileSync(path.join(__dirname, "../data/teams_tournament.packed"), "utf8").split("\n").filter(Boolean)) for (const s of Teams.unpack(l) || []) {
-  const sp = dex.species.get(s.species || s.name), u = used[sp.name] ||= { n:0, items:{}, moves:{}, abilities:{}, spreads:{} }; u.n++;
+  const sp = dex.species.get(s.species || s.name), u = used[sp.name] ||= { n:0, items:{}, moves:{}, abilities:{}, spreads:{}, sets:{} }; u.n++;
   count(u.items, dex.items.get(s.item).name); count(u.abilities, dex.abilities.get(s.ability).name); for (const m of s.moves) count(u.moves, dex.moves.get(m).name);
-  count(u.spreads, s.nature + "|" + ["hp","atk","def","spa","spd","spe"].map(k => s.evs?.[k] || "").join(",")) }
+  const spread = s.nature + "|" + ["hp","atk","def","spa","spd","spe"].map(k => s.evs?.[k] || "").join(","); count(u.spreads, spread);
+  // whole sets, for closed team sheets: an item goes with its moves and its spread
+  const key = [dex.items.get(s.item).name, dex.abilities.get(s.ability).name, ...s.moves.map(m => dex.moves.get(m).name).sort()].join("/"), g = u.sets[key] ||= { n:0, item:dex.items.get(s.item).name, ability:dex.abilities.get(s.ability).name, moves:s.moves.map(m => dex.moves.get(m).name), spreads:{} }; g.n++; count(g.spreads, spread) }
 const top = o => Object.entries(o || {}).sort((a, b) => b[1] - a[1]).map(x => x[0]);
 const ok = (kind, x) => { const set = { species:"", name:"", moves:[], ability:"", item:"", evs:{}, ivs:{} };
   return kind == "species" ? !v.checkSpecies(set, x, x, {}) : kind == "item" ? !v.checkItem(set, x, {}) : !v.checkMove(set, x, {}) };
@@ -21,7 +23,8 @@ for (const s of dex.species.all()) {
   for (const [i, n] of Object.entries(u?.items || {})) itemUse[i] = (itemUse[i] || 0) + n;
   const stones = items.filter(i => i.megaStone && (typeof i.megaStone == "object" ? Object.keys(i.megaStone).includes(s.name) : i.megaEvolves == s.name)).map(i => i.name);
   mons.push({ n:s.name, t:s.types, u:u?.n || 0, a:[...new Set([...top(u?.abilities), ...Object.values(s.abilities)])].filter(a => Object.values(s.abilities).includes(a)),
-    i:[...new Set([...top(u?.items), ...stones])], m:list.map(m => at.get(m)), k:top(u?.moves).filter(m => learn.has(m)).length, s:top(u?.spreads)[0] || (s.baseStats.atk > s.baseStats.spa ? "Adamant|2,32,,,,32" : "Modest|2,,,32,,32") }) }
+    i:[...new Set([...top(u?.items), ...stones])], m:list.map(m => at.get(m)), k:top(u?.moves).filter(m => learn.has(m)).length, s:top(u?.spreads)[0] || (s.baseStats.atk > s.baseStats.spa ? "Adamant|2,32,,,,32" : "Modest|2,,,32,,32"),
+    ...(u ? { g:Object.values(u.sets).sort((a, b) => b.n - a.n).filter(g => g.moves.every(m => at.has(m))).slice(0, 16).map(g => [g.n, g.item, g.ability, g.moves.map(m => at.get(m)), top(g.spreads)[0]]) } : {}) }) }
 mons.sort((a, b) => b.u - a.u || (a.n < b.n ? -1 : 1));
 const names = items.map(i => i.name).sort((a, b) => (itemUse[b] || 0) - (itemUse[a] || 0) || (a < b ? -1 : 1));
 fs.writeFileSync(out, JSON.stringify({ mons, items:names, stones:items.filter(i => i.megaStone).map(i => i.name), moves, natures:dex.natures.all().map(n => [n.name, n.plus || "", n.minus || ""]) }));

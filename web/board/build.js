@@ -32,6 +32,27 @@ const Builder = (() => {
   const unpack = text => text.split("]").map(t => { const f = t.split("|"), x = (f[6] || "").split(","), mv = f[4].split(","); const name = x => full.get(tight(x || "")) || x || ""; return { name:name(f[1] || f[0]), item:name(f[2]), ability:name(f[3]), moves:[0,1,2,3].map(k => name(mv[k])), nature:f[5] || "Serious", sp:KEYS.map((_, i) => +x[i] || 0) } });
   // the opponent's team as it can be known: its spreads are not, so each gets the most used one of its kind
   const guessed = text => pack(unpack(text).map(s => by.has(s.name) ? { ...s, nature:usual(s.name, []).nature, sp:usual(s.name, []).sp } : s));
+  // ---- a closed team sheet: a Pokémon is { name, seen:{ item, moves } }, with "" for what has not been seen
+  const unseen = name => ({ name, seen:{ item:"", moves:["","","",""] } }), stonesOf = name => ((by.get(name) || {}).i || []).filter(i => dex.stones.includes(i));
+  // A team that fits what was seen: every Pokémon the tournament set that fits best, the most used one or (with
+  // `random`) drawn by how much it is used. Moves that were seen keep their place.
+  function suppose(mons, random) {
+    const taken = new Set(mons.map(m => m.seen.item).filter(Boolean));
+    return mons.map(({ name, seen }) => { const m = by.get(name), known = seen.moves.filter(Boolean), free = i => i == seen.item || !taken.has(i);
+      const all = (m && m.g || []).map(([n, item, ability, mv, sp]) => ({ n, item, ability, moves:mv.map(x => dex.moves[x]), sp })).filter(g => seen.item || free(g.item));
+      const fit = g => (seen.item && g.item == seen.item ? 1 : 0) + known.filter(x => g.moves.includes(x)).length, best = Math.max(0, ...all.map(fit)), list = all.filter(g => fit(g) == best);
+      let g = list[0]; if (random && list.length) { let r = random() * list.reduce((a, x) => a + x.n, 0); g = list.find(x => (r -= x.n) < 0) || g }
+      const base = usual(name, []), item = seen.item || (g ? g.item : (m ? m.i : []).find(free) || ""), [nature, sp] = g ? g.sp.split("|") : [base.nature, base.sp.join(",")]; if (item) taken.add(item);
+      const more = [...new Set([...(g ? g.moves : []), ...(m ? m.m.map(x => dex.moves[x]) : [])])].filter(x => !known.includes(x)), x = sp.split(",");
+      return { name, item, ability:g ? g.ability : base.ability, moves:seen.moves.map(v => v || more.shift() || ""), nature, sp:KEYS.map((_, i) => +x[i] || 0) } }) }
+  // what was seen of one Pokémon; `now` is the set the board supposes, pick("item" or a move's place, what)
+  function drawSeen(mon, now, pick) {
+    const m = by.get(mon.name), first = m ? m.i : [], items = () => [{ v:"", also:"not seen" }, ...first.map(v => ({ v, also:"often used" })), ...dex.items.filter(v => !first.includes(v)).map(v => ({ v }))];
+    const moves = k => () => [{ v:"", also:"not seen" }, ...(m ? m.m.map((x, j) => ({ v:dex.moves[x], also:j < m.k ? "often used" : "" })) : []).filter(x => !mon.seen.moves.some((y, j) => j != k && y == x.v))];
+    const maybe = v => v ? `Not seen (${v}?)` : "Not seen", key = (k, el) => { el.dataset.key = k; return el };
+    return [$("label", { className:"wide" }, "Item", key("item", search(mon.name + ": item seen", mon.seen.item, items, v => pick("item", v), maybe(now.item)))),
+      $("div", { className:"wide" }, "Moves", ...[0,1,2,3].map(k => key("move" + k, search(`${mon.name}: move seen ${k + 1}`, mon.seen.moves[k], moves(k), v => { const j = v ? now.moves.indexOf(v) : -1; pick(j >= 0 && !mon.seen.moves[j] ? j : k, v, k) }, maybe(now.moves[k])))))] }
+  const adder = (mons, who, add) => search(who + ": add a Pokémon", "", () => dex.mons.filter(m => !mons.some(s => s.name == m.n)).map(m => ({ v:m.n, also:m.t.join(", ") })), add, mons.length ? "Add a Pokémon" : "Search a Pokémon");
   const say = s => { const n = dex.natures.find(x => x[0] == s.nature); return s.nature + (n && n[1] ? ` (+${SHORT[n[1]]}, -${SHORT[n[2]]})` : "") };
   const twice = l => { const x = l.find((v, i) => v && l.indexOf(v) != i); return x ? `${x} is on two Pokémon; a team can have it once.` : "" };
   const wrong = sets => sets.length < 6 ? `${6 - sets.length} more to go: a team has six.` : sets.map(s => s.moves.some(Boolean) ? "" : `${s.name} has no moves yet.`).find(Boolean) || twice(sets.map(s => s.item)) || "";
@@ -56,5 +77,5 @@ const Builder = (() => {
         $("div", { className:"wide" }, "Moves", ...s.moves.map((x, k) => field(at + "move" + k, search(`${s.name}: move ${k + 1}`, x, moves(k), set("move" + k, v => s.moves[k] = v), "Move " + (k + 1))))), spreads ? more : "")) });
     const add = sets.length < 6 ? field("add", search(who + ": add a Pokémon", "", () => dex.mons.filter(m => !sets.some(s => s.name == m.n)).map(m => ({ v:m.n, also:m.t.join(", ") })), v => { sets.push(usual(v, sets)); changed("add") }, sets.length ? "Add a Pokémon" : "Search a Pokémon")) : "";
     return [grid, add] }
-  return { load, draw, rest, guessed, pack, unpack, wrong, usual, find, get dex() { return dex } };
+  return { load, draw, rest, guessed, unseen, stonesOf, suppose, drawSeen, adder, pack, unpack, wrong, usual, find, get dex() { return dex } };
 })();

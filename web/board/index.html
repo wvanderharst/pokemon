@@ -87,31 +87,60 @@ const num = (v, min, max, set, label, cls = "") => { const i = $("input", { type
 function setTeam(s, t) { const S = B.sides[s], old = S.draft && S.team ? S.team.mons.map((m, i) => [m, S.mons[i]]) : []; delete S.draft; S.team = t;
   S.mons = t.mons.map(m => { const x = old.find(o => o[0].name == m.name); if (!x) return blankMon(); const M = x[1]; if (!m.mega) M.mega = false; if (x[0].item != m.item) M.item = true; if (x[0].moves.join() != m.moves.join()) Object.assign(M, { last:"", encore:["",2], disable:["",3] }); return M }); B.past = []; edited() }
 
+// ---- a closed team sheet: S.sets says what was seen of each Pokémon; S.team is what the board supposes
+const shut = S => S === B.sides[1] && !!S.closed;
+function supposed(S) { S.team = Engine.team(Builder.pack(Builder.suppose(S.sets))); return S.team }
+function close(S, on) {
+  if (on) { S.closed = true; if (S.team) { S.open = S.team.packed; S.sets = Builder.unpack(S.team.packed).map(m => Builder.unseen(m.name)) } if (S.draft) S.draft = S.draft.map(m => Builder.unseen(m.name)) }
+  else { S.closed = false; if (S.team) { const now = Builder.unpack(S.team.packed), old = S.open && Builder.unpack(S.open); if (old && old.map(m => m.name).join() == now.map(m => m.name).join()) S.team = Engine.team(S.open) } if (S.draft) S.draft = Builder.suppose(S.draft); delete S.sets; delete S.open }
+  if (on && S.team) supposed(S); if (S.team) S.mons.forEach((M, i) => { Object.assign(M, { last:"", encore:["",2], disable:["",3] }); if (M.mega && !S.team.mons[i].mega) { if (on) { S.sets[i].seen.item = Builder.stonesOf(S.sets[i].name)[0] || ""; supposed(S) } else M.mega = false } });
+  B.past = []; edited() }
+function saw(S, i, k, v, from) { const seen = S.sets[i].seen; if (k == "item") seen.item = v; else { if (from !== undefined && from != k) seen.moves[from] = ""; seen.moves[k] = v } supposed(S); if (!S.team.mons[i].mega) S.mons[i].mega = false }
+// The opponent's possible teams: the likeliest, and others drawn by use. What the board says of the turn before stays.
+function possible(S, n) {
+  const fixed = S.sets.map((m, i) => { const M = S.mons[i], moves = [...m.seen.moves], at = S.team.mons[i], now = Builder.unpack(S.team.packed)[i]; for (const k of [M.last, M.encore && M.encore[0], M.disable && M.disable[0]]) if (k !== "" && k != null) moves[k] = now.moves[k];
+    return { name:m.name, seen:{ item:M.mega && at.mega ? now.item : m.seen.item, moves } } });
+  let r = 12345; const random = () => (r = (r * 1103515245 + 12345) % 2147483648) / 2147483648, out = [Builder.suppose(fixed)], key = t => JSON.stringify(t.map((m, i) => S.mons[i].place == "home" ? 0 : [m.item, [...m.moves].sort(), m.nature, m.sp]));
+  for (let k = 0; k < 12 && out.length < n; k++) { const t = Builder.suppose(fixed, random); if (!out.some(o => key(o) == key(t))) { try { Engine.team(Builder.pack(t)); out.push(t) } catch {} } }
+  return out }
+
 const unfolded = {}, pasting = [false, false];
 function drawSide(s) {
   const el = document.getElementById("s" + s), S = B.sides[s], who = s ? "Opponent" : "You"; el.replaceChildren();
   const head = $("div", { className:"head" }, $("h2", { textContent:who })); el.append(head);
   const err = $("p", { className:"err" });
   const fill = async (f) => { err.textContent = ""; try { setTeam(s, await f()) } catch (e) { err.textContent = e.message } };
-  head.append($("button", { textContent:"Random tournament team", onclick:() => fill(() => Engine.sample()) }));
+  const closed = shut(S), whole = t => { if (!closed) return t; S.sets = Builder.unpack(t.packed).map(m => ({ name:m.name, seen:{ item:m.item, moves:m.moves } })); return t };
+  if (s) { const c = $("input", { type:"checkbox", checked:closed }); c.onchange = () => { try { close(S, c.checked) } catch (e) { err.textContent = e.message; el.append(err) } }; head.append($("label", {}, c, "Closed team sheet")) }
+  head.append($("button", { textContent:"Random tournament team", onclick:() => fill(() => { const t = Engine.sample(); if (!closed) return t; S.sets = Builder.unpack(t.packed).map(m => Builder.unseen(m.name)); return supposed(S) }) }));
   head.append($("button", { textContent:"Paste a team", onclick:() => { pasting[s] = !pasting[s]; drawSide(s); el.querySelector("textarea")?.focus() } }));
   if (pasting[s]) {
-    const t = $("textarea", { placeholder:"Paste a team from Showdown (Import/Export), as text. Links can't be opened here." }), use = async () => { err.textContent = ""; try { const x = await Engine.team(t.value); pasting[s] = false; delete S.draft; setTeam(s, x) } catch (e) { err.textContent = e.message } }; t.setAttribute("aria-label", who + ": team as text");
+    const t = $("textarea", { placeholder:"Paste a team from Showdown (Import/Export), as text. Links can't be opened here." }), use = async () => { err.textContent = ""; try { const x = await Engine.team(t.value); pasting[s] = false; delete S.draft; setTeam(s, whole(x)) } catch (e) { err.textContent = e.message } }; t.setAttribute("aria-label", who + ": team as text");
     el.append(t, $("div", { className:"row", style:"margin-bottom:10px" }, $("button", { className:"main", textContent:"Use this text", onclick:use }), $("button", { textContent:"Close", onclick:() => { pasting[s] = false; drawSide(s) } })), err); return }
+  if (closed && (S.draft || !S.team)) {
+    const list = S.draft || (S.draft = []), now = Builder.suppose(list), again = key => { save(); drawSide(s); if (key) el.querySelector(key + " input")?.closest(".mon")?.scrollIntoView({ block:"nearest" }) };
+    const cards = list.map((m, i) => { const drop = $("button", { textContent:"Remove", onclick:() => { list.splice(i, 1); again() } }); drop.setAttribute("aria-label", "Remove " + m.name);
+      const more = $("details", { className:"more", open:!!m.shown }, $("summary", { textContent:"What you've seen" }), ...Builder.drawSeen(m, now[i], (k, v, from) => { if (k == "item") m.seen.item = v; else { if (from !== undefined && from != k) m.seen.moves[from] = ""; m.seen.moves[k] = v } again() })); more.ontoggle = () => { m.shown = more.open };
+      return $("div", { className:"mon" }, $("div", { className:"top" }, $("b", { textContent:m.name }), drop), more) });
+    el.append($("p", { className:"dim", textContent:"Only their six Pokémon are needed. Add an item or move once you've seen it; the board tries likely sets for the rest." }), ...(cards.length ? [$("div", { className:"mons" }, ...cards)] : []), list.length < 6 ? Builder.adder(list, who, v => { list.push(Builder.unseen(v)); again() }) : "");
+    const row = $("div", { className:"row", style:"margin-top:10px" }); if (list.length) row.append($("button", { className:"main", textContent:"Use this team", disabled:list.length < 6, onclick:() => fill(() => { S.sets = list.map(({ name, seen }) => ({ name, seen })); const old = S.team, t = supposed(S); S.team = old; return t }) }));
+    if (list.length && list.length < 6) row.append($("button", { textContent:"Fill the rest with popular Pokémon", onclick:() => { const x = list.map(m => Builder.usual(m.name, [])); Builder.rest(x); for (const m of x.slice(list.length)) list.push(Builder.unseen(m.name)); again() } }), $("span", { className:"dim", textContent:`${6 - list.length} more to go: a team has six.` }));
+    if (S.team) row.append($("button", { textContent:"Cancel", onclick:() => { delete S.draft; again() } })); el.append(row, err); return }
   if (S.draft || !S.team) {
     const sets = S.draft || (S.draft = []), redraw = key => { save(); drawSide(s); const f = key && el.querySelector(`[data-key="${key}"]`), to = f && (f.matches("input, select") ? f : key == "add" ? null : f.querySelector("input")); if (to && !to.closest(".find")) to.focus() };
     const [grid, add] = Builder.draw(sets, who, redraw, !s), hint = Builder.wrong(sets), use = $("button", { className:"main", textContent:"Use this team", disabled:!!hint, onclick:() => fill(() => Engine.team(Builder.pack(sets))) });
     el.append($("p", { className:"dim", textContent:sets.length ? "Each Pokémon starts with its most used tournament set. Tap anything to change it." : "Search the Pokémon one by one, or paste a team from Showdown. Each starts with its most used tournament set, which you can change." }), ...(sets.length ? [grid] : []), add);
     if (sets.length || S.team) { const row = $("div", { className:"row", style:"margin-top:10px" }); if (sets.length) row.append(use); if (sets.length && sets.length < 6) row.append($("button", { textContent:"Fill the rest with popular Pokémon", onclick:() => { Builder.rest(sets); redraw() } })); if (S.team) row.append($("button", { textContent:"Cancel", onclick:() => { delete S.draft; redraw() } })); if (hint && sets.length) row.append($("span", { className:"dim", textContent:hint })); el.append(row) }
     el.append(err); return }
-  head.append($("button", { textContent:"Edit team", onclick:() => { S.draft = Builder.unpack(S.team.packed); save(); drawSide(s) } }));
+  head.append($("button", { textContent:"Edit team", onclick:() => { S.draft = closed ? JSON.parse(JSON.stringify(S.sets)) : Builder.unpack(S.team.packed); save(); drawSide(s) } }));
   head.append($("button", { textContent:"New team", onclick:() => { S.team = null; S.mons = []; B.past = []; edited() } }));
   if (S.team.note && !s) el.append($("p", { className:"dim", textContent:S.team.note }));
   const grid = $("div", { className:"mons" });
   S.team.mons.forEach((m, i) => {
     const M = S.mons[i], card = $("div", { className:"mon " + (M.place == "home" ? "home" : M.place != "bench" ? "field" : "") }), down = M.hp <= 0 && M.place != "home";
     card.style.order = { a:0, b:1, bench:down ? 3 : 2, home:4 }[M.place];
-    card.append($("b", { textContent:m.name + (M.mega ? " (Mega)" : "") + (down ? ", fainted" : "") }), $("small", { textContent:m.item + ", " + m.moves.join(", ") }));
+    card.append($("b", { textContent:m.name + (M.mega ? " (Mega)" : "") + (down ? ", fainted" : "") }), $("small", { textContent:closed ? [m.item + (S.sets[i].seen.item ? "" : "?"), ...m.moves.map((x, k) => x + (S.sets[i].seen.moves[k] ? "" : "?"))].join(", ") : m.item + ", " + m.moves.join(", ") }));
+    const know = k => { if (closed && k !== "") saw(S, i, +k, Builder.unpack(S.team.packed)[i].moves[k]) }, stones = closed ? Builder.stonesOf(S.sets[i].name) : [];
     const places = [["home", s ? "Not seen" : "Not brought"],["a","On the field, left"],["b","On the field, right"],["bench", s ? "Seen, on the bench" : "On the bench"]];
     const pl = opt(places, M.place, v => { if (v == "a" || v == "b") S.mons.forEach(o => { if (o !== M && o.place == v) o.place = "bench" }); M.place = v; if (s && v == "bench") M.seen = true }); pl.setAttribute("aria-label", m.name + ": where");
     card.append(pl);
@@ -120,9 +149,9 @@ function drawSide(s) {
       card.append($("div", { className:"row" }, $("label", {}, "HP", num(M.hp, 0, 100, v => { M.hp = v; if (!v) { M.status = ""; M.boosts = {}; M.place = "bench" } }, m.name + ": HP in percent"), "%"),
         down ? "" : opt([["","No status"],["brn","Burned"],["par","Paralysed"],["psn","Poisoned"],["tox","Badly poisoned"],["slp","Asleep"],["frz","Frozen"]], M.status, v => M.status = v)));
       const r = $("div", { className:"row" }); if (m.item) r.append(tick("Has its item", M.item, v => M.item = v));
-      if (m.mega) r.append(tick("Mega Evolved", M.mega, v => { if (v) S.mons.forEach(o => o.mega = false); M.mega = v }));
+      if (m.mega || stones.length) r.append(tick("Mega Evolved", M.mega, v => { if (v && closed && !S.sets[i].seen.item) saw(S, i, "item", m.mega ? Builder.unpack(S.team.packed)[i].item : stones[0]); if (v) S.mons.forEach(o => o.mega = false); M.mega = v }));
       if (on) { r.append(tick("Just came in", M.fresh, v => { M.fresh = v; if (v) M.last = "" }));
-        if (!M.fresh && B.turn > 1) r.append($("label", {}, "Last move", opt([["","Unknown"], ...m.moves.map((x, k) => [k, x])], M.last, v => M.last = v))) } else if (!down && !s) r.append(tick("Has been on the field", M.seen, v => M.seen = v));
+        if (!M.fresh && B.turn > 1) r.append($("label", {}, "Last move", opt([["","Unknown"], ...m.moves.map((x, k) => [k, x])], M.last, v => { M.last = v; know(v) }))) } else if (!down && !s) r.append(tick("Has been on the field", M.seen, v => M.seen = v));
       card.append(r);
       // stages and conditions: folded away until something is set
       const stages = STATS.filter(([k]) => M.boosts[k]).map(([k, t]) => t + " " + (M.boosts[k] > 0 ? "+" : "") + M.boosts[k]), L = lasting(M);
@@ -131,11 +160,13 @@ function drawSide(s) {
       more.ontoggle = () => { unfolded[s + "-" + i] = more.open };
       if (on && !M.fresh && B.turn > 1) for (const [k, t, max] of [["encore","Encore",3],["disable","Disable",4]]) {
         const v = M[k] || (M[k] = ["", 2]);
-        more.append($("div", { className:"row" }, $("label", {}, t, opt([["","No"], ...m.moves.map((x, j) => [j, x])], v[0], x => v[0] = x)), v[0] !== "" ? $("label", {}, num(v[1], 1, max, x => v[1] = x, m.name + ": " + t + ", turns left", "turns"), "turns left") : "")) }
+        more.append($("div", { className:"row" }, $("label", {}, t, opt([["","No"], ...m.moves.map((x, j) => [j, x])], v[0], x => { v[0] = x; know(x) })), v[0] !== "" ? $("label", {}, num(v[1], 1, max, x => v[1] = x, m.name + ": " + t + ", turns left", "turns"), "turns left") : "")) }
       if (on) more.append($("div", { className:"row" }, $("label", {}, "Perish count", opt([[0,"No"],[3,"3"],[2,"2"],[1,"1"]], M.perish || 0, v => M.perish = +v))));
       if (on) more.prepend(more.firstChild, $("div", { className:"stages" }, ...STATS.map(([k, t]) => $("label", {}, t, opt([6,5,4,3,2,1,0,-1,-2,-3,-4,-5,-6].map(n => [n, n > 0 ? "+" + n : n]), M.boosts[k] || 0, v => M.boosts[k] = +v))))), card.append(more);
     }
+    if (closed) { const id = "seen-" + i, d = $("details", { className:"more", open:!!unfolded[id] }, $("summary", { textContent:"What you've seen" }), ...Builder.drawSeen(S.sets[i], Builder.unpack(S.team.packed)[i], (k, v, from) => { try { saw(S, i, k, v, from); edited() } catch (e) { err.textContent = e.message } })); d.ontoggle = () => { unfolded[id] = d.open }; card.append(d) }
     grid.append(card) });
+  if (closed) el.append($("p", { className:"dim", textContent:"A question mark is a guess from tournament teams. Fill in what you see during the battle." }));
   el.append(grid, $("div", { className:"row", style:"margin-top:12px" }, ...CONDS.map(([k, t, max]) => $("label", {}, t, num(S.conditions[k] || 0, 0, max, v => S.conditions[k] = v, who + ": " + t + ", turns left", "turns"))), $("span", { className:"dim", textContent:"turns left" })), err);
 }
 // ---- playing it out
@@ -184,12 +215,12 @@ function draw() {
 }
 const lasting = m => { const on = m.place != "bench" && m.hp > 0, was = on && !m.fresh && B.turn > 1; return { perish:on ? m.perish || 0 : 0,
   encore:was && m.encore && m.encore[0] !== "" ? m.encore : null, disable:was && m.disable && m.disable[0] !== "" ? m.disable : null } };
-function position() {
-  if (B.pos) return { pos:B.pos };
+function position(team) {  // team: other sets for the opponent (a closed team sheet)
+  if (B.pos && !team) return { pos:B.pos };
   return { turn:B.turn, weather:B.weather, terrain:B.terrain, trickroom:B.trickroom, sides:B.sides.map((S, s) => { if (!S.team) throw Error((s ? "The opponent has" : "You have") + " no team yet.");
     const at = p => { const i = S.mons.findIndex(m => m.place == p); return i < 0 ? null : i }; const mons = {};
     S.mons.forEach((m, i) => { if (m.place != "home") mons[i] = { hp:m.hp, status:m.status, item:m.item, mega:m.mega, seen:m.place == "bench" && (s == 1 || m.seen), fresh:m.place != "bench" && m.fresh, last:m.place == "bench" || m.fresh || B.turn == 1 ? null : m.last, ...lasting(m), boosts:m.place == "bench" ? {} : m.boosts } });
-    return { team:s ? Builder.guessed(S.team.packed) : S.team.packed, names:S.team.mons.map(m => m.name), active:[at("a"), at("b")], bench:S.mons.flatMap((m, i) => m.place == "bench" ? [i] : []), mons, conditions:S.conditions } }) } }
+    return { team:s ? team ? Builder.pack(team) : shut(S) ? Builder.pack(possible(S, 1)[0]) : Builder.guessed(S.team.packed) : S.team.packed, names:S.team.mons.map(m => m.name), active:[at("a"), at("b")], bench:S.mons.flatMap((m, i) => m.place == "bench" ? [i] : []), mons, conditions:S.conditions } }) } }
 const pct = p => p > 0 && p < .005 ? "<1%" : Math.round(100 * p) + "%";
 // who leads: puts a choice of four on the board (the opponent's back stays unseen)
 function bring(s, four) { B.sides[s].mons.forEach((m, i) => { const k = four.indexOf(i); Object.assign(m, blankMon(), { place:k == 0 ? "a" : k == 1 ? "b" : k > 1 && !s ? "bench" : "home" }) }); B.turn = 1; edited() }
@@ -232,11 +263,15 @@ document.getElementById("go").onclick = async e => {
     const w = both && busy("Searching for something better"); box.append(...(w ? [w.el] : []), winBar(first.win), ...top(me, 0), ...top(them, 1), fillIn([me && me.moves[0], them && them.moves[0]]),
       $("p", { className:"dim", textContent:"The network's first idea, without search: how likely it is to play each move." }));
     if (!both) return;
-    const d = await Net.search(first, w.set); still(); const played = d.moves.filter(m => m.play > 0), other = d.moves.filter(m => !m.play).slice(0, 4);
-    box.replaceChildren($("h3", { textContent:played.length > 1 ? "You: mix these" : "You", style:"margin-top:14px" }), $("p", { className:"big", textContent:Net.say(d.moves[0]) }), fillIn([d.moves[0], d.answers[0]]), winBar(d.win),
+    // a closed team sheet: also with other sets they may have
+    const S = B.sides[1], teams = shut(S) ? possible(S, 3) : [], firsts = [first], made = [];
+    try { for (const t of teams.slice(1)) { const g = Engine.options({ ...position(t), begin:false }); made.push(g.pos); if (g.kind == "move") { const f = await Net.look(g.pos); still(); if (f.sides.every(Boolean)) firsts.push(f) } } } catch (x) { if (x.message == "stopped") throw x }
+    const d = firsts.length > 1 ? await Net.unsure(firsts, w.set) : await Net.search(first, w.set); still(); made.forEach(g => Engine.drop(g));
+    const tried = teams.length > 1 ? S.mons.flatMap((m, i) => m.place == "home" || m.hp <= 0 ? [] : [`${teams[0][i].name}: ${[...new Set(teams.slice(0, firsts.length).map(t => t[i].item || "no item"))].join(" or ")}`]).join("; ") : ""; const played = d.moves.filter(m => m.play > 0), other = d.moves.filter(m => !m.play).slice(0, 4);
+    box.replaceChildren($("h3", { textContent:played.length > 1 ? "You: mix these" : "You", style:"margin-top:14px" }), $("p", { className:"big", textContent:Net.say(d.moves[0]) }), fillIn([d.moves[0], d.answers.find(m => !m.set)]), winBar(d.win),
       $("h3", { textContent:"Your moves (how often to play it, win chance)", style:"margin-top:16px" }), ...played.map(m => line(m, 0, `play ${pct(m.play)}, ${pct(m.win)}`, m.win)), ...other.map(m => line(m, 0, pct(m.win), m.win)),
-      $("h3", { textContent:"The opponent's best answers", style:"margin-top:16px" }), ...d.answers.slice(0, 5).map(m => line(m, 1, pct(m.play), m.play)),
-      $("p", { className:"dim", textContent:`Searched ${d.tried} pairs of moves in ${d.seconds.toFixed(0)} seconds; its first idea was ${Net.say(me.moves[0])}. The win chance is the worst case: the opponent knows how you mix and may do anything legal. Their spreads and the Pokémon they have not shown are a guess. Tap a move to fill it in.` }));
+      $("h3", { textContent:"The opponent's best answers", style:"margin-top:16px" }), ...d.answers.slice(0, 5).map(m => { if (!m.set) return line(m, 1, pct(m.play), m.play); const b = line(m, 1, pct(m.play), m.play); b.onclick = null; b.disabled = true; b.title = ""; b.style.cursor = "default"; b.firstChild.firstChild.append($("small", { className:"dim", style:"display:block", textContent:"with another set than the board shows" })); return b }),
+      $("p", { className:"dim", textContent:`Searched ${d.tried} pairs of moves in ${d.seconds.toFixed(0)} seconds; its first idea was ${Net.say(me.moves[0])}. The win chance is the worst case: the opponent knows how you mix and may do anything legal. Their spreads and the Pokémon they have not shown are a guess. Tap a move to fill it in.` }), ...(firsts.length > 1 ? [$("p", { className:"dim", textContent:`Closed team sheet: this holds for ${firsts.length} sets they may have at once (${tried}). What you've seen makes it sharper.` })] : []));
   } catch (x) { if (mine == asking && x.message != "stopped") box.replaceChildren($("p", { className:"err", textContent:x.message })) }
   finally { if (mine == asking) { go.disabled = false; go.textContent = "Ask the network" } } };
 document.getElementById("go2").onclick = async e => {
@@ -253,8 +288,8 @@ document.getElementById("go2").onclick = async e => {
       $("p", { className:"dim", textContent:`You won ${pct(d.win)} of ${d.games} games in which both sides went on like the heuristic, with normal luck. It mostly picks the strongest attack and never plans with Protect, so read this as a rough guide.` }));
   } catch (x) { res.append($("p", { className:"err", textContent:x.message })) }
   finally { go.disabled = false; go.textContent = "Second opinion: the simple heuristic" } };
-document.getElementById("swap").onclick = () => { B.sides.reverse(); B.past = []; edited() };
-document.getElementById("clear").onclick = () => { const t = B.sides.map(s => s.team), drafts = B.sides.map(s => s.draft); B = blank(); t.forEach((x, i) => { if (drafts[i]) B.sides[i].draft = drafts[i]; if (x) { B.sides[i].team = x; B.sides[i].mons = x.mons.map(blankMon) } }); edited() };
+document.getElementById("swap").onclick = () => { for (const S of B.sides) if (S.closed) { S.closed = false; delete S.sets; delete S.open; delete S.draft } B.sides.reverse(); B.past = []; edited() };
+document.getElementById("clear").onclick = () => { const t = B.sides.map(s => s.team), drafts = B.sides.map(s => s.draft), theirs = B.sides[1]; B = blank(); if (theirs.closed) Object.assign(B.sides[1], { closed:true, sets:theirs.sets, open:theirs.open }); t.forEach((x, i) => { if (drafts[i]) B.sides[i].draft = drafts[i]; if (x) { B.sides[i].team = x; B.sides[i].mons = x.mons.map(blankMon) } }); edited() };
 document.querySelector("main").inert = true;
 Promise.all([Engine.load(), Builder.load()]).then(() => { document.querySelector("main").inert = false; draw(); Net.load().catch(() => {}) }, e => { document.querySelector("main").prepend($("p", { className:"err", textContent:e.message })) });
 </script>

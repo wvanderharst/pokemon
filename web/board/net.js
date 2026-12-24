@@ -50,13 +50,13 @@ const Net = (() => {
     return { pos, journal, kinds, sides, win:sum(w) / w.length, ms:performance.now() - t } }
 
   // The search: the opponent knows our mix and may do anything legal
-  async function search(first, progress) {
-    const { journal, sides } = first, t = performance.now(), run = ++count, mine = varied(sides[0].moves), sure = decided(first.win), all = sides[1].moves, seed = 7;
+  async function search(first, progress, only) {
+    const { journal, sides } = first, t = performance.now(), run = ++count, mine = only ? only.map(a => sides[0].moves.find(m => m.acts.join() == a.join())).filter(Boolean) : varied(sides[0].moves), sure = decided(first.win), all = sides[1].moves, seed = 7;
     // their likeliest replies, and the likeliest one with every single action
     const near = all.slice(0, 10); for (const s of [0,1]) for (const a of new Set(all.map(m => m.acts[s]))) if (!near.some(m => m.acts[s] == a)) near.push(all.find(m => m.acts[s] == a));
     // nearly won or lost, the network finds all moves about equal: also look at the heuristic's attack, and let what
     // does best against their likely replies decide between equals, not its taste
-    let plain; if (sure) { const h = Engine.simple(first.pos, 0), m = h && sides[0].moves.find(m => m.slots.every((x, k) => x.id == h[k].id)); if (m && !mine.includes(m)) mine.push(m); plain = mine.indexOf(m) }
+    let plain; if (sure) { const h = Engine.simple(first.pos, 0), m = h && sides[0].moves.find(m => m.slots.every((x, k) => x.id == h[k].id)); if (m && !only && !mine.includes(m)) mine.push(m); plain = mine.indexOf(m) }
     const taste = () => { if (!sure) return mine.map(m => m.chance); const q = foes.map(m => m.chance + 1e-6), r = M.map(r => sum(r.map((v, j) => v * q[j])) / sum(q)), lo = Math.min(...r), d = Math.max(.01, Math.max(...r) - lo); return r.map((v, i) => .01 + (v - lo) / d + (i == plain ? .5 : 0)) };
     const rest = all.filter(m => !near.includes(m)); let tried = 0; const total = mine.length * near.length + 3 * rest.length + 1.5 * mine.length * COUNTED;
     const tick = n => { tried += n; progress(Math.min(.99, tried / total)) }, text = v => v.map(m => m.text);
@@ -79,7 +79,23 @@ const Net = (() => {
     let { x, y, cols } = solve(M, taste()); x = x.map(p => p >= DROP ? p : 0); const w = sum(x); if (w) x = x.map(p => p / w); else x[M.map(r => Math.min(...r)).reduce((b, v, i, a) => v > a[b] ? i : b, 0)] = 1;
     const moves = mine.map((m, i) => ({ ...m, play:x[i], win:sum(M[i].map((v, j) => v * y[j])) })).sort((a, b) => b.play - a.play || b.win - a.win);
     const answers = foes.map((m, j) => ({ ...m, play:y[j] })).filter(m => m.play > .01).sort((a, b) => b.play - a.play);
-    return { moves, answers, win:Math.min(...M[0].map((_, j) => sum(x.map((p, i) => p * M[i][j])))), tried, replies:all.length, seconds:(performance.now() - t) / 1000 } }
+    return { ours:mine, foes, M, moves, answers, win:Math.min(...M[0].map((_, j) => sum(x.map((p, i) => p * M[i][j])))), tried, replies:all.length, seconds:(performance.now() - t) / 1000 } }
+
+  // Closed team sheets: `firsts` are looks at the same board with other sets for the opponent. We choose one mix without
+  // knowing which it is, and the opponent, who knows, answers it in each (regret matching over all of them at once).
+  async function unsure(firsts, progress) {
+    const t = performance.now(), done = []; let ours;
+    for (const f of firsts) { const d = await search(f, p => progress((done.length + p) / firsts.length), ours); ours ||= d.ours.map(m => m.acts); done.push(d) }
+    const row = (d, a) => d.ours.findIndex(m => m.acts.join() == a.join()), acts = ours.filter(a => done.every(d => row(d, a) >= 0)), W = done.length, T = done.map(d => acts.map(a => d.M[row(d, a)]));
+    const list = acts.map(a => done[0].ours[row(done[0], a)]), top = Math.max(...list.map(m => m.chance)), pull = list.map(m => PULL * m.chance / top);
+    const mix = r => { const s = sum(r); return s > 0 ? r.map(v => v / s) : r.map(() => 1 / r.length) }, rx = acts.map(() => 0), ry = T.map(M => M[0].map(() => 0)), sx = acts.map(() => 0), sy = ry.map(r => r.map(() => 0));
+    for (let n = 1; n <= 1000; n++) { const x = mix(rx), y = ry.map(mix), u = acts.map((_, i) => pull[i] + sum(T.map((M, w) => sum(M[i].map((v, j) => v * y[w][j])))) / W), v = sum(u.map((q, i) => q * x[i]));
+      T.forEach((M, w) => { const c = y[w].map((_, j) => sum(x.map((p, i) => p * M[i][j]))), e = sum(c.map((q, j) => q * y[w][j])); c.forEach((q, j) => { ry[w][j] = Math.max(0, ry[w][j] + e - q); sy[w][j] += n * y[w][j] }) });
+      u.forEach((q, i) => { rx[i] = Math.max(0, rx[i] + q - v); sx[i] += n * x[i] }) }
+    let x = mix(sx).map(p => p >= DROP ? p : 0); x = sum(x) ? mix(x) : mix(sx); const y = sy.map(mix);
+    const moves = list.map((m, i) => ({ ...m, play:x[i], win:sum(T.map((M, w) => sum(M[i].map((v, j) => v * y[w][j])))) / W })).sort((a, b) => b.play - a.play || b.win - a.win);
+    const said = new Map(); done.forEach((d, w) => d.foes.forEach((m, j) => { const k = say(m), o = said.get(k); if (o) o.play += y[w][j] / W; else said.set(k, { ...m, play:y[w][j] / W, set:w }) }));
+    return { moves, answers:[...said.values()].filter(m => m.play > .01).sort((a, b) => b.play - a.play), win:sum(T.map(M => Math.min(...M[0].map((_, j) => sum(x.map((p, i) => p * M[i][j])))))) / W, tried:sum(done.map(d => d.tried)), seconds:(performance.now() - t) / 1000 } }
 
   // Team preview: which four, and who leads
   async function lineups(d) {
@@ -91,4 +107,4 @@ const Net = (() => {
     M.forEach(r => { const c = r.filter(v => v !== null), m = sum(c) / c.length; r.forEach((v, j) => { if (v === null) r[j] = m }) });
     const { x, y, us, them } = Engine.solve(M), best = [[x, us], [y, them]];
     return { sides:top.map((l, s) => l.map((c, i) => ({ four:c.four, play:best[s][0][i], win:best[s][1][i] })).sort((a, b) => b.play - a.play || b.win - a.win)), seconds:(performance.now() - t) / 1000 } }
-  return { load, look, search, lineups, leads, stop, say, helpers:() => helpers.length } })();
+  return { load, look, search, unsure, lineups, leads, stop, say, helpers:() => helpers.length } })();
