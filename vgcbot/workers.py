@@ -50,6 +50,7 @@ class WorkerSetup:
     belief_frac: float = 0.0  # share of the network-against-network decisions kept there
     styles: dict | None = None  # {"learner" or a fixed opponent's name: the team style it brings}
     evolve: float | None = None  # fresh team variants every job: this share of the pool stays original
+    teach: dict | None = None  # vgcbot.mixed.Mixed's options: solve some of the learner's turns, for it to learn
 
 
 def _build(setup: WorkerSetup, state):
@@ -176,7 +177,8 @@ class BeliefGrab:
         self.rows = []
 
 
-def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch: dict | None, grab=None, abuser=None):
+def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch: dict | None, grab=None, abuser=None,
+                  teacher=None):
     """sim.play, and with `branch` settings, the learner's branch and search points played out after.
     Returns (results, sim stats, branch records, branch sim stats or None).
 
@@ -185,20 +187,20 @@ def branched_play(games, teams, *, concurrency: int, seed: int, learner, branch:
     from . import sim
 
     if not branch:
-        if abuser is not None:
+        if abuser is not None or teacher is not None:
             from .abuser import Hooks
 
-            grab = Hooks(abuser, grab)
+            grab = Hooks(teacher, abuser, grab)
         if grab is not None:
             results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed, hook=grab,
                                       fast=sim.fastobs.available())
         else:
             results, stats = sim.play(games, teams, concurrency=concurrency, seed=seed)
-        return results, stats, [], None
+        return results, stats, teacher.records if teacher is not None else [], None
     from .branch import Brancher, Support, branch_round
 
-    if abuser is not None:
-        raise ValueError("--abuse-frac does not go with --branch-frac or --search-frac")
+    if abuser is not None or teacher is not None:
+        raise ValueError("--abuse-frac and --teach-p do not go with --branch-frac or --search-frac")
     frac = branch["frac"]
     search_frac = branch.get("search_frac", 0.0) if branch.get("search_p", 0.0) > 0 else 0.0
     support = Support()
@@ -291,9 +293,15 @@ def _serve(conn, setup: WorkerSetup) -> None:
                 from .abuser import Abuser
 
                 abuser = Abuser(abuse, learner, seed=seed, threads=setup.threads)
+            teacher = None
+            if setup.teach:
+                from .mixed import Mixed
+
+                teacher = Mixed(learner, near=True, play=False, seed=seed, threads=setup.threads, **setup.teach)
             pool = job_pool if job_pool else evolver.pool(seed) if evolver is not None else teams
             results, stats, recs, bstats = branched_play(games, pool, concurrency=setup.concurrency, seed=seed,
-                                                         learner=learner, branch=setup.branch, grab=grab, abuser=abuser)
+                                                         learner=learner, branch=setup.branch, grab=grab, abuser=abuser,
+                                                         teacher=teacher)
             if grab is not None:
                 try:
                     grab.save(setup.belief_log, f"s{seed}")
@@ -313,7 +321,7 @@ class RolloutWorkers:
     def __init__(self, n: int, model, teams: list[str], *, mix: dict[str, float], concurrency: int,
                  device: str = "cpu", threads: int | None = None, max_batch: int = 512, branch: dict | None = None,
                  remote: bool = False, belief_log: str | None = None, belief_frac: float = 0.0,
-                 evolve: float | None = None, styles: dict | None = None):
+                 evolve: float | None = None, styles: dict | None = None, teach: dict | None = None):
         """remote: the workers' network games are played by the learner's process, on its
         device, batched across workers (pass `serve` to run()); the workers keep a local
         copy only for search."""
@@ -322,7 +330,7 @@ class RolloutWorkers:
         threads = threads or max(1, (os.cpu_count() or 1) // n)
         setup = WorkerSetup(model.cfg.to_dict(), dict(model.vocab_sizes), list(teams), dict(mix), concurrency,
                             device, threads, max_batch, dict(branch) if branch else None, remote,
-                            belief_log, belief_frac, evolve=evolve, styles=styles)
+                            belief_log, belief_frac, evolve=evolve, styles=styles, teach=teach)
         self.remote = remote
         self.gather_ms = 4.0  # how long the inference server waits for the other workers' requests
         self.served = {"requests": 0, "passes": 0, "rows": 0, "seconds": 0.0}

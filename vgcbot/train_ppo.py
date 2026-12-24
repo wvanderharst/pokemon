@@ -51,6 +51,7 @@ from .arena import DEFAULT_FORMAT, Seat, make_player, pick_device, play_pairs
 from .batcher import InferenceBatcher
 from .encoder import collate
 from .model import ModelConfig, add_smolgen, atomic_save, build_model, load_checkpoint, resume_smolgen, save_checkpoint, upgrade_training
+from .actions import N_ACTIONS
 from .policy import evaluate, joint_logits, opp_loss, preview_evaluate, to_torch
 from .servers import default_showdown_dir, start_local_servers, stop_servers
 from .support import ZeroAvoid, preview_table, preview_usage, support_table, support_usage, usage_rate
@@ -222,8 +223,11 @@ def heuristic_check(model, teams: list[str], n: int, it: int, search: bool = Tru
 
 # ------------------------------------------------------------------ update
 def belief_log_args(args, out) -> dict:
-    """RolloutWorkers' belief-model logging (vgcbot.belief_model): rows go to out/belief."""
+    """RolloutWorkers' further options: fresh team variants, the turns to solve (vgcbot.mixed), and the
+    belief model's logging (vgcbot.belief_model; rows go to out/belief)."""
     d = {"evolve": args.evolve_teams} if args.evolve_teams is not None else {}
+    if args.teach_p > 0:
+        d["teach"] = {"p": args.teach_p, "options": args.teach_options, "replies": args.teach_replies}
     if not args.belief_log_frac:
         return d
     return {**d, "belief_log": str(Path(out) / "belief"), "belief_frac": args.belief_log_frac}
@@ -414,6 +418,49 @@ def branch_update(model, opt, batches: list[dict], args, device) -> dict[str, fl
                     stats[f"branch_{kind}/kl"].append(float(ce - ent))
         stats[f"branch_{kind}/points"].append(P)
     return {k: float(np.mean(v)) for k, v in stats.items()}
+
+
+def teach_update(model, opt, recs: list[dict], args, device) -> dict[str, float]:
+    """The policy learns the mixes vgcbot.mixed calculated: cross-entropy from each mix to the policy
+    renormalised over the options that were tried (what it does with the others is PPO's business)."""
+    recs = [r for r in recs if r["kind"] == "mix"]
+    if len(recs) < 2:
+        return {}
+    model.train()
+    K = max(len(r["target"]) for r in recs)
+    pairs, target = np.zeros((len(recs), K), np.int64), np.zeros((len(recs), K), np.float32)
+    valid = np.zeros((len(recs), K), bool)
+    for i, r in enumerate(recs):
+        k = len(r["target"])
+        pairs[i, :k] = r["a1"] * N_ACTIONS + r["a2"]
+        target[i, :k], valid[i, :k] = r["target"], True
+    obs = collate([r["obs"] for r in recs])
+    kls = []
+    for _ in range(args.teach_epochs):
+        perm = np.random.permutation(len(recs))
+        epoch = []
+        for s in range(0, len(recs), args.teach_minibatch):
+            idx = perm[s : s + args.teach_minibatch]
+            if len(idx) < 2:
+                continue
+            o = to_torch({k: v[idx] for k, v in obs.items()}, device)
+            ok = torch.as_tensor(valid[idx], device=device)
+            t = torch.as_tensor(target[idx], device=device)
+            with amp.autocast(device):
+                h, mv = model.encode(o)
+                lj, _ = joint_logits(model, h, mv, o)
+            lp = lj.float().gather(1, torch.as_tensor(pairs[idx], device=device)).masked_fill(~ok, -1e9)
+            kl = (t * (t.clamp(min=1e-12).log() - F.log_softmax(lp, 1)).masked_fill(~ok, 0.0)).sum(1).mean()
+            opt.zero_grad(set_to_none=True)
+            (args.teach_coef * kl).backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
+            opt.step()
+            epoch.append(kl.detach())
+        kls.append(float(torch.stack(epoch).mean()))
+    return {"teach/points": len(recs), "teach/kl_first": kls[0], "teach/kl": kls[-1],
+            # what the network's own odds, and the mix, are worth against their best reply in the tables
+            "teach/worst_before": float(np.mean([r["before"] for r in recs])),
+            "teach/worst_mix": float(np.mean([r["value"] for r in recs]))}
 
 
 def branch_settings(args, it: int | None = None) -> dict | None:
@@ -684,6 +731,14 @@ def main(argv=None):
     bp.add_argument("--branch-horizon", default="2",
                     help="score a turn's branch this many turns later with the value head ('end': play it out)")
     bp.add_argument("--branch-preview-horizon", default="3", help="the same for team previews, from turn 0")
+    bp.add_argument("--teach-p", type=float, default=0.0,
+                    help="solve this share of the learner's turns as a small game (vgcbot.mixed): the mix that holds "
+                         "up best against an opponent who knows it, which the policy then learns (0: off)")
+    bp.add_argument("--teach-options", type=int, default=6, help="our options in that game (a few more where they are alike)")
+    bp.add_argument("--teach-replies", type=int, default=14, help="theirs: half the likeliest, half drawn from the rest")
+    bp.add_argument("--teach-coef", type=float, default=1.0)
+    bp.add_argument("--teach-epochs", type=int, default=2)
+    bp.add_argument("--teach-minibatch", type=int, default=256)
     bp.add_argument("--search-frac", type=float, default=0.0,
                     help="share of the learner's games with search points (0: off): turn decisions searched one turn "
                          "ahead over the policy's most likely pairs; the branch loss moves the policy towards the best")
@@ -780,6 +835,8 @@ def main(argv=None):
 
     if args.abuse_frac > 0 and (args.engine != "pikapro" or args.workers < 1 or args.branch_frac > 0 or args.search_frac > 0):
         raise SystemExit("--abuse-frac needs --engine pikapro and --workers, without --branch-frac and --search-frac")
+    if args.teach_p > 0 and (args.engine != "pikapro" or args.workers < 1 or args.branch_frac > 0 or args.search_frac > 0):
+        raise SystemExit("--teach-p needs --engine pikapro and --workers, without --branch-frac and --search-frac")
     if args.vs and args.engine != "pikapro":
         raise SystemExit("--vs needs --engine pikapro")
     def frozen_opponent(path):
@@ -942,6 +999,8 @@ def main(argv=None):
             if (executor is not None and it < args.iters and it + 1 != args.search_start):
                 pending = (it + 1, rollout(workers, it + 1))  # the next battles, while this update runs
             t1 = time.time()
+            taught = [r for r in recs if r["kind"] == "mix"]
+            recs = [r for r in recs if r["kind"] != "mix"]
             targets = branch_targets(model, recs, args, device) if recs else []
             mcoef = 0.0
             if args.magnet_coef > 0:
@@ -962,6 +1021,8 @@ def main(argv=None):
                                magnet=magnet, mcoef=mcoef)
             if targets:
                 stats.update(branch_update(model, opt, targets, args, device))
+            if taught:
+                stats.update(teach_update(model, opt, taught, args, device))
             za_used, zap_used = args.za_coef, args.za_preview_coef
             if args.za_adapt:
                 za.update(support.get("rate"), stats.get("turn/entropy"))

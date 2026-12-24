@@ -113,19 +113,31 @@ def _add(s, n, ours, theirs, **kw):
 
 def scan(counted, n, ours, theirs) -> np.ndarray:
     """[ours, theirs]: our win chance with average damage, both seats' view; nan: not playable."""
+    return scan_many(counted, [(n, ours, theirs)])[0]
+
+
+def scan_many(counted, jobs) -> list[np.ndarray]:
+    """`scan` of several positions, (node, ours, theirs) each, in the same passes of the network."""
     from .counted import rust_search
 
-    s = rust_search(counted.batcher, lambda s: _add(s, n, ours, theirs, count=False, average=True), counted.threads)
+    if not jobs:
+        return []
+
+    def add(s):
+        for n, ours, theirs in jobs:
+            _add(s, n, ours, theirs, count=False, average=True)
+
+    s = rust_search(counted.batcher, add, counted.threads)
     counted.copies += s.copies
     batch = s.values(both=True)
     v = iter(np.array(counted.batcher.run_arrays("value", batch) if batch is not None else []).reshape(-1, 2))
-    out = np.full((len(ours), len(theirs)), np.nan)
-    for _, c, o, _, r in s.leaves():
+    out = [np.full((len(ours), len(theirs)), np.nan) for _, ours, theirs in jobs]
+    for k, c, o, _, r in s.leaves():
         if r is None:
             a, b = next(v)
-            out[c, o] = (a + 1 - b) / 2
+            out[k][c, o] = (a + 1 - b) / 2
         elif r >= 0:
-            out[c, o] = r
+            out[k][c, o] = r
     return out
 
 
