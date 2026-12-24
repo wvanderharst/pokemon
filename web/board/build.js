@@ -1,0 +1,58 @@
+// The team builder: search a Pokémon, get its usual tournament set, change what you want. Lists: dex.json
+// (scripts/export_builder.js). A team being built is a list of sets in the side's `draft`.
+const Builder = (() => {
+  const KEYS = ["HP","Atk","Def","SpA","SpD","Spe"], SHORT = { atk:"Atk", def:"Def", spa:"SpA", spd:"SpD", spe:"Spe" };
+  let dex, by, full; const $ = (t, p = {}, ...kids) => { const e = Object.assign(document.createElement(t), p); e.append(...kids); return e };
+  const plain = x => x.normalize("NFD").toLowerCase().replace(/[^a-z0-9 ]/g, ""), tight = x => plain(x).replace(/ /g, "");
+  async function load() { const r = await fetch("dex.json"); if (!r.ok) throw Error("The list of Pokémon didn't load. Reload the page."); dex = await r.json(); by = new Map(dex.mons.map(m => [m.n, m]));
+    full = new Map([...dex.items, ...dex.moves, ...dex.mons.flatMap(m => [m.n, ...m.a])].map(x => [tight(x), x])) }  // the engine writes teams without spaces
+
+  // what fits the letters typed: names that start with them, then a later word that does, then anywhere; each in the list's own order
+  function find(list, q) { const w = tight(q); if (!w) return list;
+    const rank = x => { const n = tight(x.v); return n.startsWith(w) ? 0 : plain(x.v.replace(/-/g, " ")).split(" ").some(p => p.startsWith(w)) ? 1 : n.includes(w) ? 2 : x.also && tight(x.also).startsWith(w) ? 3 : 9 };
+    return list.map((x, i) => [rank(x), i, x]).filter(x => x[0] < 9).sort((a, b) => a[0] - b[0] || a[1] - b[1]).map(x => x[2]) }
+  let ids = 0;
+  function search(label, value, list, pick, hint = "") {
+    const id = "find" + ++ids, input = $("input", { type:"text", value, placeholder:hint, autocomplete:"off", spellcheck:false }), box = $("div", { className:"found", id, hidden:true }); let hits = [], on = 0;
+    for (const [k, v] of [["role","combobox"],["aria-label",label],["aria-expanded","false"],["aria-controls",id],["aria-autocomplete","list"],["autocapitalize","off"]]) input.setAttribute(k, v); box.setAttribute("role", "listbox");
+    const mark = () => [...box.children].forEach((b, i) => { b.setAttribute("aria-selected", i == on); if (i == on) { input.setAttribute("aria-activedescendant", b.id); b.scrollIntoView({ block:"nearest" }) } });
+    const show = q => { hits = find(list(), q).slice(0, 40); on = 0; input.removeAttribute("aria-activedescendant");
+      box.replaceChildren(...(hits.length ? hits.map((x, i) => { const b = $("div", { id:id + "-" + i, onclick:() => pick(x.v) }, x.v || "None", x.also ? $("small", { textContent:x.also }) : ""); b.setAttribute("role", "option"); b.setAttribute("aria-selected", "false"); return b }) : [$("p", { className:"dim", textContent:"Nothing found." })]));
+      box.hidden = false; box.scrollTop = 0; input.setAttribute("aria-expanded", "true") };
+    const hide = () => { box.hidden = true; input.value = value; input.setAttribute("aria-expanded", "false") };
+    box.onmousedown = e => e.preventDefault();  // the input keeps the focus while the list is used
+    input.onfocus = () => { input.select(); show("") }; input.onclick = () => { if (box.hidden) show("") }; input.oninput = () => show(input.value); input.onblur = hide;
+    input.onkeydown = e => { if (e.key == "Escape") { hide(); return } if (e.key == "Enter") { e.preventDefault(); if (!box.hidden && hits[on]) pick(hits[on].v); return }
+      if (e.key == "ArrowDown" || e.key == "ArrowUp") { e.preventDefault(); if (box.hidden) show(""); else on = Math.max(0, Math.min(hits.length - 1, on + (e.key == "ArrowDown" ? 1 : -1))); mark() } };
+    return $("div", { className:"find" }, input, box) }
+
+  const usual = (name, sets) => { const m = by.get(name), held = new Set(sets.map(s => s.item)), [nature, sp] = (m.s || "Serious|").split("|"), x = sp.split(",");
+    return { name, item:m.i.find(i => !held.has(i)) || "", ability:m.a[0], moves:[0,1,2,3].map(k => k < m.k ? dex.moves[m.m[k]] : ""), nature, sp:KEYS.map((_, i) => +x[i] || 0) } };
+  const pack = sets => sets.map(s => [s.name, "", s.item, s.ability, s.moves.filter(Boolean).join(","), s.nature, s.sp.map(x => x || "").join(","), "", "", "", "50", ""].join("|")).join("]");
+  const unpack = text => text.split("]").map(t => { const f = t.split("|"), x = (f[6] || "").split(","), mv = f[4].split(","); const name = x => full.get(tight(x || "")) || x || ""; return { name:name(f[1] || f[0]), item:name(f[2]), ability:name(f[3]), moves:[0,1,2,3].map(k => name(mv[k])), nature:f[5] || "Serious", sp:KEYS.map((_, i) => +x[i] || 0) } });
+  const say = s => { const n = dex.natures.find(x => x[0] == s.nature); return s.nature + (n && n[1] ? ` (+${SHORT[n[1]]}, -${SHORT[n[2]]})` : "") };
+  const twice = l => { const x = l.find((v, i) => v && l.indexOf(v) != i); return x ? `${x} is on two Pokémon; a team can have it once.` : "" };
+  const wrong = sets => sets.length < 6 ? `${6 - sets.length} more to go: a team has six.` : sets.map(s => s.moves.some(Boolean) ? "" : `${s.name} has no moves yet.`).find(Boolean) || twice(sets.map(s => s.item)) || "";
+
+  // the empty places: the most used Pokémon that aren't in the team yet
+  const rest = sets => { for (const m of dex.mons) { if (sets.length > 5) break; if (!sets.some(s => s.name.split("-")[0] == m.n.split("-")[0])) sets.push(usual(m.n, sets)) } };
+  // draw(sets, changed): the editor; `changed(focus)` saves and draws again, with the focus on the field of that name
+  function draw(sets, who, changed) {
+    const grid = $("div", { className:"mons" }), field = (key, el) => { el.dataset.key = key; return el };
+    sets.forEach((s, i) => { const m = by.get(s.name), taken = new Set(sets.filter(x => x !== s).map(x => x.item)), at = i + "-", set = (k, f) => v => { f(v); changed(at + k) };
+      const stones = new Set(dex.stones), first = m ? m.i : [], items = () => { const mine = new Set(first); return [...first.map(v => ({ v, also:taken.has(v) ? "already used" : stones.has(v) ? "Mega Stone" : "often used" })), { v:"" }, ...dex.items.filter(v => !mine.has(v)).map(v => ({ v, also:taken.has(v) ? "already used" : stones.has(v) ? "Mega Stone of another Pokémon" : "" }))] };
+      const moves = k => () => [...(m ? m.m.map((x, j) => ({ v:dex.moves[x], also:j < m.k ? "often used" : "" })) : dex.moves.map(v => ({ v }))).filter(x => !s.moves.some((y, j) => j != k && y == x.v)), { v:"" }];
+      const total = s.sp.reduce((a, b) => a + b, 0), ability = $("select"), nature = $("select"); ability.setAttribute("aria-label", s.name + ": ability"); nature.setAttribute("aria-label", s.name + ": nature");
+      for (const a of m && m.a.includes(s.ability) ? m.a : [s.ability, ...(m ? m.a : [])]) ability.append($("option", { value:a, textContent:a })); ability.value = s.ability; ability.onchange = () => { s.ability = ability.value; changed(at + "ability") };
+      for (const n of dex.natures) nature.append($("option", { value:n[0], textContent:say({ nature:n[0] }) })); nature.value = s.nature; nature.onchange = () => { s.nature = nature.value; changed(at + "nature") };
+      const more = $("details", { className:"more", open:!!s.open }, $("summary", { textContent:`${say(s)}, ${KEYS.map((k, j) => s.sp[j] ? s.sp[j] + " " + k : "").filter(Boolean).join(" / ") || "no stat points"}` }),
+        $("label", { className:"wide" }, "Nature", field(at + "nature", nature)), $("div", { className:"points" }, ...KEYS.map((k, j) => { const n = field(at + "sp" + j, $("input", { type:"number", min:0, max:32, value:s.sp[j] })); n.onchange = () => { s.sp[j] = Math.max(0, Math.min(32, Math.round(+n.value) || 0)); changed(at + "sp" + (j + 1)) }; return $("label", {}, k, n) })),
+        $("p", { className:total > 66 ? "err" : "dim", textContent:`${total} of 66 stat points` })); more.ontoggle = () => { s.open = more.open };
+      const drop = $("button", { textContent:"Remove", onclick:() => { sets.splice(i, 1); changed("add") } }); drop.setAttribute("aria-label", "Remove " + s.name);
+      grid.append($("div", { className:"mon" }, $("div", { className:"top" }, $("b", { textContent:s.name }), drop),
+        $("label", { className:"wide" }, "Item", field(at + "item", search(s.name + ": item", s.item, items, set("item", v => s.item = v), "No item"))), $("label", { className:"wide" }, "Ability", field(at + "ability", ability)),
+        $("div", { className:"wide" }, "Moves", ...s.moves.map((x, k) => field(at + "move" + k, search(`${s.name}: move ${k + 1}`, x, moves(k), set("move" + k, v => s.moves[k] = v), "Move " + (k + 1))))), more)) });
+    const add = sets.length < 6 ? field("add", search(who + ": add a Pokémon", "", () => dex.mons.filter(m => !sets.some(s => s.name == m.n)).map(m => ({ v:m.n, also:m.t.join(", ") })), v => { sets.push(usual(v, sets)); changed("add") }, sets.length ? "Add a Pokémon" : "Search a Pokémon")) : "";
+    return [grid, add] }
+  return { load, draw, rest, pack, unpack, wrong, usual, find, get dex() { return dex } };
+})();

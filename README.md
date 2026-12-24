@@ -462,7 +462,9 @@ has a secret code, kept in `board.code`; delete that file and restart for a new 
 a phone too. "Ask the network" shows its first idea at once, then searches as the secure search does
 (`net.js`): our likeliest moves against every legal reply, spread over a few web workers, with a
 progress bar. With nobody on the field it searches the leads. The simple heuristic is there as a
-second opinion. Write the network's file (17 MB, not in the repository) with
+second opinion. Teams are built by searching Pokémon, items and moves (`build.js`; a new Pokémon gets
+its most used tournament set), pasted as text, or drawn from the tournament teams. The builder's lists
+come from `node scripts/export_builder.js ../vgc_deps/pokemon-showdown web/board/dex.json`. Write the network's file (17 MB, not in the repository) with
 `python scripts/export_web_net.py <checkpoint> web/board/net.b64.txt`, then serve the folder with any
 web server. Its weights are rounded to 8 bits, which moves win chances by about 0.1 to 0.2 points;
 `tests/test_web_net.py` holds the page's network against PyTorch's.

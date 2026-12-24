@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>VGC analysis board</title>
-<meta name="claude:search" content="An analysis board for Pokémon VGC doubles (Champions). Paste two teams, set up a position, choose the moves of both sides and see the board after a turn with average luck. A trained neural network suggests moves for both sides at once, then searches for the mix of moves that is hardest to punish, with a progress bar. A simple rule-based bot gives a second opinion. Like a chess analysis board.">
+<meta name="claude:search" content="An analysis board for Pokémon VGC doubles (Champions). Search Pokémon, items and moves to build two teams (or paste them), set up a position, choose the moves of both sides and see the board after a turn with average luck. A trained neural network suggests moves for both sides at once, then searches for the mix of moves that is hardest to punish, with a progress bar. A simple rule-based bot gives a second opinion. Like a chess analysis board.">
 <style>
 :root { --bg:#eef1f0; --panel:#fff; --ink:#17211f; --dim:#5c6b67; --line:#cfd8d5; --us:#0f6b5c; --them:#a63d2f; --soft:#e3eeeb; --bar:#0f6b5c; }
 @media (prefers-color-scheme: dark) { :root { --bg:#121816; --panel:#1b2321; --ink:#e6edeb; --dim:#9aaba6; --line:#33403c; --us:#58c4ae; --them:#ee8b7c; --soft:#22302c; --bar:#58c4ae; } }
@@ -39,6 +39,11 @@ label { display:inline-flex; gap:5px; align-items:center }
 .stages label { flex-direction:column; gap:0; font-size:12px; color:var(--dim); align-items:stretch } .stages select { padding:2px }
 .field-row { display:flex; flex-wrap:wrap; gap:10px 18px } .turns { width:58px }
 #side { position:sticky; top:12px; max-height:calc(100vh - 24px); overflow:auto }
+.find { position:relative } .find input { width:100% } .found { border:1px solid var(--line); border-radius:6px; margin:3px 0 6px; max-height:250px; overflow:auto; background:var(--panel) } .found div { padding:9px 10px; cursor:pointer; display:flex; justify-content:space-between; gap:10px; font-weight:400; color:var(--ink) } .found div:hover, .found [aria-selected=true] { background:var(--soft) } .found p { margin:8px 10px }
+.found small, .mon .found small { margin:0; color:var(--dim); text-align:right } .mon .wide { display:block; font-size:12px; color:var(--dim); margin-top:6px } .mon .wide select { width:100%; color:var(--ink) } .mon .wide input { color:var(--ink); margin-bottom:4px } .wide input, .wide select { font-size:15px }
+.top { display:flex; justify-content:space-between; gap:8px; align-items:center } .points { display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-top:6px } .points label { flex-direction:column; align-items:stretch; gap:0; font-size:12px; color:var(--dim) } .mon .points input { width:100%; color:var(--ink) }
+.mons + .find { margin-top:10px } .paste { border:0; padding:0 } .paste summary { font-weight:400; color:var(--dim); margin-bottom:6px }
+@media (max-width:1000px) { .mon .wide input, .mon .wide select, .points input { font-size:16px } }
 .more { margin-top:8px; border:0; padding:0 } .more summary { font-weight:400; color:var(--dim) } .more.set summary { color:var(--ink); font-weight:600 }
 .big { font-size:19px; font-weight:650; margin:2px 0 4px; line-height:1.3 }
 .move { margin:9px 0 } .move div:first-child { display:flex; justify-content:space-between; gap:10px } .move span { font-variant-numeric:tabular-nums; white-space:nowrap }
@@ -61,6 +66,7 @@ label { display:inline-flex; gap:5px; align-items:center }
 </main>
 <script src="engine.js"></script>
 <script src="net.js"></script>
+<script src="build.js"></script>
 <script>
 const STATS = [["atk","Atk"],["def","Def"],["spa","SpA"],["spd","SpD"],["spe","Spe"],["accuracy","Acc"],["evasion","Eva"]];
 const CONDS = [["tailwind","Tailwind",4],["reflect","Reflect",8],["lightscreen","Light Screen",8],["auroraveil","Aurora Veil",8]];
@@ -77,7 +83,9 @@ const opt = (list, v, set, extra = {}) => { const s = $("select", extra); for (c
 const tick = (text, v, set) => { const c = $("input", { type:"checkbox", checked:v }); c.onchange = () => { set(c.checked); edited() }; return $("label", {}, c, text) };
 const num = (v, min, max, set, label, cls = "") => { const i = $("input", { type:"number", value:v, min, max, className:cls }); i.setAttribute("aria-label", label);
   i.onchange = () => { set(Math.max(min, Math.min(max, +i.value || 0))); edited() }; return i };
-function setTeam(s, t) { B.sides[s].team = t; B.sides[s].mons = t.mons.map(blankMon); B.past = []; edited() }
+// An edited team keeps the position of the Pokémon that stayed; what no longer fits them is cleared.
+function setTeam(s, t) { const S = B.sides[s], old = S.draft && S.team ? S.team.mons.map((m, i) => [m, S.mons[i]]) : []; delete S.draft; S.team = t;
+  S.mons = t.mons.map(m => { const x = old.find(o => o[0].name == m.name); if (!x) return blankMon(); const M = x[1]; if (!m.mega) M.mega = false; if (x[0].item != m.item) M.item = true; if (x[0].moves.join() != m.moves.join()) Object.assign(M, { last:"", encore:["",2], disable:["",3] }); return M }); B.past = []; edited() }
 
 const unfolded = {};
 function drawSide(s) {
@@ -86,10 +94,16 @@ function drawSide(s) {
   const err = $("p", { className:"err" });
   const fill = async (f) => { err.textContent = ""; try { setTeam(s, await f()) } catch (e) { err.textContent = e.message } };
   head.append($("button", { textContent:"Random tournament team", onclick:() => fill(() => Engine.sample()) }));
-  if (!S.team) {
+  if (S.draft || !S.team) {
+    const sets = S.draft || (S.draft = []), redraw = key => { save(); drawSide(s); const f = key && el.querySelector(`[data-key="${key}"]`), to = f && (f.matches("input, select") ? f : key == "add" ? null : f.querySelector("input")); if (to && !to.closest(".find")) to.focus() };
+    const [grid, add] = Builder.draw(sets, who, redraw), hint = Builder.wrong(sets), use = $("button", { className:"main", textContent:"Use this team", disabled:!!hint, onclick:() => fill(() => Engine.team(Builder.pack(sets))) });
+    el.append($("p", { className:"dim", textContent:sets.length ? "Each Pokémon starts with its most used tournament set. Tap anything to change it." : "Search the Pokémon one by one. Each starts with its most used tournament set, which you can change." }), ...(sets.length ? [grid] : []), add);
+    if (sets.length || S.team) { const row = $("div", { className:"row", style:"margin-top:10px" }); if (sets.length) row.append(use); if (sets.length && sets.length < 6) row.append($("button", { textContent:"Fill the rest with popular Pokémon", onclick:() => { Builder.rest(sets); redraw() } })); if (S.team) row.append($("button", { textContent:"Cancel", onclick:() => { delete S.draft; redraw() } })); if (hint && sets.length) row.append($("span", { className:"dim", textContent:hint })); el.append(row) }
+    if (sets.length || S.team) { el.append(err); return }
     const t = $("textarea", { placeholder:"Paste a team from Showdown (Import/Export), as text (links can't be opened here)" }); t.setAttribute("aria-label", who + ": team");
-    el.append(t, $("div", { className:"row" }, $("button", { textContent:"Use this team", onclick:() => fill(() => Engine.team(t.value)) })), err); return }
-  head.append($("button", { textContent:"Other team", onclick:() => { S.team = null; S.mons = []; B.past = []; edited() } }));
+    el.append($("details", { className:"paste" }, $("summary", { textContent:"Or paste a team as text" }), t, $("div", { className:"row" }, $("button", { textContent:"Use this text", onclick:() => fill(() => Engine.team(t.value)) }))), err); return }
+  head.append($("button", { textContent:"Edit team", onclick:() => { S.draft = Builder.unpack(S.team.packed); save(); drawSide(s) } }));
+  head.append($("button", { textContent:"New team", onclick:() => { S.team = null; S.mons = []; B.past = []; edited() } }));
   if (S.team.note) el.append($("p", { className:"dim", textContent:S.team.note }));
   const grid = $("div", { className:"mons" });
   S.team.mons.forEach((m, i) => {
@@ -238,9 +252,9 @@ document.getElementById("go2").onclick = async e => {
   } catch (x) { res.append($("p", { className:"err", textContent:x.message })) }
   finally { go.disabled = false; go.textContent = "Second opinion: the simple heuristic" } };
 document.getElementById("swap").onclick = () => { B.sides.reverse(); B.past = []; edited() };
-document.getElementById("clear").onclick = () => { const t = B.sides.map(s => s.team); B = blank(); t.forEach((x, i) => { if (x) { B.sides[i].team = x; B.sides[i].mons = x.mons.map(blankMon) } }); edited() };
+document.getElementById("clear").onclick = () => { const t = B.sides.map(s => s.team), drafts = B.sides.map(s => s.draft); B = blank(); t.forEach((x, i) => { if (drafts[i]) B.sides[i].draft = drafts[i]; if (x) { B.sides[i].team = x; B.sides[i].mons = x.mons.map(blankMon) } }); edited() };
 document.querySelector("main").inert = true;
-Engine.load().then(() => { document.querySelector("main").inert = false; draw(); Net.load().catch(() => {}) }, e => { document.querySelector("main").prepend($("p", { className:"err", textContent:e.message })) });
+Promise.all([Engine.load(), Builder.load()]).then(() => { document.querySelector("main").inert = false; draw(); Net.load().catch(() => {}) }, e => { document.querySelector("main").prepend($("p", { className:"err", textContent:e.message })) });
 </script>
 </body>
 </html>
