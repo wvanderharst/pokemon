@@ -158,6 +158,7 @@ def build_batches(episodes: list[dict], gamma: float, lam: float, shaping: float
                 d["a1"].append(step["a1"])
                 d["a2"].append(step["a2"])
                 d["opp"].append(step.get("opp", np.full(2, -1, np.int64)))
+                d["own"].append(not step.get("mixed", False))
             else:
                 d["picks"].append(step["picks"])
 
@@ -228,6 +229,8 @@ def belief_log_args(args, out) -> dict:
     d = {"evolve": args.evolve_teams} if args.evolve_teams is not None else {}
     if args.teach_p > 0:
         d["teach"] = {"p": args.teach_p, "options": args.teach_options, "replies": args.teach_replies}
+    if args.mix_play > 0:
+        d["teach"] = {"p": args.mix_play, "options": args.teach_options, "replies": args.teach_replies, "play": True, "learn": True}
     if not args.belief_log_frac:
         return d
     return {**d, "belief_log": str(Path(out) / "belief"), "belief_frac": args.belief_log_frac}
@@ -261,7 +264,11 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
             continue
         n = len(data["logp"])
         adv = data["adv"]
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        # turns the search chose (--mix-play) teach the value and the opponent's action here; the policy learns
+        # their mixes in teach_update, not from the one option that was drawn
+        own = data["own"] if "own" in data else np.ones(n, np.float32)
+        kept = adv[own > 0] if own.any() else adv
+        adv = (adv - kept.mean()) / (kept.std() + 1e-8)
         for _ in range(args.epochs):
             perm = np.random.permutation(n)
             for s in range(0, n, args.minibatch):
@@ -272,6 +279,8 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                 old_logp = torch.as_tensor(data["logp"][idx], device=device)
                 ret = torch.as_tensor(data["ret"][idx], device=device)
                 a = torch.as_tensor(adv[idx], device=device)
+                w = torch.as_tensor(own[idx], device=device)
+                w = w / w.mean().clamp(min=1.0 / len(idx))  # so that a mean is over the network's own choices
                 with amp.autocast(device):
                     if kind == "turn":
                         a1 = torch.as_tensor(data["a1"][idx], device=device)
@@ -283,11 +292,11 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                 logp, ent = out.logp, out.entropy
                 mkl = None
                 ratio = torch.exp(logp - old_logp)
-                pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mean()
+                pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mul(w).mean()
                 vloss = F.binary_cross_entropy_with_logits(out.value_logit.float(), ret.clamp(0.0, 1.0))
                 za = out.zero_avoid.mean()
                 za_coef = args.za_coef if kind == "turn" else args.za_preview_coef
-                loss = pg + args.vf_coef * vloss - args.ent_coef * ent.mean() + za_coef * za
+                loss = pg + args.vf_coef * vloss - args.ent_coef * (ent * w).mean() + za_coef * za
                 if kind == "turn":
                     labels = torch.as_tensor(data["opp"][idx], device=device)
                     oloss, ohits, on = opp_loss(out.opp_logits, labels)
@@ -303,8 +312,8 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                 opt.step()
                 with torch.no_grad():  # one host sync per minibatch for all the stats
                     names = ["pg", "vloss", "entropy", "zero_avoid", "kl", "clipfrac"]
-                    vals = [pg, vloss, ent.mean(), za, (old_logp - logp).mean(),
-                            ((ratio - 1).abs() > args.clip).float().mean()]
+                    vals = [pg, vloss, ent.mean(), za, ((old_logp - logp) * w).mean(),
+                            (((ratio - 1).abs() > args.clip).float() * w).mean()]
                     if kind == "turn":
                         names += ["opp_hits", "opp_n"]
                         vals += [ohits, on]
@@ -422,11 +431,14 @@ def branch_update(model, opt, batches: list[dict], args, device) -> dict[str, fl
 
 def teach_update(model, opt, recs: list[dict], args, device) -> dict[str, float]:
     """The policy learns the mixes vgcbot.mixed calculated: cross-entropy from each mix to the policy
-    renormalised over the options that were tried (what it does with the others is PPO's business)."""
+    renormalised over the options that were tried (what it does with the others is PPO's business). Records with
+    "mass" (--mix-play) have the others as one more option, which keeps the chance it had: PPO skips those turns."""
     recs = [r for r in recs if r["kind"] == "mix"]
     if len(recs) < 2:
         return {}
     model.train()
+    whole = "mass" in recs[0]
+    mass = np.array([r.get("mass", 1.0) for r in recs], np.float32)
     K = max(len(r["target"]) for r in recs)
     pairs, target = np.zeros((len(recs), K), np.int64), np.zeros((len(recs), K), np.float32)
     valid = np.zeros((len(recs), K), bool)
@@ -449,7 +461,14 @@ def teach_update(model, opt, recs: list[dict], args, device) -> dict[str, float]
             with amp.autocast(device):
                 h, mv = model.encode(o)
                 lj, _ = joint_logits(model, h, mv, o)
-            lp = lj.float().gather(1, torch.as_tensor(pairs[idx], device=device)).masked_fill(~ok, -1e9)
+            if whole:
+                q = F.log_softmax(lj.float(), 1).gather(1, torch.as_tensor(pairs[idx], device=device)).masked_fill(~ok, -1e9)
+                rest = torch.log1p(-q.exp().sum(1, keepdim=True).clamp(max=1 - 1e-6))
+                left = torch.as_tensor(mass[idx], device=device)[:, None]
+                lp, t = torch.cat([q, rest], 1), torch.cat([t * left, 1 - left], 1)
+                ok = torch.cat([ok, torch.ones_like(ok[:, :1])], 1)
+            else:
+                lp = lj.float().gather(1, torch.as_tensor(pairs[idx], device=device)).masked_fill(~ok, -1e9)
             kl = (t * (t.clamp(min=1e-12).log() - F.log_softmax(lp, 1)).masked_fill(~ok, 0.0)).sum(1).mean()
             opt.zero_grad(set_to_none=True)
             (args.teach_coef * kl).backward()
@@ -734,6 +753,9 @@ def main(argv=None):
     bp.add_argument("--teach-p", type=float, default=0.0,
                     help="solve this share of the learner's turns as a small game (vgcbot.mixed): the mix that holds "
                          "up best against an opponent who knows it, which the policy then learns (0: off)")
+    bp.add_argument("--mix-play", type=float, default=0.0,
+                    help="play this share of the learner's turns with that mix (the abuser is told it), learn the win "
+                         "chances from those games, and teach the policy the mixes (0: off)")
     bp.add_argument("--teach-options", type=int, default=6, help="our options in that game (a few more where they are alike)")
     bp.add_argument("--teach-replies", type=int, default=14, help="theirs: half the likeliest, half drawn from the rest")
     bp.add_argument("--teach-coef", type=float, default=1.0)
@@ -835,8 +857,10 @@ def main(argv=None):
 
     if args.abuse_frac > 0 and (args.engine != "pikapro" or args.workers < 1 or args.branch_frac > 0 or args.search_frac > 0):
         raise SystemExit("--abuse-frac needs --engine pikapro and --workers, without --branch-frac and --search-frac")
-    if args.teach_p > 0 and (args.engine != "pikapro" or args.workers < 1 or args.branch_frac > 0 or args.search_frac > 0):
-        raise SystemExit("--teach-p needs --engine pikapro and --workers, without --branch-frac and --search-frac")
+    if args.teach_p > 0 and args.mix_play > 0:
+        raise SystemExit("--mix-play teaches already: leave out --teach-p")
+    if max(args.teach_p, args.mix_play) > 0 and (args.engine != "pikapro" or args.workers < 1 or args.branch_frac > 0 or args.search_frac > 0):
+        raise SystemExit("--teach-p and --mix-play need --engine pikapro and --workers, without --branch-frac and --search-frac")
     if args.vs and args.engine != "pikapro":
         raise SystemExit("--vs needs --engine pikapro")
     def frozen_opponent(path):

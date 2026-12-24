@@ -50,7 +50,7 @@ class WorkerSetup:
     belief_frac: float = 0.0  # share of the network-against-network decisions kept there
     styles: dict | None = None  # {"learner" or a fixed opponent's name: the team style it brings}
     evolve: float | None = None  # fresh team variants every job: this share of the pool stays original
-    teach: dict | None = None  # vgcbot.mixed.Mixed's options: solve some of the learner's turns, for it to learn
+    teach: dict | None = None  # vgcbot.mixed.Mixed's options: solve some of the learner's turns, for it to learn (or play)
 
 
 def _build(setup: WorkerSetup, state):
@@ -288,16 +288,17 @@ def _serve(conn, setup: WorkerSetup) -> None:
             torch.manual_seed(seed)
             games = sim.mixed_games(setup.mix, n_battles, learner, lambda: league[random.choice(names)] if names else None, builtin)
             grab = BeliefGrab(setup.belief_frac, seed) if setup.belief_log and setup.belief_frac > 0 else None
-            abuser = None
-            if abuse is not None:
-                from .abuser import Abuser
-
-                abuser = Abuser(abuse, learner, seed=seed, threads=setup.threads)
             teacher = None
             if setup.teach:
                 from .mixed import Mixed
 
-                teacher = Mixed(learner, near=True, play=False, seed=seed, threads=setup.threads, **setup.teach)
+                teacher = Mixed(learner, seed=seed, threads=setup.threads, **{"near": True, "play": False, **setup.teach})
+            abuser = None
+            if abuse is not None:
+                from .abuser import Abuser
+
+                abuser = Abuser(abuse, learner, seed=seed, threads=setup.threads,
+                                known=teacher.known if teacher is not None and teacher.play else None)
             pool = job_pool if job_pool else evolver.pool(seed) if evolver is not None else teams
             results, stats, recs, bstats = branched_play(games, pool, concurrency=setup.concurrency, seed=seed,
                                                          learner=learner, branch=setup.branch, grab=grab, abuser=abuser,

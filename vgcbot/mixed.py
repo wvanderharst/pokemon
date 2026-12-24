@@ -62,17 +62,20 @@ def solve_near(table, prior, *, beta: float = 0.02, foe: float = 0.01, step: flo
 class Mixed:
     """A sim.play hook that solves turns of `agent`. play: it plays the mix. Otherwise it leaves the game alone
     and keeps what it found in `records`, for the network to learn (train_ppo --teach-p): a share `p` of the
-    turns, {"obs", "a1", "a2" (the options), "target" (the mix), "prior", "value", "table"}. near: solve_near's mix."""
+    turns, {"obs", "a1", "a2" (the options), "target" (the mix), "prior", "value", "table"}. near: solve_near's mix.
+    learn: it plays the mix and keeps it as well (train_ppo --mix-play). The turn then goes into the agent's episode
+    as "mixed", so that the win chances are learned from games played with the search, and the record has "mass",
+    the chance the network gave the options together: what is left for the others should stay as it was."""
 
     fast = True
 
     def __init__(self, agent: Agent, *, options: int = 8, other: int = 3, replies: int = 20, pure: bool = False,
-                 near: bool = False, play: bool = True, p: float = 1.0, seed: int = 0, threads: int = 1):
+                 near: bool = False, play: bool = True, learn: bool = False, p: float = 1.0, seed: int = 0, threads: int = 1):
         if not available():
             raise RuntimeError("the calculated mix needs pikapro with the search in Rust (scripts/build_pikapro.sh)")
         self.agent, self.me = agent, quiet(agent)
         self.k, self.other, self.n, self.pure, self.near = options, other, replies, pure, near
-        self.play, self.p = play, p
+        self.play, self.learn, self.p = play, learn, p
         self.rng = random.Random(seed ^ 0x313C)
         self.search = Counted(agent.batcher, seed=seed, threads=threads)
         self.known: dict = {}  # (id of the match, side) -> (pairs, their chances) of this round, when played
@@ -97,15 +100,16 @@ class Mixed:
         views = [fast_obs(m, s) for m, s in todo]
         nets = expand(self.agent.batcher, [o for v, n in zip(views, nodes) for o in (fastobs.strip(v), n.opp_obs)], 128)
         jobs = []
-        for (m, s), n, mine, (cands, prior, _), (theirs, _, _) in zip(todo, nodes, views, nets[::2], nets[1::2]):
+        for (m, s), n, mine, (cands, prior, v), (theirs, _, _) in zip(todo, nodes, views, nets[::2], nets[1::2]):
+            odds = dict(zip(cands, prior))
             cands, prior = spare_partner(mine, cands, prior, self.k, self.other)
             if len(cands) < 2:
                 continue
             likely, _ = spare_partner(n.opp_obs, theirs, np.ones(len(theirs)), self.n // 2)
             rest = [c for c in replies(n.opp_obs) if c not in set(likely)]
             foes = likely + self.rng.sample(rest, min(self.n - len(likely), len(rest)))
-            jobs.append((m, s, n, mine, cands, prior, foes))
-        for (m, s, n, mine, cands, prior, _), t in zip(jobs, scan_many(self.search, [(j[2], j[4], j[6]) for j in jobs])):
+            jobs.append((m, s, n, mine, cands, prior, foes, odds, v))
+        for (m, s, n, mine, cands, prior, _, odds, v), t in zip(jobs, scan_many(self.search, [(j[2], j[4], j[6]) for j in jobs])):
             rows, cols = ~np.isnan(t).all(1), ~np.isnan(t).all(0)
             if rows.sum() < 2 or not cols.any():
                 continue
@@ -117,10 +121,17 @@ class Mixed:
             self.support.append(int((x > 0.05).sum()))
             if self.play:
                 self.known[id(m), s] = [(c, float(q)) for c, q in zip(cands, x) if q > 0]
-                m.planned[s] = fastobs.choice(mine, *self.rng.choices(cands, weights=x.tolist())[0])
-            else:
+                a1, a2 = self.rng.choices(cands, weights=x.tolist())[0]
+                m.planned[s] = fastobs.choice(mine, a1, a2)
+                if self.learn:
+                    o = fastobs.strip(mine)
+                    m.record(s, {"kind": "turn", "obs": o, "a1": a1, "a2": a2, "logp": float(np.log(max(odds[a1, a2], 1e-12))),
+                                 "value": v, "phi": fastobs.potential(o), "turn": m.b.turn, "force": False, "mixed": True})
+            if self.learn or not self.play:
                 a = np.array(cands, np.int64)
                 self.records.append({"kind": "mix", "obs": fastobs.strip(mine), "a1": a[:, 0], "a2": a[:, 1],
                                      "target": x.astype(np.float32), "prior": prior.astype(np.float32),
                                      "value": value, "before": float((prior @ t).min()),
                                      "table": t.astype(np.float16)})
+                if self.learn:
+                    self.records[-1]["mass"] = float(min(1.0, sum(odds[c] for c in cands)))

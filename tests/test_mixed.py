@@ -81,3 +81,59 @@ def test_workers_solve_turns_and_the_network_learns_them():
     args = SimpleNamespace(teach_epochs=30, teach_minibatch=64, teach_coef=1.0, max_grad_norm=1.0)
     st = teach_update(model, torch.optim.Adam(model.parameters(), 3e-3), recs, args, torch.device("cpu"))
     assert st["teach/points"] == len(recs) and st["teach/kl"] < 0.8 * st["teach/kl_first"]
+
+
+def test_it_plays_its_mix_in_training_and_both_heads_learn():
+    from types import SimpleNamespace
+
+    from vgcbot.actions import N_ACTIONS
+    from vgcbot.encoder import collate
+    from vgcbot.policy import joint_logits, to_torch
+    from vgcbot.train_ppo import build_batches, ppo_update, teach_update
+    from vgcbot.workers import RolloutWorkers
+
+    torch.manual_seed(0)
+    model = build_model(TINY).eval()
+    teams = sim.usable_teams(load_pool("data/teams_tournament.packed")[:60])
+    w = RolloutWorkers(1, model, teams, mix={"self": 0.3, "abuse": 0.7}, concurrency=8, threads=1, remote=True,
+                       teach={"p": 1.0, "options": 4, "replies": 6, "play": True, "learn": True})
+    try:
+        eps, res, st, _, (recs, _) = w.run(model.state_dict(), [], 12, [5], serve={"learner": InferenceBatcher(model)})
+    finally:
+        w.close()
+    assert all(r.error is None for r in res)
+    steps = [s for e in eps for s in e["steps"]]
+    mixed_steps = [s for s in steps if s.get("mixed")]
+    assert len(mixed_steps) == len(recs) > 10 and len(mixed_steps) > 0.5 * sum(s["kind"] == "turn" for s in steps)
+    for e in eps:  # in the order they were played
+        turns = [s["turn"] for s in e["steps"] if s["kind"] == "turn"]
+        assert turns == sorted(turns) and e["steps"][0]["kind"] == "preview"
+
+    o = to_torch(collate([r["obs"] for r in recs]), torch.device("cpu"))
+
+    def chances():
+        with torch.no_grad():
+            h, mv = model.encode(o)
+            p = torch.softmax(joint_logits(model, h, mv, o)[0].float(), 1).numpy()
+            v = model.value(h).numpy()
+        return p, v, [p[i][r["a1"] * N_ACTIONS + r["a2"]] for i, r in enumerate(recs)]
+
+    p, v, on = chances()
+    for i, (s, r) in enumerate(zip(sorted(mixed_steps, key=lambda s: s["obs"]["mon_x"].tobytes()),
+                                   sorted(recs, key=lambda r: r["obs"]["mon_x"].tobytes()))):
+        assert (s["obs"]["mon_x"] == r["obs"]["mon_x"]).all()
+        assert (s["a1"], s["a2"]) in set(zip(r["a1"].tolist(), r["a2"].tolist()))
+    assert all(abs(r["mass"] - x.sum()) < 0.35 for r, x in zip(recs, on))  # of 128 pairs, of all here
+    args = SimpleNamespace(teach_epochs=30, teach_minibatch=64, teach_coef=1.0, max_grad_norm=1.0, epochs=1, minibatch=64,
+                           clip=0.2, za_coef=0.0, za_preview_coef=0.0, vf_coef=0.5, ent_coef=0.0, opp_coef=0.0)
+    turns, _ = build_batches(eps, 1.0, 0.95, 0.0)
+    assert int((turns["own"] == 0).sum()) == len(recs)
+
+    # PPO leaves the policy's choice in those turns alone
+    only = {k: ({a: b[turns["own"] == 0] for a, b in x.items()} if k == "obs" else x[turns["own"] == 0]) for k, x in turns.items()}
+    got = ppo_update(model, torch.optim.Adam(model.parameters(), 1e-4), [("turn", only)], args, torch.device("cpu"))
+    assert got["turn/pg"] == 0.0 and np.isfinite(got["turn/vloss"])
+    st = teach_update(model, torch.optim.Adam(model.parameters(), 3e-3), recs, args, torch.device("cpu"))
+    assert st["teach/kl"] < 0.8 * st["teach/kl_first"]
+    _, _, on = chances()
+    assert np.mean([abs(r["mass"] - x.sum()) for r, x in zip(recs, on)]) < 0.1  # the others keep their share
