@@ -60,7 +60,7 @@ const Builder = (() => {
       let g = list[0]; if (random && list.length) { let r = random() * list.reduce((a, x) => a + x.n, 0); g = list.find(x => (r -= x.n) < 0) || g }
       const base = usual(name, []), item = seen.item || (g ? g.item : (m ? m.i : []).find(free) || ""), [nature, sp] = g ? g.sp.split("|") : [base.nature, base.sp.join(",")]; if (item) taken.add(item);
       const more = [...new Set([...(g ? g.moves : []), ...(m ? m.m.map(x => dex.moves[x]) : [])])].filter(x => !known.includes(x)), x = sp.split(",");
-      return { name, item, ability:g ? g.ability : base.ability, moves:seen.moves.map(v => v || more.shift() || ""), nature, sp:KEYS.map((_, i) => +x[i] || 0) } }) }
+      return { name, item, ability:seen.ability || (g ? g.ability : base.ability), moves:seen.moves.map(v => v || more.shift() || ""), nature, sp:KEYS.map((_, i) => +x[i] || 0) } }) }
   // what was seen of one Pokémon; `now` is the set the board supposes, pick("item" or a move's place, what)
   function drawSeen(mon, now, pick) {
     const m = by.get(mon.name), first = m ? m.i : [], items = () => [{ v:"", also:"not seen" }, ...first.map(v => ({ v, also:"often used" })), ...dex.items.filter(v => !first.includes(v)).map(v => ({ v }))];
@@ -93,5 +93,5 @@ const Builder = (() => {
         $("div", { className:"wide" }, "Moves", ...s.moves.map((x, k) => field(at + "move" + k, search(`${s.name}: move ${k + 1}`, x, moves(k), set("move" + k, v => s.moves[k] = v), "Move " + (k + 1))))), spreads ? more : "")) });
     const add = sets.length < 6 ? field("add", search(who + ": add a Pokémon", "", () => dex.mons.filter(m => !sets.some(s => s.name == m.n)).map(m => ({ v:m.n, also:m.t.join(", ") })), v => { sets.push(usual(v, sets)); changed("add") }, HINT, { read:q => several(q, sets), add:l => { for (const x of l) { const u = usual(x.name, sets); if (x.item) u.item = x.item; sets.push(u) } changed("add") } })) : "";
     return [grid, add] }
-  return { load, draw, rest, guessed, unseen, stonesOf, suppose, drawSeen, adder, pack, unpack, wrong, usual, find, get dex() { return dex } };
+  return { get:name => by.get(name), load, draw, rest, guessed, unseen, stonesOf, suppose, drawSeen, adder, pack, unpack, wrong, usual, find, get dex() { return dex } };
 })();

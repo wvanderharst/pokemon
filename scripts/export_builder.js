@@ -22,7 +22,7 @@ for (const s of dex.species.all()) {
   const u = used[s.name], list = [...new Set([...top(u?.moves).filter(m => learn.has(m)), ...[...learn].sort()])].filter(m => at.has(m)); if (!list.length) continue;
   for (const [i, n] of Object.entries(u?.items || {})) itemUse[i] = (itemUse[i] || 0) + n;
   const stones = items.filter(i => i.megaStone && (typeof i.megaStone == "object" ? Object.keys(i.megaStone).includes(s.name) : i.megaEvolves == s.name)).map(i => i.name);
-  mons.push({ n:s.name, t:s.types, u:u?.n || 0, a:[...new Set([...top(u?.abilities), ...Object.values(s.abilities)])].filter(a => Object.values(s.abilities).includes(a)),
+  mons.push({ n:s.name, h:s.baseStats.hp, t:s.types, u:u?.n || 0, a:[...new Set([...top(u?.abilities), ...Object.values(s.abilities)])].filter(a => Object.values(s.abilities).includes(a)),
     i:[...new Set([...top(u?.items), ...stones])], m:list.map(m => at.get(m)), k:top(u?.moves).filter(m => learn.has(m)).length, s:top(u?.spreads)[0] || (s.baseStats.atk > s.baseStats.spa ? "Adamant|2,32,,,,32" : "Modest|2,,,32,,32"),
     ...(u ? { g:Object.values(u.sets).sort((a, b) => b.n - a.n).filter(g => g.moves.every(m => at.has(m))).slice(0, 16).map(g => [g.n, g.item, g.ability, g.moves.map(m => at.get(m)), top(g.spreads)[0]]) } : {}) }) }
 mons.sort((a, b) => b.u - a.u || (a.n < b.n ? -1 : 1));
