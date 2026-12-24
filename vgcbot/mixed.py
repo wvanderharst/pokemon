@@ -62,7 +62,7 @@ def solve_near(table, prior, *, beta: float = 0.02, foe: float = 0.01, step: flo
 class Mixed:
     """A sim.play hook that solves turns of `agent`. play: it plays the mix. Otherwise it leaves the game alone
     and keeps what it found in `records`, for the network to learn (train_ppo --teach-p): a share `p` of the
-    turns, {"obs", "a1", "a2" (the options), "target" (the mix), "prior", "value"}. near: solve_near's mix."""
+    turns, {"obs", "a1", "a2" (the options), "target" (the mix), "prior", "value", "table"}. near: solve_near's mix."""
 
     fast = True
 
@@ -122,4 +122,5 @@ class Mixed:
                 a = np.array(cands, np.int64)
                 self.records.append({"kind": "mix", "obs": fastobs.strip(mine), "a1": a[:, 0], "a2": a[:, 1],
                                      "target": x.astype(np.float32), "prior": prior.astype(np.float32),
-                                     "value": value, "before": float((prior @ t).min())})
+                                     "value": value, "before": float((prior @ t).min()),
+                                     "table": t.astype(np.float16)})
