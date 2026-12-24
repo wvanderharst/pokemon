@@ -42,6 +42,25 @@ class _Queue:
     items: list = field(default_factory=list)
 
 
+NOT_READ = ("mask", "preview_mask", "target_idx")  # by the value
+
+
+def distinct(batch: dict[str, np.ndarray]) -> tuple[np.ndarray, np.ndarray] | None:
+    """The first of each different position (rows), and each row's place among those; None when all differ.
+    Different moves often end in the same position: about a sixth of what a search asks the value of."""
+    n = len(next(iter(batch.values())))
+    parts = [np.ascontiguousarray(v).view(np.uint8).reshape(n, -1) for k, v in batch.items() if k not in NOT_READ]
+    seen: dict[bytes, int] = {}
+    first, place = [], np.empty(n, np.int64)
+    for i in range(n):
+        key = b"".join(p[i].tobytes() for p in parts)
+        at = seen.setdefault(key, len(first))
+        if at == len(first):
+            first.append(i)
+        place[i] = at
+    return None if len(first) == n else (np.array(first), place)
+
+
 class InferenceBatcher:
     def __init__(
         self,
@@ -110,6 +129,9 @@ class InferenceBatcher:
         observations already stacked into arrays (vgcbot.workers' inference server
         gets them so), one forward pass per `max_batch` rows."""
         n = len(next(iter(batch.values())))
+        if kind == "value" and n > 1 and (d := distinct(batch)) is not None:
+            rows = self.run_arrays(kind, {k: v[d[0]] for k, v in batch.items()})
+            return [rows[i] for i in d[1]]
         if n > self.max_batch:
             out = []
             for s in range(0, n, self.max_batch):
@@ -126,7 +148,7 @@ class InferenceBatcher:
                 picks, logp, v = preview_act(self.model, obs, self.greedy, self.temperature)
                 self.stats.decisions += n
                 return list(zip(picks.tolist(), logp.float().tolist(), v.float().tolist()))
-            h, _ = self.model.encode(obs)
+            h, _ = self.model.encode(obs, value_only=True)
             return self.model.value(h).float().tolist()
 
     def _flush(self) -> None:

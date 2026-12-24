@@ -137,3 +137,27 @@ def test_it_plays_its_mix_in_training_and_both_heads_learn():
     assert st["teach/kl"] < 0.8 * st["teach/kl_first"]
     _, _, on = chances()
     assert np.mean([abs(r["mass"] - x.sum()) for r, x in zip(recs, on)]) < 0.1  # the others keep their share
+
+
+def test_the_value_alone_is_the_same_and_equal_positions_are_asked_once():
+    from vgcbot.batcher import distinct
+    from vgcbot.policy import to_torch
+
+    torch.manual_seed(0)
+    cfg = ModelConfig(d_model=32, n_layers=2, n_heads=2, d_ff=64, smolgen=16)
+    model = build_model(cfg).eval()
+    torch.nn.init.normal_(model.smolgen_out.weight, std=0.1)
+    b = InferenceBatcher(model)
+    bot, foe = sim.make_agent("neural", b, name="bot"), sim.make_agent("neural", b, name="foe")
+    asked, run = [], b.run_arrays
+    b.run_arrays = lambda kind, x: (asked.append(x) if kind == "value" else None, run(kind, x))[1]
+    teams = sim.usable_teams(load_pool("data/teams_tournament.packed")[:60])
+    sim.play([sim.Game(bot, foe)] * 2, teams, concurrency=2, seed=2, hook=mixed.Mixed(bot, options=3, other=1, replies=6))
+    x = max(asked, key=lambda x: len(x["species"]))
+    x = {k: np.concatenate([v, v[:3]]) for k, v in x.items()}
+    first, place = distinct(x)
+    assert len(first) <= len(place) - 3
+    assert all((v[first][place] == v).all() for k, v in x.items() if k not in ("mask", "preview_mask", "target_idx"))
+    with torch.no_grad():
+        want = model.value(model.encode(to_torch(x, torch.device("cpu")))[0]).numpy()
+    assert np.allclose(want, run("value", x), atol=1e-5)

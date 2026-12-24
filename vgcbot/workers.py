@@ -29,6 +29,8 @@ import numpy as np
 import torch
 import torch.multiprocessing as mp
 
+from .batcher import distinct
+
 HALF_KEYS = ("mon_x", "move_x", "field_x", "est_x", "dmg_x")
 
 _W: dict = {}  # this worker's state
@@ -90,6 +92,9 @@ class RemoteBatcher:
         # In pieces: one message with everything the abuser asks about can be more than Windows
         # takes through a pipe (error 1450), eight of them more than a small GPU holds.
         n = len(next(iter(batch.values())))
+        if kind == "value" and n > 1 and (d := distinct(batch)) is not None:  # before they go through the pipe
+            rows = self.run_arrays(kind, {k: v[d[0]] for k, v in batch.items()})
+            return [rows[i] for i in d[1]]
         if n > PIECE:
             return [r for s in range(0, n, PIECE) for r in self.run_arrays(kind, {k: v[s : s + PIECE] for k, v in batch.items()})]
         batch = dict(batch)

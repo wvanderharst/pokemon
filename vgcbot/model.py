@@ -154,6 +154,17 @@ class Block(nn.Module):
         h = self.norm2(x)
         return x + torch.cat([ff(h[:, a:b]) for ff, (a, b) in zip(self.ffs, TOKEN_GROUPS)], dim=1)
 
+    def one(self, x: torch.Tensor, mask: torch.Tensor, nudge: torch.Tensor | None, i: int) -> torch.Tensor:
+        """forward's token i alone (a query token, no dropout): [B, 1, D]. The last layer needs no more for the value."""
+        B, N, D = x.shape
+        q, k, v = self.qkv(self.norm1(x)).view(B, N, 3, self.n_heads, D // self.n_heads).permute(2, 0, 3, 1, 4)
+        q, mask = q[:, :, i : i + 1], mask[:, :, i : i + 1]
+        if nudge is not None:
+            mask = nudge[:, :, i : i + 1].to(q.dtype).masked_fill(~mask, float("-inf"))
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        y = x[:, i : i + 1] + self.proj(a.transpose(1, 2).reshape(B, 1, D))
+        return y + self.ffs[0](self.norm2(y))
+
 
 # What a Pokémon could still turn into with its side's gimmick, in the order of the action
 # space's gimmicks (actions.py). Champions has only Mega Evolution. Terastallization is read
@@ -301,8 +312,8 @@ class VGCTransformer(nn.Module):
         return out
 
     # ------------------------------------------------------------------ trunk
-    def encode(self, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
-        """Returns (hidden [B, 25, D], move vectors [B, 12, 4, Dm])."""
+    def encode(self, obs: dict[str, torch.Tensor], value_only: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+        """Returns (hidden [B, 25, D], move vectors [B, 12, 4, Dm]); value_only: hidden [B, 1, D], the critic's token."""
         B = obs["species"].shape[0]
         dmg = obs["dmg_x"]
         if dmg.shape[-1] < DMG_F:  # rows saved before the Mega damages
@@ -346,12 +357,12 @@ class VGCTransformer(nn.Module):
             if self.smolgen is not None:
                 seen = x * key_ok.unsqueeze(-1).to(x.dtype)
                 nudge = self.smolgen_out(self.smolgen[i](seen)).view(B, -1, N_TOKENS, N_TOKENS)
-            x = blk(x, mask, nudge)
+            x = blk.one(x, mask, nudge, Q_CRITIC) if value_only and i == len(self.blocks) - 1 else blk(x, mask, nudge)
         return self.out_norm(x), move_vec
 
     # ----------------------------------------------------------------- heads
     def value_logit(self, h: torch.Tensor) -> torch.Tensor:
-        return self.value_head(h[:, Q_CRITIC].float()).squeeze(-1)
+        return self.value_head(h[:, Q_CRITIC if h.shape[1] > 1 else 0].float()).squeeze(-1)
 
     def value(self, h: torch.Tensor) -> torch.Tensor:
         """Win probability in [0, 1]."""
