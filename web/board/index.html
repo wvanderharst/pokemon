@@ -96,7 +96,7 @@ function drawSide(s) {
   head.append($("button", { textContent:"Random tournament team", onclick:() => fill(() => Engine.sample()) }));
   if (S.draft || !S.team) {
     const sets = S.draft || (S.draft = []), redraw = key => { save(); drawSide(s); const f = key && el.querySelector(`[data-key="${key}"]`), to = f && (f.matches("input, select") ? f : key == "add" ? null : f.querySelector("input")); if (to && !to.closest(".find")) to.focus() };
-    const [grid, add] = Builder.draw(sets, who, redraw), hint = Builder.wrong(sets), use = $("button", { className:"main", textContent:"Use this team", disabled:!!hint, onclick:() => fill(() => Engine.team(Builder.pack(sets))) });
+    const [grid, add] = Builder.draw(sets, who, redraw, !s), hint = Builder.wrong(sets), use = $("button", { className:"main", textContent:"Use this team", disabled:!!hint, onclick:() => fill(() => Engine.team(Builder.pack(sets))) });
     el.append($("p", { className:"dim", textContent:sets.length ? "Each Pokémon starts with its most used tournament set. Tap anything to change it." : "Search the Pokémon one by one. Each starts with its most used tournament set, which you can change." }), ...(sets.length ? [grid] : []), add);
     if (sets.length || S.team) { const row = $("div", { className:"row", style:"margin-top:10px" }); if (sets.length) row.append(use); if (sets.length && sets.length < 6) row.append($("button", { textContent:"Fill the rest with popular Pokémon", onclick:() => { Builder.rest(sets); redraw() } })); if (S.team) row.append($("button", { textContent:"Cancel", onclick:() => { delete S.draft; redraw() } })); if (hint && sets.length) row.append($("span", { className:"dim", textContent:hint })); el.append(row) }
     if (sets.length || S.team) { el.append(err); return }
@@ -104,7 +104,7 @@ function drawSide(s) {
     el.append($("details", { className:"paste" }, $("summary", { textContent:"Or paste a team as text" }), t, $("div", { className:"row" }, $("button", { textContent:"Use this text", onclick:() => fill(() => Engine.team(t.value)) }))), err); return }
   head.append($("button", { textContent:"Edit team", onclick:() => { S.draft = Builder.unpack(S.team.packed); save(); drawSide(s) } }));
   head.append($("button", { textContent:"New team", onclick:() => { S.team = null; S.mons = []; B.past = []; edited() } }));
-  if (S.team.note) el.append($("p", { className:"dim", textContent:S.team.note }));
+  if (S.team.note && !s) el.append($("p", { className:"dim", textContent:S.team.note }));
   const grid = $("div", { className:"mons" });
   S.team.mons.forEach((m, i) => {
     const M = S.mons[i], card = $("div", { className:"mon " + (M.place == "home" ? "home" : M.place != "bench" ? "field" : "") }), down = M.hp <= 0 && M.place != "home";
@@ -187,7 +187,7 @@ function position() {
   return { turn:B.turn, weather:B.weather, terrain:B.terrain, trickroom:B.trickroom, sides:B.sides.map((S, s) => { if (!S.team) throw Error((s ? "The opponent has" : "You have") + " no team yet.");
     const at = p => { const i = S.mons.findIndex(m => m.place == p); return i < 0 ? null : i }; const mons = {};
     S.mons.forEach((m, i) => { if (m.place != "home") mons[i] = { hp:m.hp, status:m.status, item:m.item, mega:m.mega, seen:m.place == "bench" && (s == 1 || m.seen), fresh:m.place != "bench" && m.fresh, last:m.place == "bench" || m.fresh || B.turn == 1 ? null : m.last, ...lasting(m), boosts:m.place == "bench" ? {} : m.boosts } });
-    return { team:S.team.packed, names:S.team.mons.map(m => m.name), active:[at("a"), at("b")], bench:S.mons.flatMap((m, i) => m.place == "bench" ? [i] : []), mons, conditions:S.conditions } }) } }
+    return { team:s ? Builder.guessed(S.team.packed) : S.team.packed, names:S.team.mons.map(m => m.name), active:[at("a"), at("b")], bench:S.mons.flatMap((m, i) => m.place == "bench" ? [i] : []), mons, conditions:S.conditions } }) } }
 const pct = p => p > 0 && p < .005 ? "<1%" : Math.round(100 * p) + "%";
 // who leads: puts a choice of four on the board (the opponent's back stays unseen)
 function bring(s, four) { B.sides[s].mons.forEach((m, i) => { const k = four.indexOf(i); Object.assign(m, blankMon(), { place:k == 0 ? "a" : k == 1 ? "b" : k > 1 && !s ? "bench" : "home" }) }); B.turn = 1; edited() }
@@ -234,7 +234,7 @@ document.getElementById("go").onclick = async e => {
     box.replaceChildren($("h3", { textContent:played.length > 1 ? "You: mix these" : "You", style:"margin-top:14px" }), $("p", { className:"big", textContent:Net.say(d.moves[0]) }), fillIn([d.moves[0], d.answers[0]]), winBar(d.win),
       $("h3", { textContent:"Your moves (how often to play it, win chance)", style:"margin-top:16px" }), ...played.map(m => line(m, 0, `play ${pct(m.play)}, ${pct(m.win)}`, m.win)), ...other.map(m => line(m, 0, pct(m.win), m.win)),
       $("h3", { textContent:"The opponent's best answers", style:"margin-top:16px" }), ...d.answers.slice(0, 5).map(m => line(m, 1, pct(m.play), m.play)),
-      $("p", { className:"dim", textContent:`Searched ${d.tried} pairs of moves in ${d.seconds.toFixed(0)} seconds; its first idea was ${Net.say(me.moves[0])}. The win chance is the worst case: the opponent knows how you mix and may do anything legal. Pokémon they have not shown are a guess. Tap a move to fill it in.` }));
+      $("p", { className:"dim", textContent:`Searched ${d.tried} pairs of moves in ${d.seconds.toFixed(0)} seconds; its first idea was ${Net.say(me.moves[0])}. The win chance is the worst case: the opponent knows how you mix and may do anything legal. Their spreads and the Pokémon they have not shown are a guess. Tap a move to fill it in.` }));
   } catch (x) { if (mine == asking && x.message != "stopped") box.replaceChildren($("p", { className:"err", textContent:x.message })) }
   finally { if (mine == asking) { go.disabled = false; go.textContent = "Ask the network" } } };
 document.getElementById("go2").onclick = async e => {

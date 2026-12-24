@@ -30,14 +30,16 @@ const Builder = (() => {
     return { name, item:m.i.find(i => !held.has(i)) || "", ability:m.a[0], moves:[0,1,2,3].map(k => k < m.k ? dex.moves[m.m[k]] : ""), nature, sp:KEYS.map((_, i) => +x[i] || 0) } };
   const pack = sets => sets.map(s => [s.name, "", s.item, s.ability, s.moves.filter(Boolean).join(","), s.nature, s.sp.map(x => x || "").join(","), "", "", "", "50", ""].join("|")).join("]");
   const unpack = text => text.split("]").map(t => { const f = t.split("|"), x = (f[6] || "").split(","), mv = f[4].split(","); const name = x => full.get(tight(x || "")) || x || ""; return { name:name(f[1] || f[0]), item:name(f[2]), ability:name(f[3]), moves:[0,1,2,3].map(k => name(mv[k])), nature:f[5] || "Serious", sp:KEYS.map((_, i) => +x[i] || 0) } });
+  // the opponent's team as it can be known: its spreads are not, so each gets the most used one of its kind
+  const guessed = text => pack(unpack(text).map(s => by.has(s.name) ? { ...s, nature:usual(s.name, []).nature, sp:usual(s.name, []).sp } : s));
   const say = s => { const n = dex.natures.find(x => x[0] == s.nature); return s.nature + (n && n[1] ? ` (+${SHORT[n[1]]}, -${SHORT[n[2]]})` : "") };
   const twice = l => { const x = l.find((v, i) => v && l.indexOf(v) != i); return x ? `${x} is on two Pokémon; a team can have it once.` : "" };
   const wrong = sets => sets.length < 6 ? `${6 - sets.length} more to go: a team has six.` : sets.map(s => s.moves.some(Boolean) ? "" : `${s.name} has no moves yet.`).find(Boolean) || twice(sets.map(s => s.item)) || "";
 
   // the empty places: the most used Pokémon that aren't in the team yet
   const rest = sets => { for (const m of dex.mons) { if (sets.length > 5) break; if (!sets.some(s => s.name.split("-")[0] == m.n.split("-")[0])) sets.push(usual(m.n, sets)) } };
-  // draw(sets, changed): the editor; `changed(focus)` saves and draws again, with the focus on the field of that name
-  function draw(sets, who, changed) {
+  // draw(sets, who, changed, spreads): the editor; `changed(focus)` saves and draws again, with the focus on the field of that name
+  function draw(sets, who, changed, spreads) {
     const grid = $("div", { className:"mons" }), field = (key, el) => { el.dataset.key = key; return el };
     sets.forEach((s, i) => { const m = by.get(s.name), taken = new Set(sets.filter(x => x !== s).map(x => x.item)), at = i + "-", set = (k, f) => v => { f(v); changed(at + k) };
       const stones = new Set(dex.stones), first = m ? m.i : [], items = () => { const mine = new Set(first); return [...first.map(v => ({ v, also:taken.has(v) ? "already used" : stones.has(v) ? "Mega Stone" : "often used" })), { v:"" }, ...dex.items.filter(v => !mine.has(v)).map(v => ({ v, also:taken.has(v) ? "already used" : stones.has(v) ? "Mega Stone of another Pokémon" : "" }))] };
@@ -51,8 +53,8 @@ const Builder = (() => {
       const drop = $("button", { textContent:"Remove", onclick:() => { sets.splice(i, 1); changed("add") } }); drop.setAttribute("aria-label", "Remove " + s.name);
       grid.append($("div", { className:"mon" }, $("div", { className:"top" }, $("b", { textContent:s.name }), drop),
         $("label", { className:"wide" }, "Item", field(at + "item", search(s.name + ": item", s.item, items, set("item", v => s.item = v), "No item"))), $("label", { className:"wide" }, "Ability", field(at + "ability", ability)),
-        $("div", { className:"wide" }, "Moves", ...s.moves.map((x, k) => field(at + "move" + k, search(`${s.name}: move ${k + 1}`, x, moves(k), set("move" + k, v => s.moves[k] = v), "Move " + (k + 1))))), more)) });
+        $("div", { className:"wide" }, "Moves", ...s.moves.map((x, k) => field(at + "move" + k, search(`${s.name}: move ${k + 1}`, x, moves(k), set("move" + k, v => s.moves[k] = v), "Move " + (k + 1))))), spreads ? more : "")) });
     const add = sets.length < 6 ? field("add", search(who + ": add a Pokémon", "", () => dex.mons.filter(m => !sets.some(s => s.name == m.n)).map(m => ({ v:m.n, also:m.t.join(", ") })), v => { sets.push(usual(v, sets)); changed("add") }, sets.length ? "Add a Pokémon" : "Search a Pokémon")) : "";
     return [grid, add] }
-  return { load, draw, rest, pack, unpack, wrong, usual, find, get dex() { return dex } };
+  return { load, draw, rest, guessed, pack, unpack, wrong, usual, find, get dex() { return dex } };
 })();

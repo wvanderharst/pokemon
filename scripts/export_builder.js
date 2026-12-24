@@ -21,7 +21,7 @@ for (const s of dex.species.all()) {
   for (const [i, n] of Object.entries(u?.items || {})) itemUse[i] = (itemUse[i] || 0) + n;
   const stones = items.filter(i => i.megaStone && (typeof i.megaStone == "object" ? Object.keys(i.megaStone).includes(s.name) : i.megaEvolves == s.name)).map(i => i.name);
   mons.push({ n:s.name, t:s.types, u:u?.n || 0, a:[...new Set([...top(u?.abilities), ...Object.values(s.abilities)])].filter(a => Object.values(s.abilities).includes(a)),
-    i:[...new Set([...top(u?.items), ...stones])], m:list.map(m => at.get(m)), k:top(u?.moves).filter(m => learn.has(m)).length, s:top(u?.spreads)[0] || "" }) }
+    i:[...new Set([...top(u?.items), ...stones])], m:list.map(m => at.get(m)), k:top(u?.moves).filter(m => learn.has(m)).length, s:top(u?.spreads)[0] || (s.baseStats.atk > s.baseStats.spa ? "Adamant|2,32,,,,32" : "Modest|2,,,32,,32") }) }
 mons.sort((a, b) => b.u - a.u || (a.n < b.n ? -1 : 1));
 const names = items.map(i => i.name).sort((a, b) => (itemUse[b] || 0) - (itemUse[a] || 0) || (a < b ? -1 : 1));
 fs.writeFileSync(out, JSON.stringify({ mons, items:names, stones:items.filter(i => i.megaStone).map(i => i.name), moves, natures:dex.natures.all().map(n => [n.name, n.plus || "", n.minus || ""]) }));
