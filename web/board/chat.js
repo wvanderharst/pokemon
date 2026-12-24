@@ -14,7 +14,7 @@ const Chat = (() => {
   const same = (a, b) => a == b || a.split("-")[0] == b.split("-")[0];
 
   function game() {
-    const G = { turn:0, late:false, sides:[0,1].map(() => ({ player:"", team:[], sheet:null, active:[null, null], mega:false })), spans:[], open:{}, turns:[], played:[], over:false };
+    const G = { turn:0, late:false, sides:[0,1].map(() => ({ player:"", team:[], sheet:null, active:[null, null], mega:false })), spans:[], open:{}, turns:[], played:[], over:false, rated:false };
     const now = () => Math.max(1, G.turn + (G.late ? 1 : 0));
     const blank = name => ({ name, nick:"", hp:100, about:false, status:"", boosts:{}, item:"", first:"", has:true, mega:false, seen:false, came:-1, last:"", moved:-1, encore:null, disable:null, perish:0, other:new Set(), moves:[], ability:"" });
     const add = (s, name) => { const m = blank(species(name)); G.sides[s].team.push(m); return m };
@@ -48,7 +48,9 @@ const Chat = (() => {
         G.turns.push({ turn:n, played:[], sides:[] }); g.recast(G.turns.at(-1)) },
       recast(T) { const n = T.turn, left = x => x ? Math.max(1, x.n - (n - x.from)) : 0;
         T.sides = G.sides.map(S => ({ active:S.active.map(m => m && m.hp > 0 ? S.team.indexOf(m) : null), mons:S.team.map(m => ({ hp:m.hp, about:m.about, status:m.status, boosts:Object.fromEntries(Object.entries(m.boosts).filter(e => e[1])), has:m.has, item:m.item, mega:m.mega, seen:m.seen, fresh:n > 1 && m.came == n - 1, last:m.last, encore:m.encore && m.encore.move ? [m.encore.move, Math.min(3, left(m.encore))] : null, disable:m.disable ? [m.disable.move, Math.min(4, left(m.disable))] : null, perish:m.perish, other:[...m.other] })) })) },
-      done(exact) { const last = G.turns.at(-1); if (last) last.played = G.played; if (!G.over) throw Error("This battle isn't over yet: I look for the line that says who won. The board is for studying afterwards, so copy the chat again when the battle has ended.");
+      done(exact, live) { const last = G.turns.at(-1); if (last) last.played = G.played; if (!G.over && G.rated) throw Error("This is a rated battle that isn't over yet. The board is for studying those afterwards, so copy the chat again when it has ended.");
+        if (!G.over && !live) throw Error("This battle isn't over yet: I look for the line that says who won. Copy the chat again when it has ended, or tick the box if your opponent is a bot or knows you're using this.");
+        if (live && !G.over && !G.turns.length && G.sides.every(S => S.team.length > 3)) return { exact, over:false, players:G.sides.map(S => S.player), teams:G.sides.map(S => S.team.map(m => ({ name:m.name, item:m.first, ability:m.ability, moves:m.moves }))), sheets:G.sides.map(S => S.sheet), turns:[] };
         if (!G.turns.length) throw Error("I can't find a turn in this text (I look for lines like \"Turn 1\"). Copy the battle's chat, from the teams to the end.");
         if (G.sides.some(S => !S.team.some(m => m.seen))) throw Error(`I see ${G.turns.length} turns, but not who was on the field. Copy from the start of the battle, where the Pokémon are sent out ("Go! ...").`);
         // an effect that went on for longer than usual, or whose setter has the item for it, lasts 8 turns
@@ -59,12 +61,13 @@ const Chat = (() => {
     return g }
 
   // ---- a replay's log
-  function log(text) {
+  function log(text, live) {
     const g = game(), { G } = g, who = x => { const m = /^p([12])([abc]?): ?(.*)$/.exec(x || ""); if (!m) return null; const s = +m[1] - 1, k = m[2] ? "ab".indexOf(m[2]) : -1, mon = k >= 0 && G.sides[s].active[k] && G.sides[s].active[k].nick == m[3] ? G.sides[s].active[k] : g.find(s, m[3]); return { s, k, mon, nick:m[3] } };
     let past = 0;
     for (const l of text.split("\n")) { if (l[0] != "|") continue; const all = l.slice(1).split("|"), t = all[0], kw = {}, a = all.slice(1).filter(x => { const m = /^\[(\w+)\] ?(.*)$/.exec(x); if (m) kw[m[1]] = m[2]; return !m }), w = who(a[0]), m = w && w.mon, of = who(kw.of), src = (of && of.mon) || m;
       if (kw.from) { const holder = t == "-heal" ? m : /^(item: )?(Rocky Helmet|Jaboca Berry|Rowap Berry)$/.test(kw.from) ? of && of.mon : m; if (/^item: /.test(kw.from) && holder && t != "-item" && t != "-enditem") g.holds(holder, kw.from, holder.item == bare(kw.from) ? holder.has : true);
         if (/^ability: /.test(kw.from) && src) { const ab = bare(kw.from), b = Builder.get(src.name); if (b && b.a.includes(ab)) src.ability = ab } }
+      if (t == "rated") G.rated = true;
       if (t == "player") { const s = a[0] == "p1" ? 0 : a[0] == "p2" ? 1 : -1; if (s >= 0 && a[1]) G.sides[s].player = a[1] }
       else if (t == "gametype" && a[0] != "doubles") throw Error("This board is for doubles; that was another kind of battle.");
       else if (t == "poke") g.add(a[0] == "p1" ? 0 : 1, a[1].split(",")[0]);
@@ -94,18 +97,19 @@ const Chat = (() => {
       else if (t == "-swapsideconditions") { const flip = {}; for (const c of Object.values(SIDE)) for (const s of [0,1]) if (G.open[c + s]) { const x = G.open[c + s]; delete G.open[c + s]; x.end = g.now(); x.closed = G.turn; x.natural = false; const y = { ...x, key:c + (1 - s), end:undefined, closed:undefined, began:G.turn }; flip[y.key] = y; G.spans.push(y) } Object.assign(G.open, flip) }
       else if ((t == "-start" || t == "-end") && m) { const e = id(bare(a[1])), on = t == "-start"; if (e == "encore") on ? g.encore(m) : m.encore = null; else if (e == "disable") on ? g.disable(m, a[2], /Cursed Body/.test(kw.from || "")) : m.disable = null; else if (/^perish\d$/.test(e)) m.perish = +e[6]; else if (on) m.other.add(e == "typechange" ? "changed type" : bare(a[1])); else m.other.delete(bare(a[1])) }
       if (t == "move") past = m }
-    return g.done(true) }
+    return g.done(true, live) }
 
   // ---- the chat, as text
   const HEAL = { sitrusberry:25, oranberry:6, leftovers:6.25, blacksludge:6.25, shellbell:6, waterabsorb:25, voltabsorb:25, eartheater:25, poisonheal:12.5, dryskin:12.5, raindish:6.25, icebody:6.25, cheekpouch:33.3, figyberry:33.3, wikiberry:33.3, magoberry:33.3, aguavberry:33.3, iapapaberry:33.3, lifedew:25, junglehealing:25, lunarblessing:25, hospitality:25 };
   const THIRD = new Set(["flareblitz","bravebird","woodhammer","wavecrash","doubleedge","volttackle"]), HALF = new Set(["headsmash","lightofruin"]);
   const bulk = m => { const b = Builder.get(m.name); return (b ? b.h : 85) + 90 };
-  function chat(text) {
+  function chat(text, live) {
     text = text.replace(/[\u00a0\u202f]/g, " ").replace(/[\u200b-\u200f\u2060\ufeff]/g, "").replace(/[\u2018\u2019\u02bc]/g, "'").replace(/\s*\n\s*\/ +| +\/\s*\n\s*/g, " / ");
     // copied without its line breaks: a line ends with ! . ) or ], and turns and teams have lines of their own
     if (!/^\s*(\[[\d:]+\] *)?(== *)?Turn \d+/mi.test(text) || text.split("\n").some(l => l.length > 600)) text = text.replace(/((?:== *)?\bTurn \d+(?: *==)?)(?!\d|\))/g, "\n$1\n").replace(/(Battle started between)/g, "\n$1").replace(/'s team: *((?:[^\/\n]+ \/ ){5})([^\n]+)/g, (all, five, rest) => { let n = Math.min(rest.length, 30); while (n > 2 && !known(rest.slice(0, n).trim())) n--; return n > 2 ? `'s team:\n${five}${rest.slice(0, n)}\n${rest.slice(n)}` : all })
       .replace(/'s team: *((?:[^\/\n]+ \/ ){5})([^\n]+)/g, (all, five, rest) => { let n = Math.min(rest.length, 30); while (n > 2 && !known(rest.slice(0, n).trim())) n--; return n > 2 ? `'s team:\n${five}${rest.slice(0, n)}\n${rest.slice(n)}` : all }).replace(/(?<!\bSp|\bMr|\bJr)([!.)\]]) *(?=[[(A-Z\u2606])/g, "$1\n");
     const g = game(), { G } = g, lines = text.split("\n").map(x => x.replace(/^\s*\[\d\d?:\d\d(:\d\d)?\] */, "")).map(x => x.replace(/\*\*/g, "").replace(/\|\|[^|]*\|\|([\d.]+%)\|\|/g, "$1").trim()).filter(Boolean);
+    G.rated = lines.some(l => /^(Rated|Tournament) battle$/i.test(l));
     const theirs = (lines.map(l => /^(.+) sent out .+!$/.exec(l)).find(Boolean) || [])[1] || "", teams = [];
     lines.forEach((l, i) => { const m = /^(.+)'s team:\s*(.*)$/.exec(l), list = m && (m[2] || lines[i + 1] || ""); if (m && list.includes(" / ")) teams.push([m[1], list.replace(/^\[|\]$/g, "").split(" / ")]) });
     teams.forEach(([name, list], i) => { const s = theirs ? name.replace(/^☆/, "") == theirs.replace(/^☆/, "") ? 1 : 0 : i; if (G.sides[s].team.length) return; G.sides[s].player = name; list.forEach(n => g.add(s, n)) }); if (!G.sides[1].player) G.sides[1].player = theirs;
@@ -165,12 +169,13 @@ const Chat = (() => {
     for (const [re, e] of [["{P} became confused(?: due to fatigue)?!", "confusion"], ["{P} fell for the taunt!", "Taunt"], ["{P} was seeded!", "Leech Seed"], ["{P} grew drowsy!", "Yawn"], ["{P} is being salt cured!", "Salt Cure"]]) on(re, mon(m => m.other.add(e))); on("{P} snapped out of its confusion!", mon(m => m.other.delete("confusion"))); on("{P} shook off the taunt!", mon(m => m.other.delete("Taunt"))); on("{P} was freed from Leech Seed!", mon(m => m.other.delete("Leech Seed")));
     on("{P} (?:flinched and couldn't move|is paralyzed! It can't move|must recharge|is immobilized by love)!", mon(m => m.moved = G.turn)); on("{P} is (?:fast asleep\\.|frozen solid!)", mon(m => m.moved = G.turn));
     for (const l of lines) { G.sides.forEach(S => {}); for (const [re, f] of rules) { const m = re.exec(l); if (m && f(...m.slice(1)) !== false) break } if (!/^\[/.test(l)) { if (!/^(The sunlight|It started|A sandstorm|An electric|Grass grew|Mist swirled|The battlefield)/.test(l)) G.by = null } }
-    const d = g.done(false); d.halfway = halfway; return d }
+    const d = g.done(false, live); d.halfway = halfway; return d }
 
-  function read(text) {
+  // live: the opponent is a bot, or knows; then a battle that is still going on may be read too, unless it is rated
+  function read(text, live = false) {
     text = text.replace(/\r/g, ""); const html = /<script[^>]*class="battle-log-data"[^>]*>([\s\S]*?)<\/script>/.exec(text); if (html) text = html[1].replace(/\\\//g, "/");
     if (/^\s*https?:\/\/\S+\s*$/.test(text)) throw Error(/replay/.test(text) ? "This page can't open links. Open the replay with .log behind its address, copy everything and paste that." : "This page can't open links. Copy the text of the battle and paste that.");
     if (!text.trim()) throw Error("Paste the battle first.");
-    return /^\|(switch|turn|move|player)\|/m.test(text) ? log(text) : chat(text) }
+    return /^\|(switch|turn|move|player)\|/m.test(text) ? log(text, live) : chat(text, live) }
   return { read, species, same };
 })();

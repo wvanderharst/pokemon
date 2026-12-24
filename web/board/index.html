@@ -54,7 +54,7 @@ input[type=file] { max-width:100% } #turns { grid-column:1/-1; position:sticky; 
 </style>
 </head>
 <body>
-<header><h1>VGC analysis board</h1><p>The trained bot runs in this page, on your own device. For study, not for use during a game against someone.</p></header>
+<header><h1>VGC analysis board</h1><p>The trained bot runs in this page, on your own device. For study, not for use during a game against someone who does not know about it.</p></header>
 <main>
 <nav id="turns" aria-label="Turns of the battle" hidden></nav>
 <div>
@@ -176,7 +176,7 @@ function drawSide(s) {
   el.append(grid, $("div", { className:"row", style:"margin-top:12px" }, ...CONDS.map(([k, t, max]) => $("label", {}, t, num(S.conditions[k] || 0, 0, max, v => S.conditions[k] = v, who + ": " + t + ", turns left", "turns"))), $("span", { className:"dim", textContent:"turns left" })), err);
 }
 // ---- a battle from Showdown (chat.js): B.tape is { d: what was read, me: which player you were, at: the turn shown }
-let loading = false;
+let loading = false, knows = false;  // knows: the opponent is a bot, or knows about the board
 function shownTurn(at) {
   const T = B.tape, d = T.d, q = d.turns[at], notes = []; T.at = at;
   B.sides = [0,1].map(s => { const S = B.sides[s], j = s ^ T.me, info = d.teams[j], st = q.sides[j], names = info.map(m => m.name);
@@ -200,7 +200,8 @@ function shownTurn(at) {
     return N });
   if (T.abouts) notes.push(`About right, not exact: the HP of ${[...new Set(T.abouts)].join(", ")}. The chat gives no numbers for healing, burn and the like.`); delete T.abouts;
   if (d.halfway) notes.push("This chat begins halfway, so HP, status and stat stages from before it are missing."); if (T.own) notes.push("Your own stat points are a guess. Put your real team in under \"You\" (Paste a team) for exact damage."); if (T.short) notes.push("The text had no team preview, so the Pokémon that never came in are a guess.");
-  if (!q.turn) { const lead = k => { const t = d.turns[1].sides[k ^ T.me], n = x => d.teams[k ^ T.me][x].name, on = t.active.filter(x => x !== null).map(n), l = d.teams[k ^ T.me].map((m, i) => i).filter(i => d.turns.some(t => t.sides[k ^ T.me].mons[i] && t.sides[k ^ T.me].mons[i].seen)).map(n).filter(x => !on.includes(x)); return on.join(" + ") + (l.length ? ", and later " + l.join(", ") : "") };
+  if (!q.turn && !d.turns[1]) notes.unshift("Team selection: ask the network which four to bring and who leads.");
+  if (!q.turn && d.turns[1]) { const lead = k => { const t = d.turns[1].sides[k ^ T.me], n = x => d.teams[k ^ T.me][x].name, on = t.active.filter(x => x !== null).map(n), l = d.teams[k ^ T.me].map((m, i) => i).filter(i => d.turns.some(t => t.sides[k ^ T.me].mons[i] && t.sides[k ^ T.me].mons[i].seen)).map(n).filter(x => !on.includes(x)); return on.join(" + ") + (l.length ? ", and later " + l.join(", ") : "") };
     notes.unshift("Team selection: ask the network which four to bring and who leads.", `In the battle you led ${lead(0)}. The opponent led ${lead(1)}.`) }
   B.turn = q.turn || 1; B.weather = [...q.weather]; B.terrain = [...q.terrain]; B.trickroom = q.trickroom; B.past = []; T.notes = notes; edited(); T.changed = false; save(); drawTape(); document.getElementById("res").replaceChildren() }
 // From turn to turn: each keeps what was changed or played out there, and the advice, as long as your team is the same.
@@ -215,18 +216,18 @@ function drawTurns() {
   el.scrollLeft = x; const c = el.querySelector("[aria-current=true]"), l = c.offsetLeft - el.offsetLeft; if (l < el.scrollLeft + 40 || l + c.offsetWidth > el.scrollLeft + el.clientWidth - 40) el.scrollLeft = l - el.clientWidth / 2 }
 document.addEventListener("keydown", e => { if (B.tape && (e.key == "ArrowLeft" || e.key == "ArrowRight") && !e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest("input, select, textarea")) try { jump(B.tape.at + (e.key == "ArrowLeft" ? -1 : 1)) } catch {} });
 function loadBattle(text) {
-  const d = Chat.read(text);
+  const d = Chat.read(text, knows);
   // before turn 1: the two teams, nobody chosen yet
   const none = { ...d.turns[0], turn:0, weather:["",5], terrain:["",5], trickroom:0, played:[], sides:d.teams.map(t => ({ active:[null,null], conditions:{}, mons:t.map(() => ({ seen:false })) })) }; if (!d.halfway) d.turns.unshift(none);
   const fits = j => B.sides[0].team && d.teams[j].length > 3 && d.teams[j].every(m => B.sides[0].team.mons.some(x => x.name == m.name)), old = JSON.stringify(B);
   B.tape = { d, me:d.exact && !fits(0) && fits(1) ? 1 : 0, at:0, kept:{} }; for (const S of B.sides) delete S.draft;
-  try { shownTurn(0); advice = {} } catch (e) { B = JSON.parse(old); B.pos = B.opts = null; throw e } }
+  try { shownTurn(d.over ? 0 : d.turns.length - 1); advice = {} } catch (e) { B = JSON.parse(old); B.pos = B.opts = null; throw e } }
 function drawTape() {
   const el = document.getElementById("tape"), T = B.tape, err = $("p", { className:"err" }), go = f => () => { err.textContent = ""; try { f() } catch (e) { err.textContent = e.message } }; el.replaceChildren(); drawTurns();
   const head = $("div", { className:"head" }, $("h2", { textContent:"Showdown battle" }), $("button", { textContent:loading ? "Close" : T ? "Load another" : "Load a battle", onclick:() => { loading = !loading; drawTape(); el.querySelector("textarea")?.focus() } })); el.append(head);
-  if (loading) { const t = $("textarea", { placeholder:"Paste the whole chat of the battle, or the log of a replay" }), f = $("input", { type:"file", accept:".html,.txt,.log,text/*" }), use = x => { loadBattle(x); loading = false; drawTape() }; t.setAttribute("aria-label", "The battle as text"); f.setAttribute("aria-label", "A downloaded replay");
+  if (loading) { const box = $("input", { type:"checkbox", checked:knows }); box.onchange = () => knows = box.checked; const t = $("textarea", { placeholder:"Paste the whole chat of the battle, or the log of a replay" }), f = $("input", { type:"file", accept:".html,.txt,.log,text/*" }), use = x => { loadBattle(x); loading = false; drawTape() }; t.setAttribute("aria-label", "The battle as text"); f.setAttribute("aria-label", "A downloaded replay");
     f.onchange = async () => { const x = f.files[0]; if (!x) return; const text = await x.text(); go(() => use(text))() };
-    el.append($("p", { className:"dim", textContent:"Copy all the text of the battle's chat, from the teams to the end. Exact is better: download the replay and choose the file here, or put .log behind a replay's address and copy that page." }), t, $("div", { className:"row" }, $("button", { className:"main", textContent:"Use this battle", onclick:go(() => use(t.value)) }), $("label", { style:"flex-direction:column; align-items:stretch; width:100%; margin-top:6px" }, "Or a downloaded replay:", f)), err); return }
+    el.append($("p", { className:"dim", textContent:"Copy all the text of the battle's chat, from the teams to the end. Exact is better: download the replay and choose the file here, or put .log behind a replay's address and copy that page." }), t, $("label", { style:"margin-top:6px" }, box, "My opponent is a bot, or knows I'm using this"), $("p", { className:"dim", style:"margin:2px 0 0", textContent:"With this ticked, a battle that is still going on loads too. Rated battles only load when they are over." }), $("div", { className:"row" }, $("button", { className:"main", textContent:"Use this battle", onclick:go(() => use(t.value)) }), $("label", { style:"flex-direction:column; align-items:stretch; width:100%; margin-top:6px" }, "Or a downloaded replay:", f)), err); return }
   if (!T) return;
   const q = T.d.turns[T.at];
   const row = $("div", { className:"row" }, $("b", { textContent:q.turn ? `Turn ${q.turn} of ${T.d.turns.at(-1).turn}` : "Team selection" }), ...(changed() ? [$("button", { textContent:"Back to how it was played", onclick:go(() => { delete T.kept[T.at]; delete advice[T.at]; shownTurn(T.at) }) })] : []));
