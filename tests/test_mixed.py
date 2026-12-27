@@ -161,3 +161,52 @@ def test_the_value_alone_is_the_same_and_equal_positions_are_asked_once():
     with torch.no_grad():
         want = model.value(model.encode(to_torch(x, torch.device("cpu")))[0]).numpy()
     assert np.allclose(want, run("value", x), atol=1e-5)
+
+
+def test_with_mix_learn_value_the_win_chances_learn_and_the_choices_stay():
+    import copy
+    from types import SimpleNamespace
+
+    from vgcbot.policy import joint_logits, preview_evaluate, to_torch
+    from vgcbot.train_ppo import build_batches, ppo_update
+    from vgcbot.workers import RolloutWorkers
+
+    torch.manual_seed(0)
+    model = build_model(TINY).eval()
+    teams = sim.usable_teams(load_pool("data/teams_tournament.packed")[:60])
+    w = RolloutWorkers(1, model, teams, mix={"self": 0.5, "abuse": 0.5}, concurrency=6, threads=1, remote=True,
+                       teach={"p": 1.0, "options": 4, "replies": 6, "play": True, "learn": True})
+    try:
+        eps, _, _, _, _ = w.run(model.state_dict(), [], 6, [5], serve={"learner": InferenceBatcher(model)})
+    finally:
+        w.close()
+    turns, previews = build_batches(eps, 1.0, 0.95, 0.0)
+    o = to_torch(turns["obs"], torch.device("cpu"))
+
+    def look(m):
+        with torch.no_grad():
+            h, mv = m.encode({k: v.float() if v.is_floating_point() else v for k, v in o.items()})
+            return torch.log_softmax(joint_logits(m, h, mv, o)[0].float(), 1), m.value(h)
+
+    def preview_moved(m):
+        x = {k: v.float() if v.is_floating_point() else v for k, v in to_torch(previews["obs"], torch.device("cpu")).items()}
+        with torch.no_grad():
+            p, q = (torch.log_softmax(preview_evaluate(z, x, torch.as_tensor(previews["picks"])).scores.float(), -1) for z in (start, m))
+        return float((p.exp() * (p - q)).sum((1, 2)).mean())
+
+    args = SimpleNamespace(epochs=15, minibatch=64, clip=0.2, max_grad_norm=1.0, vf_coef=0.5, opp_coef=0.0,
+                           za_coef=1.0, za_preview_coef=1.0, ent_coef=1.0, hold_coef=1.0)
+    start, moved, spread = copy.deepcopy(model), {}, {}
+    ret = torch.as_tensor(turns["ret"]).clamp(0, 1)
+    before = float(((look(start)[1] - ret) ** 2).mean())
+    for coef in (0.0, 1.0):
+        m = copy.deepcopy(start)
+        args.hold_coef = coef
+        got = ppo_update(m, torch.optim.Adam(m.parameters(), 2e-3), [("turn", turns), ("preview", previews)], args, torch.device("cpu"), hold=start)
+        (p, _), (q, v) = look(start), look(m)
+        moved[coef] = float((p.exp() * (p - q)).sum(1).mean())
+        assert got["preview/hold_kl"] >= 0 and got["turn/hold_kl"] >= 0
+        spread[coef] = preview_moved(m)
+        assert float(((v - ret) ** 2).mean()) < 0.8 * before
+    assert moved[1.0] < 0.02 and moved[1.0] < 0.3 * moved[0.0]
+    assert spread[1.0] < 0.02 and spread[1.0] < 0.3 * spread[0.0]

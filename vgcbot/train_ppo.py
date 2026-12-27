@@ -256,7 +256,23 @@ def magnet_coef(args, it: int, since: int) -> float:
     return args.magnet_coef / max(1, it - since + 1) ** args.magnet_power
 
 
-def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.0) -> dict[str, float]:
+def hold_kl(out, hold, obs, picks=None) -> torch.Tensor:
+    """KL(hold || policy) per decision, what --mix-learn value keeps small: over the legal pairs of a turn,
+    or (picks) summed over the four picks of a team preview."""
+    with torch.no_grad():
+        if picks is None:
+            h, mv = hold.encode(obs)
+            old = joint_logits(hold, h, mv, obs)[0]
+        else:
+            old = preview_evaluate(hold, obs, picks).scores
+        old = F.log_softmax(old.float(), -1)
+    kl = (old.exp() * (old - F.log_softmax((out.joint if picks is None else out.scores).float(), -1))).sum(-1)
+    return kl if picks is None else kl.sum(-1)
+
+
+def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.0, hold=None) -> dict[str, float]:
+    """hold (--mix-learn value): a frozen network whose choices, in turns and team previews, the policy keeps
+    instead of learning others: only the win chances and the opponent's actions learn."""
     model.train()
     stats = defaultdict(list)
     for kind, data in batches:
@@ -297,6 +313,11 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                 za = out.zero_avoid.mean()
                 za_coef = args.za_coef if kind == "turn" else args.za_preview_coef
                 loss = pg + args.vf_coef * vloss - args.ent_coef * (ent * w).mean() + za_coef * za
+                hkl = None
+                if hold is not None:
+                    with amp.autocast(device):
+                        hkl = hold_kl(out, hold, obs, None if kind == "turn" else picks).mean()
+                    loss = args.vf_coef * vloss + args.hold_coef * hkl
                 if kind == "turn":
                     labels = torch.as_tensor(data["opp"][idx], device=device)
                     oloss, ohits, on = opp_loss(out.opp_logits, labels)
@@ -320,6 +341,9 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                     if mkl is not None:
                         names.append("magnet_kl")
                         vals.append(mkl)
+                    if hkl is not None:
+                        names.append("hold_kl")
+                        vals.append(hkl)
                     got = dict(zip(names, torch.stack([v.detach().float() for v in vals]).tolist()))
                     if kind == "turn":
                         hits, n_known = got.pop("opp_hits"), got.pop("opp_n")
@@ -756,6 +780,12 @@ def main(argv=None):
     bp.add_argument("--mix-play", type=float, default=0.0,
                     help="play this share of the learner's turns with that mix (the abuser is told it), learn the win "
                          "chances from those games, and teach the policy the mixes (0: off)")
+    bp.add_argument("--mix-learn", choices=["policy", "value"], default="policy",
+                    help="with --mix-play: 'policy' teaches the network the mixes (it spread its choices ever wider: "
+                         "20 iterations took it from even to 29%% against itself); 'value' leaves the mixing to the "
+                         "search: only the win chances and the opponent's actions learn, and the policy (team "
+                         "previews too) is held to a frozen copy of the network the run began with (out/hold.pt)")
+    bp.add_argument("--hold-coef", type=float, default=1.0, help="how strongly: KL(that copy || policy) times this")
     bp.add_argument("--teach-options", type=int, default=6, help="our options in that game (a few more where they are alike)")
     bp.add_argument("--teach-replies", type=int, default=14, help="theirs: half the likeliest, half drawn from the rest")
     bp.add_argument("--teach-coef", type=float, default=1.0)
@@ -861,6 +891,10 @@ def main(argv=None):
         raise SystemExit("--mix-play teaches already: leave out --teach-p")
     if max(args.teach_p, args.mix_play) > 0 and (args.engine != "pikapro" or args.workers < 1 or args.branch_frac > 0 or args.search_frac > 0):
         raise SystemExit("--teach-p and --mix-play need --engine pikapro and --workers, without --branch-frac and --search-frac")
+    if args.mix_learn == "value" and args.mix_play <= 0:
+        raise SystemExit("--mix-learn value needs --mix-play")
+    if args.mix_learn == "value" and args.magnet_coef > 0:
+        raise SystemExit("--mix-learn value holds the policy itself: leave out --magnet-coef")
     if args.vs and args.engine != "pikapro":
         raise SystemExit("--vs needs --engine pikapro")
     def frozen_opponent(path):
@@ -946,7 +980,14 @@ def main(argv=None):
 
         return executor.submit(job) if executor is not None else job()
 
-    magnet = None
+    magnet = hold = None
+    if args.mix_learn == "value":
+        hold_path = out / "hold.pt"
+        if not hold_path.exists():  # a resumed run keeps the one it began with
+            save_checkpoint(hold_path, model, stage="hold", iter=start - 1, format=args.format)
+        hold = load_checkpoint(hold_path, device)[0].eval()
+        for prm in hold.parameters():
+            prm.requires_grad_(False)
     try:
         ent_end = args.ent_coef
         for it in range(start, args.iters + 1):
@@ -1042,11 +1083,14 @@ def main(argv=None):
                         prm.requires_grad_(False)
                 mcoef = magnet_coef(args, it, magnet_state["since"])
             stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device,
-                               magnet=magnet, mcoef=mcoef)
+                               magnet=magnet, mcoef=mcoef, hold=hold)
             if targets:
                 stats.update(branch_update(model, opt, targets, args, device))
-            if taught:
+            if taught and hold is None:
                 stats.update(teach_update(model, opt, taught, args, device))
+            elif taught:
+                stats.update({"teach/points": len(taught), "teach/worst_before": float(np.mean([r["before"] for r in taught])),
+                              "teach/worst_mix": float(np.mean([r["value"] for r in taught]))})
             za_used, zap_used = args.za_coef, args.za_preview_coef
             if args.za_adapt:
                 za.update(support.get("rate"), stats.get("turn/entropy"))

@@ -107,6 +107,7 @@ class PreviewEval:
     value: torch.Tensor
     value_logit: torch.Tensor
     zero_avoid: torch.Tensor
+    scores: torch.Tensor | None = None  # [B, picks, 6]: each pick's scores, given the ones before it
 
 
 def joint_logits(model: VGCTransformer, h, mv, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -175,8 +176,10 @@ def preview_evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], picks:
     entropy = torch.zeros(B, device=h.device)
     zero_avoid = torch.zeros(B, device=h.device)
     rows = torch.arange(B, device=h.device)
+    scores = []
     for j in range(N_PICKS):
         s = _masked(model.preview_scores(h, q), avail)
+        scores.append(s)
         p = picks[:, j]
         logp = logp + _logp(s, p)
         entropy = entropy + _entropy(s)
@@ -186,4 +189,4 @@ def preview_evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], picks:
         if j + 1 < N_PICKS:
             q = model.preview_next(h, q, p, j + 1)
     vl = model.value_logit(h)
-    return PreviewEval(logp, entropy, torch.sigmoid(vl), vl, zero_avoid)
+    return PreviewEval(logp, entropy, torch.sigmoid(vl), vl, zero_avoid, torch.stack(scores, 1))
