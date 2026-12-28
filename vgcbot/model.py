@@ -361,8 +361,13 @@ class VGCTransformer(nn.Module):
         return self.out_norm(x), move_vec
 
     # ----------------------------------------------------------------- heads
+    @staticmethod
+    def critic(h: torch.Tensor) -> torch.Tensor:
+        """[B, D]: the critic's token, what the value head reads."""
+        return h[:, Q_CRITIC if h.shape[1] > 1 else 0].float()
+
     def value_logit(self, h: torch.Tensor) -> torch.Tensor:
-        return self.value_head(h[:, Q_CRITIC if h.shape[1] > 1 else 0].float()).squeeze(-1)
+        return self.value_head(self.critic(h)).squeeze(-1)
 
     def value(self, h: torch.Tensor) -> torch.Tensor:
         """Win probability in [0, 1]."""

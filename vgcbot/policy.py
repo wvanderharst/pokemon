@@ -98,6 +98,7 @@ class TurnEval:
     zero_avoid: torch.Tensor  # [B] KL from uniform over the legal pairs
     opp_logits: torch.Tensor  # [B, 2, 5]
     joint: torch.Tensor  # [B, 107 * 107] masked logits of the pairs (a1 * 107 + a2)
+    critic: torch.Tensor | None = None  # [B, D]: what the value head reads
 
 
 @dataclass
@@ -108,6 +109,7 @@ class PreviewEval:
     value_logit: torch.Tensor
     zero_avoid: torch.Tensor
     scores: torch.Tensor | None = None  # [B, picks, 6]: each pick's scores, given the ones before it
+    critic: torch.Tensor | None = None  # [B, D]: what the value head reads
 
 
 def joint_logits(model: VGCTransformer, h, mv, obs: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -144,6 +146,7 @@ def evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], a1: torch.Tens
         zero_avoid=kl_from_uniform(lj, m),
         opp_logits=model.opp_action_logits(h, mv, obs),
         joint=lj,
+        critic=model.critic(h),
     )
 
 
@@ -189,4 +192,4 @@ def preview_evaluate(model: VGCTransformer, obs: dict[str, torch.Tensor], picks:
         if j + 1 < N_PICKS:
             q = model.preview_next(h, q, p, j + 1)
     vl = model.value_logit(h)
-    return PreviewEval(logp, entropy, torch.sigmoid(vl), vl, zero_avoid, torch.stack(scores, 1))
+    return PreviewEval(logp, entropy, torch.sigmoid(vl), vl, zero_avoid, torch.stack(scores, 1), model.critic(h))

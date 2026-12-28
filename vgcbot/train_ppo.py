@@ -154,6 +154,7 @@ def build_batches(episodes: list[dict], gamma: float, lam: float, shaping: float
             d["logp"].append(step["logp"])
             d["adv"].append(adv)
             d["ret"].append(ret)
+            d["abuse"].append(ep.get("against") == "abuse")
             if step["kind"] == "turn":
                 d["a1"].append(step["a1"])
                 d["a2"].append(step["a2"])
@@ -174,6 +175,33 @@ def build_batches(episodes: list[dict], gamma: float, lam: float, shaping: float
         return out
 
     return finish(turns), finish(previews)
+
+
+def abuse_values(model, head, episodes: list[dict], device, batch: int = 512) -> int:
+    """--abuse-value: the steps of the games against the abuser get the win chance of `head`, which learns from
+    those games alone, in place of the one the network gave while it played. How many steps that were."""
+    steps = [s for ep in episodes if ep.get("against") == "abuse" for s in ep["steps"]]
+    was = model.training
+    model.eval()
+    # turns and previews apart: their observations need not have the same keys
+    for kind in ("turn", "preview"):
+        some = [s for s in steps if s["kind"] == kind]
+        for i in range(0, len(some), batch):
+            part = some[i : i + batch]
+            with torch.no_grad(), amp.autocast(device):
+                h, _ = model.encode(to_torch(collate([s["obs"] for s in part]), device), value_only=True)
+                v = torch.sigmoid(head(model.critic(h)).float()).squeeze(-1).tolist()
+            for s, x in zip(part, v):
+                s["value"] = x
+    model.train(was)
+    return len(steps)
+
+
+@torch.no_grad()
+def average_into(avg, model, decay: float) -> None:
+    """--average: avg = decay * avg + (1 - decay) * model, over all the weights."""
+    for a, p in zip(avg.parameters(), model.parameters()):
+        a.lerp_(p.detach().to(a.device, a.dtype), 1 - decay)
 
 
 def recent_rows(path: Path, n: int) -> list[dict]:
@@ -270,10 +298,14 @@ def hold_kl(out, hold, obs, picks=None) -> torch.Tensor:
     return kl if picks is None else kl.sum(-1)
 
 
-def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.0, hold=None) -> dict[str, float]:
+def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.0, hold=None, abuse_head=None) -> dict[str, float]:
     """hold (--mix-learn value): a frozen network whose choices, in turns and team previews, the policy keeps
-    instead of learning others: only the win chances and the opponent's actions learn."""
+    instead of learning others: only the win chances and the opponent's actions learn.
+    abuse_head (--abuse-value): predicts the winner of the games against the abuser, in place of the network's own
+    value head, which then learns from the other games alone."""
     model.train()
+    params = [p for g in opt.param_groups for p in g["params"]]
+    every = max(1, getattr(args, "accumulate", 1))
     stats = defaultdict(list)
     for kind, data in batches:
         if data is None:
@@ -287,10 +319,9 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
         adv = (adv - kept.mean()) / (kept.std() + 1e-8)
         for _ in range(args.epochs):
             perm = np.random.permutation(n)
-            for s in range(0, n, args.minibatch):
+            starts = [s for s in range(0, n, args.minibatch) if min(n - s, args.minibatch) >= 2]
+            for at, s in enumerate(starts):
                 idx = perm[s : s + args.minibatch]
-                if len(idx) < 2:
-                    continue
                 obs = to_torch({k: v[idx] for k, v in data["obs"].items()}, device)
                 old_logp = torch.as_tensor(data["logp"][idx], device=device)
                 ret = torch.as_tensor(data["ret"][idx], device=device)
@@ -309,7 +340,12 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                 mkl = None
                 ratio = torch.exp(logp - old_logp)
                 pg = -torch.min(ratio * a, ratio.clamp(1 - args.clip, 1 + args.clip) * a).mul(w).mean()
-                vloss = F.binary_cross_entropy_with_logits(out.value_logit.float(), ret.clamp(0.0, 1.0))
+                vlogit = out.value_logit.float()
+                if abuse_head is not None:
+                    theirs = torch.as_tensor(data["abuse"][idx], device=device) > 0
+                    vlogit = torch.where(theirs, abuse_head(out.critic.float()).squeeze(-1), vlogit)
+                each = F.binary_cross_entropy_with_logits(vlogit, ret.clamp(0.0, 1.0), reduction="none")
+                vloss = each.mean()
                 za = out.zero_avoid.mean()
                 za_coef = args.za_coef if kind == "turn" else args.za_preview_coef
                 loss = pg + args.vf_coef * vloss - args.ent_coef * (ent * w).mean() + za_coef * za
@@ -327,10 +363,14 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                             mkl = magnet_kl(out.joint, magnet, obs)
                         mkl = mkl.mean()
                         loss = loss + mcoef * mkl
-                opt.zero_grad(set_to_none=True)
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.max_grad_norm)
-                opt.step()
+                # --accumulate: one step for the mean of that many minibatches (the last few of an epoch: of what is left)
+                if at % every == 0:
+                    opt.zero_grad(set_to_none=True)
+                sizes = [min(n - x, args.minibatch) for x in starts[at - at % every :][:every]]
+                (loss * (len(idx) / sum(sizes))).backward()
+                if at % every == every - 1 or at == len(starts) - 1:
+                    torch.nn.utils.clip_grad_norm_(params, args.max_grad_norm)
+                    opt.step()
                 with torch.no_grad():  # one host sync per minibatch for all the stats
                     names = ["pg", "vloss", "entropy", "zero_avoid", "kl", "clipfrac"]
                     vals = [pg, vloss, ent.mean(), za, ((old_logp - logp) * w).mean(),
@@ -338,6 +378,9 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                     if kind == "turn":
                         names += ["opp_hits", "opp_n"]
                         vals += [ohits, on]
+                    if abuse_head is not None:
+                        names += ["vloss_own", "vloss_abuse"]
+                        vals += [each[~theirs].mean(), each[theirs].mean()]
                     if mkl is not None:
                         names.append("magnet_kl")
                         vals.append(mkl)
@@ -351,7 +394,7 @@ def ppo_update(model, opt, batches, args, device, magnet=None, mcoef: float = 0.
                             stats["turn/opp_acc"].append(hits / n_known)
                     for name, v in got.items():
                         stats[f"{kind}/{name}"].append(v)
-    return {k: float(np.mean(v)) for k, v in stats.items()}
+    return {k: float(np.nanmean(v)) for k, v in stats.items() if not np.isnan(v).all()}
 
 
 # ---------------------------------------------------------- branch points
@@ -743,6 +786,14 @@ def main(argv=None):
     ap.add_argument("--lr-decay-iters", type=int, default=500)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--minibatch", type=int, default=1024)
+    ap.add_argument("--accumulate", type=int, default=1,
+                    help="one step per this many minibatches: larger batches than fit on the GPU at once")
+    ap.add_argument("--average", type=float, default=0.0, metavar="DECAY",
+                    help="keep a running average of the weights (every iteration DECAY of it stays, e.g. 0.9), which plays "
+                         "better than any single iteration: <out>/average.pt, and average_NNNNN.pt with every snapshot")
+    ap.add_argument("--abuse-value", action="store_true",
+                    help="with --abuse-frac: a separate head predicts who wins against the abuser, so that losing those "
+                         "games does not make the network think it is behind in even positions")
     ap.add_argument("--clip", type=float, default=0.2)
     ap.add_argument("--vf-coef", type=float, default=0.5)
     ap.add_argument("--ent-coef", type=float, default=0.01)
@@ -836,7 +887,18 @@ def main(argv=None):
     if args.smolgen:
         model = add_smolgen(model, args.smolgen)
     print(f"model {model.n_params() / 1e6:.2f}M params on {device}", flush=True)
+    abuse_head = None
+    if args.abuse_value:
+        if args.abuse_frac <= 0:
+            raise SystemExit("--abuse-value needs --abuse-frac")
+        abuse_head = copy.deepcopy(model.value_head)
+    if not 0 <= args.average < 1:
+        raise SystemExit("--average: from 0 (off) to just under 1")
+    average = copy.deepcopy(model).eval().requires_grad_(False) if args.average > 0 else None
+    # the abuse head apart: the network's own optimizer state then fits with and without it
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+    if abuse_head is not None:
+        opt.add_param_group({"params": list(abuse_head.parameters())})
 
     def opponent(path):
         """A saved network to play against; with smolgen if ours has it, as the workers build them alike."""
@@ -856,9 +918,22 @@ def main(argv=None):
     magnet_state = None  # {"since": first iteration with the magnet, "at": iteration it was copied}
     if args.resume and state_path.exists():
         st = torch.load(state_path, map_location=device, weights_only=False)
-        weights, moments = resume_smolgen(*upgrade_training(st["model"], st["opt"], model), model)
+        moments, extra_group = st["opt"], None
+        if len(moments["param_groups"]) > 1:  # the abuse head's, apart from the network's
+            n0 = len(moments["param_groups"][0]["params"])
+            extra_group = ({i: s for i, s in moments["state"].items() if i >= n0}, moments["param_groups"][1])
+            moments = {"state": {i: s for i, s in moments["state"].items() if i < n0}, "param_groups": moments["param_groups"][:1]}
+        weights, moments = resume_smolgen(*upgrade_training(st["model"], moments, model), model)
         model.load_state_dict(weights)
+        if abuse_head is not None:
+            abuse_head.load_state_dict(st.get("abuse_head") or model.value_head.state_dict())
+            n1, k = len(moments["param_groups"][0]["params"]), len(list(abuse_head.parameters()))
+            group = {**(extra_group[1] if extra_group else moments["param_groups"][0]), "params": list(range(n1, n1 + k))}
+            state = {n1 + j: s for j, (_, s) in enumerate(sorted(extra_group[0].items()))} if extra_group else {}
+            moments = {"state": {**moments["state"], **state}, "param_groups": [*moments["param_groups"], group]}
         opt.load_state_dict(moments)
+        if average is not None:
+            average.load_state_dict(st.get("average") or model.state_dict())
         for name, path in st["league"]:
             league.add(name, opponent(path), path)
         random.setstate(st["rng"]["python"])
@@ -1047,6 +1122,8 @@ def main(argv=None):
                 n_games = sstats.games
             else:
                 episodes, results, wall = asyncio.run(rollouts(args, learner, league, teams, it))
+            if abuse_head is not None:
+                abuse_values(model, abuse_head, episodes, device, args.minibatch)
             turns, previews = build_batches(episodes, args.gamma, args.lam, args.shaping)
             support = {}
             if turns is not None:
@@ -1083,7 +1160,7 @@ def main(argv=None):
                         prm.requires_grad_(False)
                 mcoef = magnet_coef(args, it, magnet_state["since"])
             stats = ppo_update(model, opt, [("turn", turns), ("preview", previews)], args, device,
-                               magnet=magnet, mcoef=mcoef, hold=hold)
+                               magnet=magnet, mcoef=mcoef, hold=hold, abuse_head=abuse_head)
             if targets:
                 stats.update(branch_update(model, opt, targets, args, device))
             if taught and hold is None:
@@ -1141,13 +1218,20 @@ def main(argv=None):
                     row["heuristic_check"] = heuristic_check(model, teams, args.heuristic_check_games, it,
                                                              search=not args.no_search_check, mode=args.search_mode,
                                                              opponent_options=args.search_opponent_options)
+            if average is not None:
+                average_into(average, model, args.average)
+                save_checkpoint(out / "average.pt", average, stage="average", iter=it, format=args.format)
             save_checkpoint(out / "latest.pt", model, stage="ppo", iter=it, format=args.format, engine=args.engine)
             if it % args.snapshot_every == 0:
                 snap = out / f"iter_{it:05d}.pt"
                 save_checkpoint(snap, model, stage="ppo", iter=it, format=args.format)
                 league.add(f"iter_{it}", model, snap)
                 old.draw(league)
-            atomic_save({"iter": it, "model": model.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
+                if average is not None:
+                    save_checkpoint(out / f"average_{it:05d}.pt", average, stage="average", iter=it, format=args.format)
+            atomic_save({"iter": it, "model": model.state_dict(),
+                         "average": None if average is None else average.state_dict(),
+                         "abuse_head": None if abuse_head is None else abuse_head.state_dict(), "opt": opt.state_dict(), "league": league.saved(),
                          "za": za.state(), "za_preview": za_preview.state(), "mix": args.mix,
                          "magnet": magnet_state,
                          "rng": {"python": random.getstate(), "numpy": np.random.get_state(),

@@ -339,7 +339,8 @@ class _Match:
             reward = 0.5 if w not in (0, 1) else float(w == s)
             fastobs.opponent_labels(self.b, s, steps)
             final = fastobs.observe(self.b, s)
-            player.episodes.append({"steps": steps, "reward": reward, "final_phi": fastobs.potential(final), "opponent": ROLES[1 - s]})
+            player.episodes.append({"steps": steps, "reward": reward, "final_phi": fastobs.potential(final), "opponent": ROLES[1 - s],
+                                    "against": self.game.label})
 
     def advance(self) -> None:
         """After a round: show both sides what happened and their new requests."""
